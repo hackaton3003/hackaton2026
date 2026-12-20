@@ -67,7 +67,7 @@ Backup: the same script in fixture mode (`MAIL_SOURCE=fixtures`). Its fixtures i
 ## Models
 | Purpose | Model | Notes |
 |---|---|---|
-| All analysis: Hebrew summary, urgency, threat, distress (one call per mail) | Chosen by the 13:00–16:00 eval from **`qwen2.5:7b-instruct-q4_K_M`** (expected winner), **`aya-expanse:8b`** and **`qwen3:8b`** (thinking off) | Pulled tonight by `host/bootstrap-demo.sh`, about 15 GB. Fits the 4060 with `num_ctx` 8192. |
+| All analysis: Hebrew summary, urgency, threat, distress (one call per mail) | **Default `aya-expanse:8b`**. It was the only clean, correct Hebrew in the 2026-12-20 smoke test: qwen2.5 mixed in other languages, and qwen3 used a wrong word. The 13:00–16:00 eval confirms it against `qwen2.5:7b-instruct-q4_K_M` and `qwen3:8b` (thinking off), and the PO picks. | Pulled tonight by `host/bootstrap-demo.sh`, about 15 GB. Fits the 4060 with `num_ctx` 8192. |
 | Hebrew-quality reference (optional) | DictaLM 2.0 instruct GGUF | Pulled only with `PULL_DICTALM=1` |
 | Writing features, keyword and area matching, incidents, attribution, burning | none, plain code | — |
 | Building the system | Claude Code on each PC (default model) plus the repo's agents | Nothing to download |

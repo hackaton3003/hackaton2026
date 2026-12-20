@@ -42,7 +42,7 @@ Until B's skeleton is merged (~10:45), work only on the non-desktop parts.
      - distress on the STY cases;
      - injection cases;
      - invalid JSON;
-     - the **language-drift rate** (a `*_he` field with CJK characters or under 60% Hebrew letters). Tonight's smoke test caught qwen2.5 drifting into Chinese. aya-expanse gave clean Hebrew. qwen3 needs `think: false`;
+     - the **language-drift rate** (a `*_he` field with CJK characters or under 60% Hebrew letters). Tonight's smoke test caught qwen2.5 drifting into Chinese. aya-expanse gave clean, correct Hebrew and is the default. qwen3 needs `think: false` and gave a wrong Hebrew word;
      - seconds per mail;
      - Hebrew summary samples.
    - Put the recommendation in the PR description, and **ask the PO to pick** the model.

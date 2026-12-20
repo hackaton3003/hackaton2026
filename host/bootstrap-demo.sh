@@ -15,7 +15,7 @@ YES=0; CHECK=0
 for a in "$@"; do case "$a" in -y) YES=1 ;; --check) CHECK=1 ;; -h|--help) sed -n '2,12p' "$0"; exit 0 ;; esac; done
 [[ $EUID -eq 0 ]] && { echo "Run as the operator user, not root (it calls sudo itself)."; exit 2; }
 
-MODELS=${MODELS:-"qwen2.5:7b-instruct-q4_K_M aya-expanse:8b qwen3:8b"}
+MODELS=${MODELS:-"aya-expanse:8b qwen2.5:7b-instruct-q4_K_M qwen3:8b"}   # aya-expanse = default (best Hebrew in the 2026-12-20 smoke test)
 DICTALM="hf.co/dicta-il/dictalm2.0-instruct-GGUF:Q4_K_M"
 DATA=/var/lib/mail-sentinel
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,6 +23,7 @@ TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 declare -a ROWS=()
 ok()   { ROWS+=("✓ $1"); echo "✓ $1"; }
 bad()  { ROWS+=("✗ $1  -> $2"); echo "✗ $1  -> $2"; }
+warn() { ROWS+=("! $1  -> $2"); echo "! $1  -> $2"; }   # informational, does not block READY
 ask()  { [[ $CHECK == 1 ]] && return 1; [[ $YES == 1 ]] && return 0; read -r -p "$1 [y/N] " r; [[ $r == y || $r == Y ]]; }
 have() { command -v "$1" >/dev/null 2>&1; }
 summary() { echo; echo "== bootstrap summary =="; printf '%s\n' "${ROWS[@]}"; }
@@ -136,7 +137,7 @@ for m in $MODELS; do
   out=$(timeout 180 sudo nerdctl exec ollama ollama run "${think[@]}" "$m" "Translate to Hebrew. Answer with the Hebrew translation only, no other language: Good morning, be careful today." 2>/dev/null | tr '\n' ' ' | head -c 160)
   share=$(printf '%s' "$out" | he_share)
   [[ $share -ge 70 ]] && ok "smoke $m (${share}% Hebrew): $out" \
-    || bad "smoke $m" "only ${share}% Hebrew / language drift (got: ${out:0:80}); note it for the eval"
+    || warn "smoke $m" "only ${share}% Hebrew / language drift (got: ${out:0:80}); note it for the eval"
 done
 ollama ps 2>/dev/null | sed 's/^/  /'   # PROCESSOR column should say GPU
 

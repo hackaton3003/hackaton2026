@@ -58,7 +58,7 @@ All are UTF-8 JSON. The VM treats a missing file as empty or default. The writer
 {"keywords": ["דחוף", "عاجل", "evacuate"]}
 
 // settings.json
-{"model": "qwen2.5:7b-instruct-q4_K_M", "distress_threshold": 6}
+{"model": "aya-expanse:8b", "distress_threshold": 6}
 
 // people-context.json   keys are lower-cased person emails (PER-2)
 {"people": {"worker1@example.com": {"current_area_id": "a1", "notes_he": "כותב קצר ורשמי, נוסע הרבה"}}}
