@@ -283,7 +283,7 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | Key | Default |
 |---|---|
 | `sound_interval_min` | 5 |
-| `ntfy_topic` | random 24-character `[a-z0-9]`, generated on the first start |
+| `ntfy_topic` | random 24-character `[a-z0-9]`, generated on the first start; editable in Settings (`^[a-z0-9_-]{16,64}$`) so an existing phone subscription can be reused |
 | `sty_min_baseline` | 5 |
 | `sty_window` | 30 |
 | `sty_sigma` | 2.0 |

@@ -51,7 +51,11 @@ host/bootstrap-demo.sh          # asks before each sudo step; add -y to skip the
 - **Check:** it ends with `DEMO PC READY`. Paste the summary to the coordinator session tomorrow if any line shows ✗.
 
 ## 5. Phone (2 min)
-- [ ] Install the **ntfy** app (Android or iOS) on the demo phone. You'll subscribe to the topic tomorrow, once the app shows its QR code in Settings.
+- [ ] Install the **ntfy** app (Android or iOS) on the demo phone.
+- [ ] Make a topic: `tr -dc a-z0-9 </dev/urandom | head -c 24; echo`. Keep it private: it is the password, so never commit it.
+- [ ] In the phone app, tap **+**, enter the topic, server `ntfy.sh`.
+- [ ] Test it: `curl -d "Mail Sentinel: 1 מיילים חשובים חדשים" https://ntfy.sh/<topic>`. It should arrive within seconds.
+- Tomorrow, paste the same topic into the app's Settings (the topic field is editable).
 
 ## 6. Blank discs and a Windows PC
 - [ ] At least 10 DVD±R discs.

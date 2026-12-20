@@ -39,7 +39,7 @@ When the core is done, and at the latest by **15:00**:
 
 ## Extra feature: PUSH (PUSH-1..4), after the core passes
 - After an ingest with `new_important > 0`, POST `https://ntfy.sh/<ntfy_topic>` from Rust (reqwest, rustls), with a body like `Mail Sentinel: <n> מיילים חשובים חדשים` and nothing else.
-- Settings shows the topic and a QR code (generated locally), plus a "test push" button (`push_test`).
+- Settings shows the topic and a QR code (generated locally), plus a "test push" button (`push_test`). **The topic is editable**, so the PO can paste the topic the phone already subscribed to. Validate it against `^[a-z0-9_-]{16,64}$`, and save it through `set_settings`. The default is the random one generated on the first start.
 - Emit `push://result`. A failure must never block the warnings.
 - The only allowed host is `ntfy.sh`.
 
