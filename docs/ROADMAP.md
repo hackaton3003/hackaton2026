@@ -4,6 +4,7 @@ Status: final for build day, **Monday 2026-12-21**, approved by the PO on 2026-1
 - `docs/PRD.md` is the spec, including the approved §12.
 - `docs/CONTRACT.md` fixes every interface between tracks.
 - `docs/prompts/` holds the four track prompts.
+- `docs/GATES.md` holds the checks that prove the PRD baseline works before features are added.
 - `docs/TONIGHT.md` lists what must happen before 09:30.
 
 **Headline feature:** the writing-pattern and distress agent (PRD §12.4), built from kickoff.
@@ -40,11 +41,12 @@ All four track sessions run Claude Code in **auto mode**:
 | 11:30–13:00 | Break. Sessions work through their **break queue** (unit-tested work, committed but not pushed). |
 | 13:00 | People review what the break queue produced, then push. |
 | 13:00–16:00 | Build. Merges at 14:00, 15:00 and 16:00. Model eval runs on the demo PC (C). |
+| by 15:00 | **Gate 1 per track** (`docs/GATES.md`): each track proves its PRD baseline and waits for the coordinator's go before its extra feature. No pass by 15:00 means no extra feature. |
 | **16:00 checkpoint** | A track whose core isn't merged stops its extra feature and helps. |
-| 16:00–17:00 | Integration on the demo PC in **fixture mode**, end to end, including STY flags that come from fixture history. |
+| 16:00–17:00 | **Gate 2**: the whole system on the demo PC in **fixture mode**, running the PRD demo steps, plus the STY flags from fixture history. If it fails, every track stops its extra feature and fixes the PRD flow. |
 | **17:00** | **First live Gmail run**. It only records the history ID (IN-4). |
 | 17:05–17:45 | **Seeding**: each of the 5 workers (2002–6006) sends the **6 seed mails** in `docs/DEMO-MAILS.md`, by the routing given there (central inbox = **1001**). Runs are triggered by hand, and IN-7 carries over the extra mail. The operator names every person, sets their current area and notes, and enters the areas and keywords. |
-| 17:45–18:30 | Burn + verify + open the disc on a Windows PC. Finish the extra features. |
+| 17:45–18:30 | **Gate 3**: live: a real DVD burned, verified and opened on Windows, plus one live rehearsal. Finish the extra features. |
 | **18:30** | **Freeze.** `mail-security-reviewer` on everything, `eval-runner`, `ui-reviewer`, then the checklist below. |
 | 19:00–19:30 | Two rehearsals, one of them in fixture mode. |
 | **19:45** | **Demo.** |

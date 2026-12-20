@@ -40,6 +40,13 @@ Fast unit tests in `vm/tests/unit/`; the hook runs them after every edit, so kee
 
 Mock Gmail and Ollama in the unit tests. Generate fixtures with `python3 plugins/team-skills/skills/demo-mail-fixtures/generate.py fixtures/demo` (track C extends it).
 
+## STOP: Gate 1 (PRD baseline) before the extra feature
+When the core is done, and at the latest by **15:00**:
+1. Stop adding features.
+2. Run every check in **`docs/GATES.md`, "Gate 1: track A"**.
+3. Post the **Gate 1 report** on your PR: one line per check, with ✓/✗, the command and the key output.
+4. **Wait for the coordinator's "Gate 1 passed: go".** Until then, only fix ✗ items in your own folders.
+
 ## Extra feature, after the core passes
 `match_areas()` is already part of the core. Once the core is done, help D by checking that area hits flow end to end on the demo PC.
 

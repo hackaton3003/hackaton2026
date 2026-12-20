@@ -43,6 +43,13 @@ Until B's skeleton is merged (~10:45), work only in `vm/sty/`. A stub `vm/sty/fe
    - Errors are logged and never propagate.
    - Unit-test that a mail containing `[[x]]`, `![](http://…)`, `<script>` or a URL in its reason shows up only inside a code block.
 
+## STOP: Gate 1 (STY core) before AREA
+When the core is done, and at the latest by **15:00**:
+1. Stop adding features.
+2. Run every check in **`docs/GATES.md`, "Gate 1: track D"**.
+3. Post the **Gate 1 report** on your PR: one line per check, with ✓/✗, the command and the key output.
+4. **Wait for the coordinator's "Gate 1 passed: go".** Until then, only fix ✗ items in your own folders.
+
 ## Extra feature: AREA (AREA-1..4 + AREA-2b), after the core passes
 - `<AreaEditor>` in Rules: add or remove areas with their aliases. `list_areas` / `set_areas` write the `area` and `area_alias` tables **and** `config/areas.json` (CONTRACT §3), atomically.
 - `area_levels()`: for each area, the max threat within `area_window_h`, the mail count and the distinct people, using the CONTRACT §6 area rule (area hits, otherwise the sender's current area, marked "from profile").

@@ -51,6 +51,13 @@ Until B's skeleton is merged (~10:45), work only on the non-desktop parts.
 - Rust unit tests for plan splitting and numbering.
 - Fast tests only in the unit hook; the eval is slow and lives in `vm/tests/eval`.
 
+## STOP: Gate 1 (PRD baseline) before the extra feature
+When the core is done, and at the latest by **15:00**:
+1. Stop adding features.
+2. Run every check in **`docs/GATES.md`, "Gate 1: track C"**.
+3. Post the **Gate 1 report** on your PR: one line per check, with ✓/✗, the command and the key output.
+4. **Wait for the coordinator's "Gate 1 passed: go".** Until then, only fix ✗ items in your own folders.
+
 ## Extra feature: INC (INC-1..3), after the core passes
 - `incident::on_ingested(&tx)` recomputes the incidents deterministically: threat ≥ `inc_threat_min` from ≥ `inc_min_people` distinct people in the same area (use the area rule in CONTRACT §6, AREA-2b) within `inc_window_h` hours.
 - `list_incidents()`, and `<IncidentCards>` at the top of the Important view: people, time span, max threat, and the members' Hebrew summaries.

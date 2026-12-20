@@ -23,4 +23,5 @@ At **09:50** on Monday 2026-12-21:
   - Rebase on `main` when the coordinator asks.
 - **Merges** go in the order A → B → C → D.
 - **Break queue (11:30–13:00):** keep working, but commit locally and **don't push**. A person reviews it at 13:00.
+- **Gate 1** (`docs/GATES.md`): when your core is done, and by 15:00 at the latest, stop, post the Gate 1 report and wait for the coordinator's go before your extra feature.
 - **Freeze at 18:30.**

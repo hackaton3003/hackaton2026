@@ -19,8 +19,12 @@ You are the **coordinator** of the Mail Sentinel hackathon build, in a second Cl
      - run `eval-runner` if the analysis changed, and `ui-reviewer` if screens changed.
    - **Merge when everything is green**, then post a short summary to the PO: what merged, the checks, anything noteworthy.
    - **If anything is flagged:** don't merge. Tell the track, and report to the PO.
-3. **Keep the schedule** in `docs/ROADMAP.md`.
+3. **Run the gates** in `docs/GATES.md`.
+   - **Gate 1:** for each track's report, re-run its commands on the merged `main`. Then reply **"Gate 1 passed: go"** or list what's missing. No track starts its extra feature without your go.
+   - **Gate 2** (16:00–17:00, fixture mode, demo PC) and **Gate 3** (17:00–18:30, live): run them with the PO.
+   - If Gate 2 fails, all tracks stop their extra features.
+4. **Keep the schedule** in `docs/ROADMAP.md`.
    - At the **16:00 checkpoint**, stop the extra feature of any track whose core isn't merged.
    - Call the **18:30 freeze**.
    - Walk the pre-demo checklist with the PO.
-4. Never merge anything that adds a Gmail modifying call other than removing UNREAD (IN-2), renders mail HTML, opens attachments, sends mail content off the machine, or touches secrets.
+5. Never merge anything that adds a Gmail modifying call other than removing UNREAD (IN-2), renders mail HTML, opens attachments, sends mail content off the machine, or touches secrets.

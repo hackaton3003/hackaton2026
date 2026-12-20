@@ -30,6 +30,13 @@ Push it and tell the coordinator, who merges it right away.
 - **Rules + Settings (APP-4):** keywords; mount D's `<AreaEditor>`; sound interval; run status; the STY, AREA and INC thresholds from the `settings` table.
 - **Config writers:** `keywords.json`, `settings.json` and `people-context.json`, exactly as in CONTRACT §3, written atomically (temp file + rename). **D writes `areas.json`.**
 
+## STOP: Gate 1 (PRD baseline) before the extra feature
+When the core is done, and at the latest by **15:00**:
+1. Stop adding features.
+2. Run every check in **`docs/GATES.md`, "Gate 1: track B"**.
+3. Post the **Gate 1 report** on your PR: one line per check, with ✓/✗, the command and the key output.
+4. **Wait for the coordinator's "Gate 1 passed: go".** Until then, only fix ✗ items in your own folders.
+
 ## Extra feature: PUSH (PUSH-1..4), after the core passes
 - After an ingest with `new_important > 0`, POST `https://ntfy.sh/<ntfy_topic>` from Rust (reqwest, rustls), with a body like `Mail Sentinel: <n> מיילים חשובים חדשים` and nothing else.
 - Settings shows the topic and a QR code (generated locally), plus a "test push" button (`push_test`).
