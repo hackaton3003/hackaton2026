@@ -4,7 +4,7 @@ This repo has two jobs:
 1. **Mail Sentinel**: a hackathon demo. A throwaway Kata VM fetches a central Gmail inbox every 10 minutes. A local LLM summarizes each mail in Hebrew and scores its urgency and threat. A Hebrew desktop app warns the operator about important mail and burns each person's mail to DVD, one person and one week per disc.
 2. **The team's Claude skills marketplace** (`plugins/`), including the skills used to build Mail Sentinel.
 
-**`docs/PRD.md` is the spec and wins over everything else, including this file and the skills.** Requirements have IDs (IN-, PER-, AN-, IMP-, APP-, BRN-; proposed stretch IDs PUSH-, AREA-, INC-, STY- in PRD §12); cite them in code reviews and commits. The disc format comes from the product owner's `formatExample.md` and is fully specified in PRD §8.1. **Don't guess:** anything the PRD doesn't say is undecided, so ask.
+**`docs/PRD.md` is the spec and wins over everything else, including this file and the skills.** Requirements have IDs (IN-, PER-, AN-, IMP-, APP-, BRN-, plus the approved §12 additions IMP-1b, AN-2b, DATA-, PUSH-, AREA-, INC-, STY-, PROF-, VAULT-); cite them in code reviews and commits. The disc format comes from the product owner's `formatExample.md` and is fully specified in PRD §8.1. **Don't guess:** anything the PRD doesn't say is undecided, so ask.
 
 ## Architecture
 ```
@@ -12,17 +12,18 @@ systemd timer (every 10 min, host)
   └─ host/run-once.sh   (lock, 9-min timeout)
        └─ nerdctl run --runtime io.containerd.kata.v2  (ephemeral Kata VM, Python, 2 GB / 2 CPU)
             ├─ Gmail API (gmail.modify, used ONLY to remove UNREAD after analysis)
-            ├─ attribution + attachment text extraction (inside the VM only)
+            ├─ attribution + attachment text extraction + writing-style features (inside the VM only)
             ├─ Ollama container on host (runc, RTX 4060) over restricted net "mailnet"
             └─ writes $DATA/runs/<run-id>/  (run.sqlite, eml/, attachments/, state.json, DONE)
 Tauri desktop app (host, Hebrew RTL)          $DATA = /var/lib/mail-sentinel
   ├─ watches $DATA/runs/, ingests finished runs into $DATA/app/app.sqlite
-  ├─ Inbox, Important view (banner, notification, repeating sound until handled), People + Burn, Rules + Settings
+  ├─ Inbox, Important view (banner, notification, repeating sound until handled, incidents), People + Burn + profile, Areas, Rules + Settings
+  ├─ writing-pattern baselines + flags (STY), phone push via ntfy.sh (count only), Obsidian vault in $DATA/vault/
   └─ burn: named person → Sun–Sat week → disc label → ISO (MailsFrom<name>.txt + attachments) → DVD → verify
 ```
 
 ## Key decisions (summary; details in the PRD)
-- **Important** if any of these is true: threat ≥ 5, urgency ≥ 7, or a keyword match. **Threat** means danger described in the content, not phishing. Gmail labels are ignored. There's **no classification and no schedules**.
+- **Important** if any of these is true: threat ≥ 5, urgency ≥ 7, a keyword match, distress ≥ 6, or a writing-pattern flag (IMP-1b). **Threat** means danger described in the content, not phishing. Gmail labels are ignored. There's **no classification and no schedules**.
 - Output is Hebrew; mail can be in English, Hebrew or Arabic. The model is a 7–8B Q4 on the RTX 4060 (8 GB), chosen by evaluation.
 - The operator names every person. Unnamed people can't be burned.
 - The disc holds **no .eml files**, only `MailsFrom<name>.txt` (UTF-8 with BOM, CRLF) plus the attachments named `Image|Video|PDF|File<n>From<name>`.
@@ -34,11 +35,11 @@ vm/          Python fetcher + analyzer (runs inside Kata). Container image: mail
 host/        run-once.sh, systemd units, nerdctl network/firewall setup, Ollama container, burn.sh, gmail-auth.py
 desktop/     Tauri 2 app (src-tauri/ Rust, src/ React)
 fixtures/    generated demo mailboxes (see demo-mail-fixtures skill)
-docs/        PRD, ROADMAP (stages, hour plan, stretch features) and design notes
+docs/        PRD, ROADMAP (build-day schedule), CONTRACT (frozen interfaces between tracks), TONIGHT (pre-build checklist), prompts/ (track prompts)
 plugins/     skills marketplace: team-skills (ours), superpowers + ui-ux-pro-max (third-party, synced)
-scripts/     marketplace tooling
+scripts/     marketplace tooling, setup-dev.sh (dev-PC setup)
 ```
-`vm/`, `host/` and `desktop/` don't exist yet; they're created during the build.
+`vm/`, `host/` and `desktop/` are created during the build. Already present: the `vm/sty/features.py` stub and `host/bootstrap-demo.sh`. Folder ownership per build track is in `docs/CONTRACT.md` §1.
 
 ## Security rules (always)
 - Use the Gmail scope `gmail.modify`, and the **only** modifying call allowed is removing the `UNREAD` label after a mail is analyzed (PRD IN-2). Never trash, delete, label, send or draft. Keep the token on the host at mode 0600, mounted read-only into the VM.
@@ -46,6 +47,9 @@ scripts/     marketplace tooling
 - The analysis LLM gets **no tools**, one mail per call and schema-only output. Keyword matches are computed in code and can't be overridden by the LLM.
 - The app renders mail as text or sanitized HTML without scripts or remote content, and never opens attachments.
 - Never run the app as root. The operator gets burner access through the `cdrom`/`optical` group.
+- The operator context (a person's current area and notes, PROF-3) goes to the model in its own trusted block before the nonce-fenced mail. Strip all fence and context markers from mail content.
+- The Obsidian vault (`$DATA/vault/`) holds derived data only: never subjects, bodies, attachment names, URLs or display names. Model reasons go only inside fenced code blocks, and the vault has no community plugins (VAULT-2/3).
+- The phone push (ntfy.sh) carries a count only, never mail content (PUSH-2).
 
 ## Which skill for which part
 | Working on | Skill |
@@ -100,4 +104,4 @@ Mail Sentinel:
 - Build, run and test commands: added as each part is built.
 
 ## Open items
-Stage 1 is settled in `docs/PRD.md`. The stretch features in PRD §12 are proposals only; their open product-owner questions are listed at the end of `docs/ROADMAP.md`. New questions go to the product owner, and the answers go into the PRD.
+None. Everything is settled in `docs/PRD.md`, including the §12 additions the product owner approved on 2026-12-20. New questions go to the product owner, and the answers go into the PRD.

@@ -173,38 +173,60 @@ $DATA/app/         app.sqlite                           (owned by the desktop ap
 - [ ] Blank DVDs are on hand, and one test disc has been opened on a Windows PC (Hebrew names and text look right).
 - [ ] Fixture backup: generated test mails are ready, and switching to fixture mode is rehearsed.
 
-## 12. Stretch features (proposed, not approved)
-**Proposed, not approved.** Nothing in this section is approved, and §1–§11 are unchanged by it. Each feature here waits for product-owner approval, and none is built before the Stage 1 gate in `docs/ROADMAP.md` passes. The open questions are listed in the ROADMAP; the answers get recorded here.
+## 12. Additions approved by the product owner (2026-12-20)
+The product owner approved this section on 2026-12-20. It **adds to** §1–§11 and changes nothing in them, except where 12.0 says so. The interfaces are fixed in `docs/CONTRACT.md`, and the build schedule is in `docs/ROADMAP.md`. These features are part of the build, not optional extras. The **writing-pattern and distress agent (12.4) is the headline feature**.
+
+### 12.0 Changes to §1–§11
+| ID | Change |
+|---|---|
+| IMP-1b | A fourth importance trigger: a mail is also important if its **distress** score is ≥ the distress threshold (default 6), or if the writing-pattern agent **flags** it (12.4). The tags read "distress X/10" and "writing pattern change" (with the signals). Banner, notification, sound and phone push behave as for the other triggers. |
+| AN-2b | The analysis also returns a **distress** score from 0 to 10 with a Hebrew reason, in the same single call per mail. |
+| DATA-1 | §9 gains: `config/people-context.json` (each person's current area and notes) and `config/areas.json` (areas and their aliases). Both are written by the app and mounted read-only into the VM. It also gains `$DATA/vault/` (12.5) and the tables listed in `docs/CONTRACT.md`. |
+| NG-1 | The non-goal "no remote access" still holds. The phone push (12.1) is a one-way, content-free alert, not remote access. |
 
 ### 12.1 Phone alert (PUSH)
 | ID | Requirement |
 |---|---|
 | PUSH-1 | When IMP-4 fires, the desktop app (never the VM) sends one push through ntfy.sh to a random secret topic stored in Settings. |
-| PUSH-2 | The push contains only fixed Hebrew text and the count of new important mails: no names, addresses, subjects, summaries, scores or keywords. |
-| PUSH-3 | The only allowed outbound host for push is `ntfy.sh`. Settings shows the topic as a QR code and has a "test push" button. |
+| PUSH-2 | The push contains only fixed Hebrew text and the count of new important mails: no names, addresses, subjects, summaries, scores, areas or keywords. |
+| PUSH-3 | The only outbound host allowed for the push is `ntfy.sh`. Settings shows the topic as a QR code and has a "test push" button. |
 | PUSH-4 | A failed push is shown in run status and never blocks the banner, the notification or the sound. |
 
 ### 12.2 Threat by area (AREA)
 | ID | Requirement |
 |---|---|
-| AREA-1 | The operator manages areas in the Rules screen: a name plus aliases (Hebrew, English, Arabic). |
-| AREA-2 | An area is hit when an alias matches the same way as IMP-2 (case-insensitive substring over subject, body and attachment text, ignoring niqqud, harakat and tatweel). The match is computed in code inside the VM, and the model can't override it. |
-| AREA-3 | An area's level is the maximum threat score among mails hitting it within a window (default 24 h, set in Settings), shown with its mail count and distinct-person count. |
-| AREA-4 | An Areas view lists the areas sorted by level, in colour bands 0–4, 5–7 and 8–10, and drills down to their mails. |
-| AREA-5 | There's no map in this stage. A later version may add LLM-extracted places and an offline map, with no online geocoding or tiles. |
+| AREA-1 | The operator manages areas in the Rules screen: a name plus aliases (Hebrew, English, Arabic). The demo's areas are chosen on the day. |
+| AREA-2 | A mail names an area when one of its aliases matches the same way as IMP-2 (case-insensitive substring over subject, body and attachment text, ignoring niqqud, harakat and tatweel). This is computed in code inside the VM, and the model can't override it. |
+| AREA-2b | A mail that names no area counts toward its sender's **current area** (PROF-1), and is shown as "from profile" rather than "from mail". |
+| AREA-3 | An area's level is the **maximum threat** among its mails in the last **24 h** (a setting), shown with the number of mails and of distinct people. |
+| AREA-4 | An Areas view lists the areas sorted by level, coloured in bands 0–4, 5–7 and 8–10, and opens each area's mails. |
+| AREA-5 | No map yet. Later, model-extracted place names and an offline map may be added, with no online geocoding or map tiles. |
 
 ### 12.3 Incident correlation (INC)
 | ID | Requirement |
 |---|---|
-| INC-1 | Mails with threat ≥ 5 from at least 2 different people that hit the same area within a time window form one incident. The grouping is computed in the app and is deterministic. |
-| INC-2 | The Important view shows each incident with its people, time span, max threat and the member mails' existing Hebrew summaries. |
-| INC-3 | No new LLM call is added for incidents. A later LLM brief must run inside the VM under §6.1. |
+| INC-1 | Mails with threat ≥ **5** from at least **2** different people that belong to the same area (AREA-2/2b) within **6 h** form one incident. The grouping is deterministic and computed in the app. All three numbers are settings. |
+| INC-2 | The Important view shows each incident with its people, time span, maximum threat and the member mails' Hebrew summaries. |
+| INC-3 | No new model call is added for incidents. |
 
-### 12.4 Writing-pattern and distress signals (STY), after the hackathon
+### 12.4 Writing-pattern and distress agent (STY) and worker profile (PROF)
+The purpose is to notice when a worker writes unlike their usual self, or seems to write under distress or coercion. It shows **signals, never personality judgements**.
+
 | ID | Requirement |
 |---|---|
-| STY-1 | Inside the VM, code computes per-mail style features: length, sentence length, language mix, punctuation and emoji rate, greeting and sign-off, send hour and reply latency. |
-| STY-2 | The model returns a `distress` score from 0 to 10 with a Hebrew reason, under the same §6.1 protections. |
-| STY-3 | The app compares each mail with that person's baseline, which needs at least N earlier mails; until then it shows "no baseline yet". |
-| STY-4 | A deviation shows as a "writing pattern change" tag that lists the specific signals. There are no personality labels, and no profile score is stored. |
-| STY-5 | Demo fixtures include earlier history for each person, and eval measures the false-positive rate. |
+| STY-1 | Inside the VM, code computes style features for each mail: length, word count, average sentence length, line breaks, Hebrew, Arabic and English share, punctuation, `!`, `?`, emoji and uppercase rates, greeting and sign-off, and send hour. The model isn't involved. |
+| STY-2 | The model returns `distress` (AN-2b), under the same §6.1 protections. Distress is the writer's apparent state (fear, panic, pressure, coercion), which is separate from threat (danger described in the content). |
+| STY-3 | The app keeps each person's baseline from their last **30** analyzed mails that weren't flagged. It needs **at least 5** earlier mails; until then the person shows "no baseline yet". A mail is **flagged** when at least **2** features are 2σ or more from the person's baseline. All of these numbers are settings. |
+| STY-4 | A flag shows the tag "writing pattern change" and lists the specific signals (feature, value, usual value). There are no personality labels, and no score is stored about the person. |
+| STY-5 | The demo test mails include earlier history for each person, plus a distressed case, an impersonation case and a normal case. The evaluation measures the false-flag rate. |
+| PROF-1 | The operator can set each person's **current area**, chosen from the area list. |
+| PROF-2 | The operator can write **notes** about each person (at most 500 characters). A hint under the field says it's for work context only, with no health, religion, politics or family details. |
+| PROF-3 | The notes and current area are given to the model as a separate, trusted "operator context" block, placed before the fenced mail content. Mail content can't change or imitate it: its markers are removed from the mail. |
+
+### 12.5 Obsidian vault (VAULT)
+| ID | Requirement |
+|---|---|
+| VAULT-1 | After each run is ingested, the app regenerates an Obsidian vault in `$DATA/vault/`: one note per person, one per area, one per flag, and an index. Notes are connected with `[[links]]`, so the graph shows people, areas and flags. |
+| VAULT-2 | The vault holds **derived data only**: scores, style statistics, dates, operator-written names and notes. It never holds subjects, body text, attachment names, URLs or sender display names. The model's reasons appear only inside fenced code blocks. |
+| VAULT-3 | The vault ships with no community plugins and is opened in restricted mode. |
+| VAULT-4 | The vault is a convenience. A failure to write it never blocks ingestion or warnings. The vault isn't part of the demo script. |

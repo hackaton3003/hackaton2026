@@ -1,75 +1,82 @@
 # Mail Sentinel: Roadmap
 
-Status: drafted 2026-12-20. Team: 3 coders. Time left until the demo: **9 hours**.
+Status: final for build day, **Monday 2026-12-21**, approved by the PO on 2026-12-20.
+- `docs/PRD.md` is the spec, including the approved §12.
+- `docs/CONTRACT.md` fixes every interface between tracks.
+- `docs/prompts/` holds the four track prompts.
+- `docs/TONIGHT.md` lists what must happen before 09:30.
 
-`docs/PRD.md` is Stage 1 and is still the source of truth. Stretch features are specified as **proposals** in PRD §12 and need product-owner (PO) approval before anyone builds them. Times are hours from kickoff (H0).
+**Headline feature:** the writing-pattern and distress agent (PRD §12.4), built from kickoff.
 
-## Stage 1: PRD baseline (H0:00–6:00, must ship)
-
-`vm/`, `host/` and `desktop/` don't exist yet, so Stage 1 is most of the available time. There are three parallel tracks, one per coder.
-
-| Track | Scope (PRD IDs) | Skills |
-|---|---|---|
-| **A: VM + host** | Kata VM, `run-once.sh`, systemd timer, lock and timeout (IN-3), `mailnet` allowlist (§9), Ollama container (ENV-5), Gmail sync and mark-read (IN-1/2/4/5/7/9), raw storage (IN-6), fixture mode (IN-8), attribution (PER-1/2), attachment extraction (AN-6), analysis (AN-1..5, AN-7), keyword hits (IMP-2/3) | kata-nerdctl, gmail-api, mail-forensics, local-llm-agent, mail-injection-guard |
-| **B: Desktop app** | Run ingest (APP-5), Inbox and mail detail (APP-1), Important view with banner, notification and repeating sound (IMP-4..7, APP-2), naming people (PER-3/4), Rules and Settings (APP-4) | tauri-desktop, ui-ux-pro-max |
-| **C: Burn, data, eval** | Disc text file and attachment names (§8.1), ISO, burn and verify (BRN-1..9), People + Burn flow (APP-3, with B), demo fixtures, model evaluation (AN-1), demo machine setup (§11) | optical-burn, demo-mail-fixtures, local-llm-agent |
-
-### Milestones
-| When | What |
+## Team and machines
+| Machine | Who / what |
 |---|---|
-| H0:00–0:30 | Split the work into tasks (`superpowers:writing-plans`). **Freeze the `run.sqlite` schema** (§9), the only shared interface between tracks A and B. Generate the fixtures. Ask the PO open question 1 below. |
-| H0:30–4:30 | Build in parallel, with unit tests (fixture-driven, run anywhere). |
-| H4:30–5:30 | Integrate on the demo machine in fixture mode, end to end. |
-| H5:30–6:00 | Do a live Gmail run, burn a test disc, and open the disc on a Windows PC. |
-| **H6:00 gate** | Stretch work starts **only if** demo steps 1–4 (PRD §1) pass in fixture mode **and** with live Gmail. Otherwise everyone keeps working on Stage 1. |
+| PC 1 | Track **A** (VM + host) **and the coordinator**, in a second Claude session that merges, keeps the contract and answers the other tracks' questions |
+| PC 2 | Track **B** (desktop core), then **PUSH** |
+| PC 3 | Track **C** (burn, fixtures, eval), then **INC** |
+| PC 4 | Track **D** (STY + Obsidian vault), then **AREA** |
+| Demo PC | Ubuntu 24.04, RTX 4060, DVD burner. Set up tonight with `host/bootstrap-demo.sh`; used for integration from 16:00 |
 
-## Stage 2: stretch features (H6:00–7:30, if the gate passes)
+All four track sessions run Claude Code in **auto mode**:
+- Each commits on its own branch (`track-a-vm`, `track-b-desktop`, `track-c-burn`, `track-d-sty`) and pushes only at checkpoints.
+- None of them pushes to `main`.
+- The coordinator **merges when everything is green**: the hook checks plus `mail-security-reviewer` and `/code-review` all come back clean. It then posts a summary to the PO. Anything flagged waits for the PO.
 
-Ordered by value per hour. Build one feature at a time, and drop anything that isn't done by the freeze.
+## Who builds what
+| Track | Core work (PRD IDs) | Extra feature once the core passes |
+|---|---|---|
+| **A: VM + host** | IN-1..9, PER-1/2, AN-1..7 + AN-2b distress, IMP-2/3, PROF-3 operator context in the prompt, the run contract, `host/` setup (service user, mailnet, nftables allowlist, timer, `run-once.sh`, `gmail-auth.py`) | AREA-2 `match_areas()` in the VM |
+| **B: Desktop core** | Skeleton with every command and UI slot (by 10:45), ingest (APP-5), Inbox and detail (APP-1), Important + banner, notification, sound (IMP-4..7, APP-2), people naming (PER-3/4), profile form (PROF-1/2), Rules + Settings (APP-4), writing the config files | **PUSH-1..4** (ntfy.sh, content-free) |
+| **C: Burn, fixtures, eval** | Disc plan, disc text and names (§8.1), `host/burn.sh` (BRN-1..9), People + Burn flow (APP-3), fixtures for 5 workers with history + STY and injection cases, model eval (AN-1) | **INC-1..3** incident cards |
+| **D: STY + vault** | `vm/sty/` features (STY-1), baselines and flags in the app plus the IMP-1b style trigger (STY-3/4), `<StyleTag>` and `<PersonStylePanel>`, Obsidian vault (VAULT-1..4) | **AREA-1..4** (+ AREA-2b profile fallback): area editor, areas view |
 
-### 1. PUSH: phone alert (~30–45 min, app only), PRD PUSH-1..4
-- When IMP-4 fires, the desktop app POSTs to `https://ntfy.sh/<random secret topic>`. The message is fixed Hebrew text with **counts only**, for example "Mail Sentinel: 2 new important mails". No names, subjects, summaries or scores leave the machine.
-- The topic is generated and stored in Settings and shown as a QR code for the phone's ntfy app. The request is sent from Rust (reqwest) and the only allowed host is `ntfy.sh`. The VM never sends a push.
-- One push goes out per run that brings new important mail. Settings has a "test push" button.
-- A failed push shows in run status and never blocks the banner or the sound.
+## Schedule (Monday 2026-12-21)
+| Time | What |
+|---|---|
+| 09:30–09:50 | On each PC: `git clone` or `git pull`, then `scripts/setup-dev.sh`. On the demo PC: `host/bootstrap-demo.sh` (should already be ✓ from tonight). |
+| **09:50** | **Go**: paste `docs/prompts/track-X.md` into Claude Code on each PC. The coordinator session starts on PC 1 with `docs/prompts/coordinator.md`. |
+| 10:45 | **B's skeleton PR** is merged right away. C and D then start their desktop modules on top of it (until then they work in `vm/`, `host/` and `fixtures/`). |
+| 11:00–11:30 | Skeleton PRs from A, C and D. They're merged in the order A → B → C → D, then everyone rebases. |
+| 11:30–13:00 | Break. Sessions work through their **break queue** (unit-tested work, committed but not pushed). |
+| 13:00 | People review what the break queue produced, then push. |
+| 13:00–16:00 | Build. Merges at 14:00, 15:00 and 16:00. Model eval runs on the demo PC (C). |
+| **16:00 checkpoint** | A track whose core isn't merged stops its extra feature and helps. |
+| 16:00–17:00 | Integration on the demo PC in **fixture mode**, end to end, including STY flags that come from fixture history. |
+| **17:00** | **First live Gmail run**. It only records the history ID (IN-4). |
+| 17:05–17:45 | **Seeding**: each of the 5 workers sends **5–8 normal mails** in their usual style. Runs are triggered by hand, and IN-7 carries over the extra mail. The operator names every person, sets their current area and notes, and enters the areas and keywords. |
+| 17:45–18:30 | Burn + verify + open the disc on a Windows PC. Finish the extra features. |
+| **18:30** | **Freeze.** `mail-security-reviewer` on everything, `eval-runner`, `ui-reviewer`, then the checklist below. |
+| 19:00–19:30 | Two rehearsals, one of them in fixture mode. |
+| **19:45** | **Demo.** |
 
-### 2. AREA: threat by area, list view (~1.5 h), PRD AREA-1..5
-- In the Rules screen the operator manages **areas**: a name plus aliases in Hebrew, English and Arabic.
-- **v1 is deterministic, with no model change.** Aliases match like keywords: the IMP-2 normalizer (niqqud, harakat, tatweel) runs over subject, body and attachment text. Matching runs in the VM next to the keyword hits, and the app stores the result as `area_hit(mail, area)`.
-- An area's level is the **max threat** of the mails mentioning it within a window (default 24 h, set in Settings), shown with the number of mails and of distinct people.
-- The view is a sorted Hebrew list with colour bands (0–4, 5–7, 8–10). Clicking an area lists its mails.
+## Demo script (19:45)
+1. **Distressed worker:** a seeded worker who normally writes calm, long mails sends a short, rushed, fearful one. Banner, sound and the phone push fire, with the tags "distress 8/10" and "writing pattern change" and their signals.
+2. **Someone else writing as a worker:** a mail from a worker's address in a clearly different style or language. "Writing pattern change" fires, with the signals listed.
+3. **Normal mail stays quiet:** a typical mail from a seeded worker raises no flag.
+4. **Incident:** threat mails from 2 workers about the same area. An incident card appears, and the area's level rises.
+5. **PRD flow:** mark handled, name the sender, pick the week, burn and verify the DVD, open it on Windows.
 
-### 3. INC: incident correlation (~1 h, needs AREA), PRD INC-1..3
-- This is deterministic and runs in the app. Mails with threat ≥ 5 from **at least 2 different people** that hit the same area within a time window form one **incident**.
-- The Important view shows an incident card with the people, the time span, the max threat, and the member mails' existing Hebrew summaries.
-- No new LLM call is added in Stage 2.
+Backup: the same script in fixture mode (`MAIL_SOURCE=fixtures`). Its fixtures include seeded history, so steps 1–4 work offline too.
 
-**Feature freeze at H7:30.**
+## Models
+| Purpose | Model | Notes |
+|---|---|---|
+| All analysis: Hebrew summary, urgency, threat, distress (one call per mail) | Chosen by the 13:00–16:00 eval from **`qwen2.5:7b-instruct-q4_K_M`** (expected winner), **`aya-expanse:8b`** and **`qwen3:8b`** (thinking off) | Pulled tonight by `host/bootstrap-demo.sh`, about 15 GB. Fits the 4060 with `num_ctx` 8192. |
+| Hebrew-quality reference (optional) | DictaLM 2.0 instruct GGUF | Pulled only with `PULL_DICTALM=1` |
+| Writing features, keyword and area matching, incidents, attribution, burning | none, plain code | — |
+| Building the system | Claude Code on each PC (default model) plus the repo's agents | Nothing to download |
 
-## Hardening and demo (H7:30–9:00)
-- Run `mail-security-reviewer` on every changed folder, `eval-runner` if analysis changed, `ui-reviewer` on the screens, and `/code-review`.
-- Walk through the PRD §11 checklist and re-authorize Gmail.
-- Do a final Windows check of the test disc.
-- Rehearse the demo twice, including the switch to fixture mode.
-- If PUSH shipped: subscribe the demo phone to the topic and show the alert during demo step 1.
+There's no OCR, video, speech or embedding model (PRD non-goals).
 
-## Stage 3: after the hackathon
+## Checklist before the demo (PRD §11 plus these)
+- [ ] All PRD §11 items.
+- [ ] Each of the 5 workers has at least 5 analyzed seed mails, and `<PersonStylePanel>` shows a baseline.
+- [ ] Each worker is named and has a current area and notes. Areas and keywords are entered.
+- [ ] The ntfy app on the demo phone is subscribed to the topic, and the test push arrived.
+- [ ] The vault is generated, with no community plugins (not shown in the demo).
+- [ ] Fixture backup rehearsed, including the STY flags.
 
-### STY: writing-pattern and distress agent, PRD STY-1..5
-The goal is to flag when a person writes very differently from their usual style, or seems to be writing under distress or duress. It shows signals and is **not** a personality profile.
-- **Style features, computed in code inside the VM:** length, sentence length, language mix, punctuation and emoji rate, greeting and sign-off, send hour, reply latency.
-- **Distress score:** the model adds `distress` (0–10) with a Hebrew reason. It's one more schema field under the same §6.1 fencing, and has to pass `mail-injection-guard` and eval (with the false-positive rate measured).
-- **Baseline comparison, in the app:** each mail is compared with that person's history. Until the person has at least N earlier mails, the app shows "no baseline yet". Otherwise it shows a "writing pattern change" tag that lists the specific signals that changed.
-- **Demo data:** the fixtures must give people earlier history so the demo can show a baseline.
-
-### Other Stage 3 items
-- **AREA v2:** the LLM returns `places[]`, which catches places that have no alias. Add an offline map (bundled GeoJSON, no online tiles or geocoding).
-- **INC v2:** a combined Hebrew incident brief, produced by the LLM **inside the VM** under §6.1.
-
-## Open questions for the PO
-The answers go into PRD §12.
-1. **(Decide at H0.)** May the Stage 1 analysis schema reserve `distress` and `places[]` now, so the prompt and the evaluation are done only once?
-2. Does an area threat, an incident or a writing-pattern change make a mail **important** (IMP-1), so it triggers the sound and the push? Or is it display-only?
-3. Is a content-free push through the public ntfy.sh server acceptable under AN-1 and the "no remote access" non-goal?
-4. What should the windows and thresholds be: the area window (24 h?), the incident window and minimum number of people (2?), and the minimum number of mails for a STY baseline?
-5. For STY, is this framing approved: the operator only sees signals, no "profile" score is ever stored, and the tag wording is agreed?
+## After the hackathon
+- **AREA v2:** the model extracts place names, which catches places that have no alias. Add an offline map (bundled GeoJSON, no online tiles or geocoding).
+- **INC v2:** a combined Hebrew incident brief, produced by the model inside the VM under §6.1.
+- **STY v2:** reply-latency and thread features, and operator feedback on flags ("normal for this person").
