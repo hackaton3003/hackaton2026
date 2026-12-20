@@ -16,7 +16,10 @@ Status: final for build day, **Monday 2026-12-21**, approved by the PO on 2026-1
 | PC 2 | Track **B** (desktop core), then **PUSH** |
 | PC 3 | Track **C** (burn, fixtures, eval), then **INC** |
 | PC 4 | Track **D** (STY + Obsidian vault), then **AREA** |
-| Demo PC | Ubuntu 24.04, RTX 4060, DVD burner. Set up tonight with `host/bootstrap-demo.sh`; used for integration from 16:00 |
+| Demo PC | Ubuntu 24.04, RTX 4060, DVD burner, **Claude Code installed** (for the `kata-ops` agent and fixes on the spot). Set up tonight with `host/bootstrap-demo.sh`; used for integration from 16:00 |
+
+- **Each PC has its own Claude account**, so the sessions don't share usage limits.
+- **Kata only:** there's no runc fallback. If Kata fails on the demo PC, the PO decides on the spot whether to pivot, and the PRD gets updated.
 
 All four track sessions run Claude Code in **auto mode**:
 - Each commits on its own branch (`track-a-vm`, `track-b-desktop`, `track-c-burn`, `track-d-sty`) and pushes only at checkpoints.
