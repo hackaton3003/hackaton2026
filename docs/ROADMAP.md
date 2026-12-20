@@ -43,13 +43,14 @@ All four track sessions run Claude Code in **auto mode**:
 | **16:00 checkpoint** | A track whose core isn't merged stops its extra feature and helps. |
 | 16:00–17:00 | Integration on the demo PC in **fixture mode**, end to end, including STY flags that come from fixture history. |
 | **17:00** | **First live Gmail run**. It only records the history ID (IN-4). |
-| 17:05–17:45 | **Seeding**: each of the 5 workers sends **5–8 normal mails** in their usual style. Runs are triggered by hand, and IN-7 carries over the extra mail. The operator names every person, sets their current area and notes, and enters the areas and keywords. |
+| 17:05–17:45 | **Seeding**: each of the 5 workers (2002–6006) sends the **6 seed mails** in `docs/DEMO-MAILS.md`, by the routing given there (central inbox = **1001**). Runs are triggered by hand, and IN-7 carries over the extra mail. The operator names every person, sets their current area and notes, and enters the areas and keywords. |
 | 17:45–18:30 | Burn + verify + open the disc on a Windows PC. Finish the extra features. |
 | **18:30** | **Freeze.** `mail-security-reviewer` on everything, `eval-runner`, `ui-reviewer`, then the checklist below. |
 | 19:00–19:30 | Two rehearsals, one of them in fixture mode. |
 | **19:45** | **Demo.** |
 
 ## Demo script (19:45)
+The exact texts and routing are in `docs/DEMO-MAILS.md`.
 1. **Distressed worker:** a seeded worker who normally writes calm, long mails sends a short, rushed, fearful one. Banner, sound and the phone push fire, with the tags "distress 8/10" and "writing pattern change" and their signals.
 2. **Someone else writing as a worker:** a mail from a worker's address in a clearly different style or language. "Writing pattern change" fires, with the signals listed.
 3. **Normal mail stays quiet:** a typical mail from a seeded worker raises no flag.

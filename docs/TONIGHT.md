@@ -7,8 +7,8 @@ Do these in order. Each item says how to check it worked.
 - [ ] Each teammate runs `git clone https://github.com/hackaton3003/hackaton2026.git` on their PC.
 - **Check:** each of them runs `git push --dry-run origin HEAD:refs/heads/test-$USER` without a permission error.
 
-## 2. Google Cloud OAuth on the central account, Hackaton3003 (15 min, in a browser)
-Signed in as the **central** account:
+## 2. Google Cloud OAuth on the central account, Hackaton1001 (15 min, in a browser)
+Signed in as **Hackaton1001**, the central inbox (see `docs/DEMO-MAILS.md`):
 - [ ] At console.cloud.google.com → New project ("mail-sentinel"), open APIs & Services → Library → **Gmail API** → Enable.
 - [ ] Set up the OAuth consent screen:
   - User type **External**, publishing status **Testing**.
@@ -22,20 +22,23 @@ Signed in as the **central** account:
   ```
   Then delete the copy in `~/Downloads`.
 - **Check:** `host/bootstrap-demo.sh --check` shows `✓ client_secret.json in place`.
-- The actual authorization (`host/gmail-auth.py`) is written by track A tomorrow and run on the demo PC before 17:00. The 7-day token expiry (IN-9) doesn't matter for a same-day demo.
+- The actual authorization (`host/gmail-auth.py`, signed in as **1001**) is written by track A tomorrow and run on the demo PC before 17:00. The 7-day token expiry (IN-9) doesn't matter for a same-day demo.
 
-## 3. Forwarding from the 5 worker accounts (5 min each)
-In each of **Hackaton1001, 2002, 4004, 5005 and 6006**, signed in to Gmail:
-- [ ] Settings ⚙ → See all settings → **Forwarding and POP/IMAP** → **Add a forwarding address** → enter the central address → Next → Proceed.
-- [ ] In the **central** inbox, open the confirmation mail from Google and click the link, or copy its code into the worker's settings.
-- [ ] Back in the worker's settings, choose **Forward a copy of incoming mail to** the central address and **keep Gmail's copy in the Inbox**, then Save.
+## 3. Forwarding (5 min each, two accounts)
+Routing (from `docs/DEMO-MAILS.md`):
+- 2002 → 4004 → 1001
+- 5005 → 3003 → 1001
+- 3003, 4004 and 6006 send their own mails directly to 1001. Gmail doesn't forward mail an account sends itself.
 
-Important: Gmail forwarding forwards mail that the worker account **receives**. For the demo the worker must **send** mail, and sent mail isn't forwarded. So pick one way for the demo mails to reach the central inbox:
-- **(a) recommended:** each worker sends its demo mails **to the central address directly**. The From is the worker (PER-1 "direct").
-- **(b)** a teammate sends mail **to** the worker account, which auto-forwards it to the central inbox (PER-1 "autoforward"). The From is then the teammate, not the worker.
+In **Hackaton4004** and in **Hackaton3003**:
+- [ ] Settings ⚙ → See all settings → **Forwarding and POP/IMAP** → **Add a forwarding address** → Hackaton1001's address → Next → Proceed.
+- [ ] In **1001's** inbox, open Google's confirmation mail and click the link, or copy the code into the forwarding account's settings.
+- [ ] Choose **Forward a copy of incoming mail to** 1001, **keep Gmail's copy in the Inbox**, then Save.
 
-Keep forwarding set up anyway: it demonstrates the PRD scenario.
-- **Check:** send one test mail from each worker to the central address, and see it arrive.
+**Check:**
+- Send a test mail from 2002 to 4004. It arrives in 1001 with From = 2002 and an `X-Forwarded-For` header naming 4004 (Gmail → ⋮ → Show original).
+- Do the same for 5005 → 3003.
+- Send one direct test mail each from 3003, 4004 and 6006 to 1001.
 
 ## 4. Demo PC bootstrap (30–90 min, mostly unattended)
 ```

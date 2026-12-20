@@ -20,7 +20,7 @@ Until B's skeleton is merged (~10:45), work only on the non-desktop parts.
 
 ## Build (core), in this order
 1. **Fixtures for 5 workers with history (STY-5)**, in `fixtures/generate_demo.py` → `fixtures/demo/`:
-   - For each worker, 8 or more routine mails over the past 2 weeks in a **consistent personal style**. For example, worker 1 writes long and formal in Hebrew, worker 2 short in English, worker 3 in Arabic with greetings.
+   - Mirror the 5 live demo workers in `docs/DEMO-MAILS.md`: the same styles, the same routing (2002 and 5005 auto-forwarded through 4004 and 3003, the others direct; central inbox = 1001), and its seed and demo texts as a base. For each worker, 8 or more routine mails over the past 2 weeks, in a **consistent personal style**.
    - Then:
      - a **distressed** mail from one worker;
      - an **impersonation** mail: a different style from a worker's address;

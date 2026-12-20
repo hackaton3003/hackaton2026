@@ -35,7 +35,7 @@ vm/          Python fetcher + analyzer (runs inside Kata). Container image: mail
 host/        run-once.sh, systemd units, nerdctl network/firewall setup, Ollama container, burn.sh, gmail-auth.py
 desktop/     Tauri 2 app (src-tauri/ Rust, src/ React)
 fixtures/    generated demo mailboxes (see demo-mail-fixtures skill)
-docs/        PRD, ROADMAP (build-day schedule), CONTRACT (frozen interfaces between tracks), TONIGHT (pre-build checklist), prompts/ (track prompts)
+docs/        PRD, ROADMAP (build-day schedule), CONTRACT (frozen interfaces between tracks), TONIGHT (pre-build checklist), DEMO-MAILS (accounts, routing, writer styles, seed and demo texts), prompts/ (track prompts)
 plugins/     skills marketplace: team-skills (ours), superpowers + ui-ux-pro-max (third-party, synced)
 scripts/     marketplace tooling, setup-dev.sh (dev-PC setup)
 ```
