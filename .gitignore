@@ -1,0 +1,15 @@
+dist/
+.DS_Store
+.claude/settings.local.json
+
+# secrets: never commit
+client_secret*.json
+gmail-token*.json
+secrets/
+.env
+.env.*
+!.env.example
+
+# generated
+fixtures/demo/
+__pycache__/

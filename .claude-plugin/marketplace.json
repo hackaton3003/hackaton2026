@@ -1,0 +1,28 @@
+{
+  "name": "hackaton2026",
+  "owner": {
+    "name": "hackaton3003"
+  },
+  "metadata": {
+    "description": "Shared Claude skills for the hackaton2026 team."
+  },
+  "plugins": [
+    {
+      "name": "team-skills",
+      "source": "./plugins/team-skills",
+      "description": "Skills written by the team."
+    },
+    {
+      "name": "superpowers",
+      "source": "./plugins/superpowers",
+      "description": "Development workflow skills from obra/superpowers: brainstorming, planning, TDD, systematic debugging, code review, git worktrees and subagent-driven development.",
+      "category": "development"
+    },
+    {
+      "name": "ui-ux-pro-max",
+      "source": "./plugins/ui-ux-pro-max",
+      "description": "UI/UX design skills from nextlevelbuilder/ui-ux-pro-max-skill: styles, palettes, typography, design systems, brand, banners, slides and shadcn/Tailwind styling.",
+      "category": "design"
+    }
+  ]
+}
