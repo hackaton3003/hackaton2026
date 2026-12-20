@@ -21,6 +21,9 @@ Skills to load as you go: `team-skills:kata-nerdctl`, `team-skills:gmail-api`, `
 4. **Extraction (AN-6):** in a subprocess with rlimits and the 25 MB / 50 pages / 20 s limits. Keep every attachment's bytes.
 5. **Rules (CONTRACT §5.2):** `normalize`, `match_keywords`, `match_areas`. Read `/config/keywords.json` and `/config/areas.json`.
 6. **Analysis (CONTRACT §5.3):** the `Analysis` schema **including distress**, and an operator-context block built from `/config/people-context.json` plus the area name from `areas.json`. Two nonces, all marker families stripped from mail content, validated output with one retry, the model taken from `/config/settings.json`.
+   - **Language drift (seen in tonight's smoke test):** qwen2.5 switched to Chinese partway through an answer.
+     - Count it as invalid output if a `*_he` field contains any CJK characters, or if less than 60% of its letters are Hebrew. Retry once; if it fails again, mark the analysis `failed`.
+     - For `qwen3*` models, send `"think": false` in the `/api/chat` request.
 7. **Run output (CONTRACT §2, §4):** write `run.sqlite` exactly as in the DDL, then `mail_trigger` rows (including `distress` ≥ `distress_threshold`), `style_features = json.dumps(compute_style(body_text, original_sent_at))`, eml and attachments, then `state.json`, then `DONE` last. A failed run still writes `run_info` with `result='error'`, then `DONE`.
 8. **`host/`:**
    - `setup-host.sh`: `host/bootstrap-demo.sh` already created the service user `mailsentinel` and the `$DATA` skeleton, so keep this idempotent with it. It creates the service user `mailsentinel` if missing, the `$DATA` tree with the permissions from ENV-4, the `mailnet` network with the nftables allowlist (DNS, Google OAuth and Gmail endpoints, Ollama), and recreates the Ollama container on `mailnet` (the `ollama` volume keeps the models already pulled).

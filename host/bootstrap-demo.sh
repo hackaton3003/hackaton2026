@@ -58,21 +58,39 @@ else bad "nerdctl + containerd" "re-run without --check"; fi
 
 echo "== 4. Kata Containers 3.x =="
 host_kernel=$(uname -r)
-if have kata-runtime && kata-runtime check >/dev/null 2>&1; then ok "kata-runtime check"
-elif ask "Install Kata static release ${KATA_VERSION:-latest} to /opt/kata?"; then
-  tag=latest; [[ -n ${KATA_VERSION:-} ]] && tag="$KATA_VERSION"
-  sudo apt-get install -y zstd xz-utils >/dev/null
-  url=$(gh_asset kata-containers/kata-containers '^kata-static-.*-amd64\.tar\.(xz|zst)$' "$tag") && echo "  $url" &&
-  curl -fL "$url" -o "$TMP/$(basename "$url")" && sudo tar -C / -xf "$TMP/$(basename "$url")" &&
-  sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2 &&
-  sudo ln -sf /opt/kata/bin/kata-runtime /usr/local/bin/kata-runtime &&
-  sudo systemctl restart containerd
-  kata-runtime check >/dev/null 2>&1 && ok "kata-runtime check" || bad "kata-runtime check" "see: kata-runtime check (KVM modules? BIOS?)"
-else bad "Kata" "re-run without --check"; fi
-if have nerdctl && have kata-runtime; then
-  vm_kernel=$(sudo nerdctl run --rm --runtime io.containerd.kata.v2 docker.io/library/alpine:3 uname -r 2>/dev/null)
-  [[ -n $vm_kernel && $vm_kernel != "$host_kernel" ]] && ok "Kata test VM boots (guest kernel $vm_kernel)" \
-    || bad "Kata test VM boots" "guest kernel '${vm_kernel:-none}' vs host '$host_kernel'; use the kata-ops agent"
+kata_latest3() {  # newest non-prerelease 3.x tag (Kata 4.x has a different layout; the PRD/skill target 3.x)
+  curl -fsSL "https://api.github.com/repos/kata-containers/kata-containers/releases?per_page=100" | python3 -c '
+import json,re,sys
+tags=[r["tag_name"] for r in json.load(sys.stdin) if not r["prerelease"] and re.fullmatch(r"3\.\d+\.\d+", r["tag_name"])]
+print(max(tags, key=lambda t: tuple(map(int, t.split(".")))))'
+}
+kata_ok() { [[ -x /usr/local/bin/kata-runtime ]] && sudo /usr/local/bin/kata-runtime check >/dev/null 2>&1; }
+if kata_ok; then ok "kata-runtime check ($(/usr/local/bin/kata-runtime --version 2>/dev/null | head -1))"
+else
+  want=${KATA_VERSION:-$(kata_latest3)}
+  if [[ -z $want ]]; then bad "Kata" "could not find a 3.x release; set KATA_VERSION=3.x.y"
+  elif ask "Install Kata static $want to /opt/kata (replaces any earlier /opt/kata, e.g. the 4.x from a previous run)?"; then
+    sudo apt-get install -y zstd xz-utils >/dev/null
+    url=$(gh_asset kata-containers/kata-containers '^kata-static-.*-amd64\.tar\.(xz|zst)$' "$want") && echo "  $url" &&
+    curl -fL "$url" -o "$TMP/$(basename "$url")" &&
+    sudo rm -rf /opt/kata /usr/local/bin/kata-runtime /usr/local/bin/containerd-shim-kata-v2 &&
+    sudo tar -C / -xf "$TMP/$(basename "$url")"
+    for b in containerd-shim-kata-v2 kata-runtime; do
+      [[ -x /opt/kata/bin/$b ]] && sudo ln -sf "/opt/kata/bin/$b" "/usr/local/bin/$b" || echo "  missing /opt/kata/bin/$b in this release"
+    done
+    sudo systemctl restart containerd
+    if kata_ok; then ok "kata-runtime check (Kata $want)"
+    else bad "kata-runtime check" "output below; paste it to the coordinator / kata-ops agent"
+      sudo /usr/local/bin/kata-runtime check 2>&1 | tail -15 | sed 's/^/    /'
+    fi
+  else bad "Kata" "re-run without --check"; fi
+fi
+if have nerdctl && [[ -x /usr/local/bin/containerd-shim-kata-v2 ]]; then
+  vm_kernel=$(timeout 120 sudo nerdctl run --rm --runtime io.containerd.kata.v2 docker.io/library/alpine:3 uname -r 2>"$TMP/kata-boot.err")
+  if [[ -n $vm_kernel && $vm_kernel != "$host_kernel" ]]; then ok "Kata test VM boots (guest kernel $vm_kernel)"
+  else bad "Kata test VM boots" "guest kernel '${vm_kernel:-none}' vs host '$host_kernel'; error below"
+    tail -10 "$TMP/kata-boot.err" | sed 's/^/    /'
+  fi
 fi
 
 echo "== 5. NVIDIA Container Toolkit (CDI) =="
@@ -105,10 +123,20 @@ for m in $want; do
   elif [[ $CHECK == 0 ]] && ollama pull "$m"; then ok "model $m (pulled)"
   else bad "model $m" "sudo nerdctl exec ollama ollama pull $m (check the tag on ollama.com)"; fi
 done
+he_share() {  # share of Hebrew among all letters; 0 if any CJK appears (language drift)
+  python3 -c '
+import sys,unicodedata
+t=sys.stdin.read()
+if any("\u3000"<=c<="\u9fff" or "\uac00"<=c<="\ud7af" for c in t): print(0); sys.exit()
+L=[c for c in t if c.isalpha()]; print(int(100*sum("\u05d0"<=c<="\u05ea" for c in L)/max(1,len(L))))'
+}
 for m in $MODELS; do
   ollama list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$m" || continue
-  out=$(timeout 180 sudo nerdctl exec ollama ollama run "$m" "Translate to Hebrew, answer with the translation only: Good morning, be careful today." 2>/dev/null | head -c 200)
-  [[ $out =~ [א-ת] ]] && ok "smoke $m: $out" || bad "smoke $m" "no Hebrew output (got: ${out:0:60})"
+  think=(); [[ $m == qwen3* ]] && think=(--think=false)
+  out=$(timeout 180 sudo nerdctl exec ollama ollama run "${think[@]}" "$m" "Translate to Hebrew. Answer with the Hebrew translation only, no other language: Good morning, be careful today." 2>/dev/null | tr '\n' ' ' | head -c 160)
+  share=$(printf '%s' "$out" | he_share)
+  [[ $share -ge 70 ]] && ok "smoke $m (${share}% Hebrew): $out" \
+    || bad "smoke $m" "only ${share}% Hebrew / language drift (got: ${out:0:80}); note it for the eval"
 done
 ollama ps 2>/dev/null | sed 's/^/  /'   # PROCESSOR column should say GPU
 
@@ -144,7 +172,9 @@ sudo test -s "$DATA/secrets/client_secret.json" && ok "client_secret.json in pla
 
 echo "== 10. dev deps (Rust, Node, Tauri libs) =="
 flags=(--demo); [[ $YES == 1 ]] && flags+=(-y); [[ $CHECK == 1 ]] && flags+=(--check)
-"$REPO/scripts/setup-dev.sh" "${flags[@]}" | sed -n '/== setup-dev summary ==/,$p' | sed 's/^/  /'
+if [[ -x $REPO/scripts/setup-dev.sh ]]; then
+  "$REPO/scripts/setup-dev.sh" "${flags[@]}" | sed -n '/== setup-dev summary ==/,$p' | sed 's/^/  /'
+else bad "dev deps" "run this script from a git clone of the repo (host/bootstrap-demo.sh), not a lone copy"; fi
 
 summary
 if printf '%s\n' "${ROWS[@]}" | grep -q '^✗'; then echo "NOT READY: fix the ✗ lines and re-run"; exit 1; fi
