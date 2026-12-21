@@ -35,12 +35,15 @@ const PHASES: [&str; 4] = ["staging", "iso", "burn", "verify"];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProgressEvent {
+    /// The plan this event belongs to (CONTRACT §7): `BurnStarted.plan_id`.
+    pub plan_id: String,
     pub phase: String,
     pub percent: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DoneEvent {
+    pub plan_id: String,
     pub ok: bool,
     pub disc_id: Option<i64>,
     pub error: Option<String>,
@@ -440,11 +443,18 @@ impl Burner {
         let (env, shared) = (env.clone(), Arc::clone(&self.inner));
         let (email, week_start, label) = (email.to_string(), week_start.to_string(), label.to_string());
         let started_for_pending = started.clone();
+        let plan_id = started.plan_id.clone();
         std::thread::spawn(move || {
             let emit = Arc::clone(&env.emit);
             let outcome = pump(
                 child,
-                |phase, pct| emit(Event::Progress(ProgressEvent { phase: phase.to_string(), percent: pct })),
+                |phase, pct| {
+                    emit(Event::Progress(ProgressEvent {
+                        plan_id: plan_id.clone(),
+                        phase: phase.to_string(),
+                        percent: pct,
+                    }));
+                },
                 |c| reap_clearing(&shared, c),
             );
             let reinsert = outcome == Outcome::Bad("reinsert_disc".into());
@@ -491,7 +501,12 @@ impl Burner {
                     remove_plan(&plan);
                 }
             }
-            emit(Event::Done(DoneEvent { ok: matches!(outcome, Outcome::Ok(_)) && error.is_none(), disc_id, error }));
+            emit(Event::Done(DoneEvent {
+                plan_id,
+                ok: matches!(outcome, Outcome::Ok(_)) && error.is_none(),
+                disc_id,
+                error,
+            }));
         });
         Ok(started)
     }
@@ -657,6 +672,26 @@ mod tests {
 
     fn ok_script() -> String {
         format!("echo PROGRESS staging 0; echo PROGRESS burn 50; echo 'RESULT ok {}'", sha('e'))
+    }
+
+    #[test]
+    fn events_carry_the_plan_id_of_their_burn() {
+        let r = rig(&ok_script());
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap();
+        let mut progress = 0;
+        loop {
+            match r.events.recv_timeout(Duration::from_secs(20)).expect("no done event") {
+                Event::Progress(p) => {
+                    assert_eq!(p.plan_id, s.plan_id);
+                    progress += 1;
+                }
+                Event::Done(d) => {
+                    assert_eq!(d.plan_id, s.plan_id);
+                    break;
+                }
+            }
+        }
+        assert!(progress >= 1, "the stand-in script reports progress");
     }
 
     #[test]

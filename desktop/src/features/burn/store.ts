@@ -44,10 +44,11 @@ const IDLE: Omit<BurnState, "finished" | "series"> = {
 let state: BurnState = { ...IDLE, finished: 0, series: null };
 const subscribers = new Set<() => void>();
 let listening = false;
-// Each start() call gets a generation: answers to an older call are dropped. burn://progress and
-// burn://done carry no plan_id yet (a CONTRACT §7 question), so events are only taken while the
-// current call is in flight, and start_burn's refusal always wins over events that arrived meanwhile.
+// Each start() call gets a generation: answers to an older call are dropped. Events carry the plan_id
+// of their burn (CONTRACT §7): once start_burn has answered, an event of another plan is dropped.
+// Before that answer, events are taken while the call is in flight, and start_burn's refusal wins.
 let generation = 0;
+const mine = (planId: string) => state.started === null || state.started.plan_id === planId;
 
 function set(next: Partial<BurnState>) {
   state = { ...state, ...next };
@@ -61,10 +62,10 @@ function listenOnce() {
   listening = true;
   // burn.sh may report before start_burn's answer arrives, so "starting" takes events too.
   void burnEvents.onProgress((e) => {
-    if (active()) set({ status: "running", phase: e.phase, percent: Math.max(0, Math.min(100, Math.round(e.percent))) });
+    if (active() && mine(e.plan_id)) set({ status: "running", phase: e.phase, percent: Math.max(0, Math.min(100, Math.round(e.percent))) });
   });
   void burnEvents.onDone((e) => {
-    if (!active()) return;
+    if (!active() || !mine(e.plan_id)) return;
     const s = state.started;
     const more = e.ok && s !== null && s.disc_no < s.discs_total && state.email && state.week_start;
     set({

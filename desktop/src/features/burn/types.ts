@@ -43,5 +43,6 @@ export interface DiscRow {
 export type BurnPhase = "staging" | "iso" | "burn" | "verify";
 export const BURN_PHASES: readonly BurnPhase[] = ["staging", "iso", "burn", "verify"];
 
-export interface BurnProgressEvent { phase: BurnPhase; percent: number }
-export interface BurnDoneEvent { ok: boolean; disc_id: number | null; error: string | null }
+/** `plan_id` is `BurnStarted.plan_id` of the burn the event belongs to (CONTRACT §7). */
+export interface BurnProgressEvent { plan_id: string; phase: BurnPhase; percent: number }
+export interface BurnDoneEvent { plan_id: string; ok: boolean; disc_id: number | null; error: string | null }
