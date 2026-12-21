@@ -482,7 +482,38 @@ def test_check_failed_keeps_run_times_and_sets_attempt():
     assert s["last_started_at"] == prev["last_started_at"] and s["last_finished_at"] == prev["last_finished_at"]
     assert s["next_run_at"] == plan["next_run_at"] and s["running"] is False
     assert s["last_check"] == {"ok": False, "code": "GMAIL_UNREACHABLE", "at": s["last_attempt_at"]}
+    req = "2026-12-21T15:02:00+00:00"  # a request 2 min ahead is used up too (D110)
+    s2 = check_failed(now, {**plan, "last_request_at": req}, prev, "OLLAMA_DOWN")
+    assert s2["last_request_at"] == req
+    assert check_failed(now, plan, {**prev, "last_request_at": req}, "OLLAMA_DOWN")["last_request_at"] == req
     import pytest
 
     with pytest.raises(ValueError):
         check_failed(now, plan, prev, "BOGUS")
+
+
+def _tick_after_failed_check(prev: dict, minutes_later: int) -> sched.Decision:
+    """A scheduled run at NOW fails its reachability check; decide again some minutes later."""
+    d = sched.decide(NOW, {}, prev, None, rand_seconds=low)
+    assert d.run
+    after = sched.check_failed(NOW, d.state, prev, "GMAIL_UNREACHABLE")
+    return sched.decide(NOW + timedelta(minutes=minutes_later), {}, after, None, rand_seconds=low)
+
+
+def test_failed_check_waits_an_interval_not_a_tick():
+    """Code review (important): during an outage the check runs once per interval, not every minute (D113)."""
+    prev = sched_file(last_started_at=ago(minutes=10), last_finished_at=ago(minutes=9), next_run_at=iso(NOW))
+    assert not _tick_after_failed_check(prev, 1).run
+    assert not _tick_after_failed_check(prev, 9).run
+    assert _tick_after_failed_check(prev, 10).run
+
+
+def test_failed_check_after_a_clock_move_back_waits_too():
+    prev = sched_file(last_started_at=ahead(hours=2), last_finished_at=ahead(hours=2), next_run_at=ahead(hours=2))
+    assert not _tick_after_failed_check(prev, 1).run
+    assert _tick_after_failed_check(prev, 10).run
+
+
+def test_a_future_failed_attempt_doesnt_block_the_schedule():
+    prev = sched_file(last_started_at=ago(minutes=10), next_run_at=iso(NOW), last_attempt_at=ahead(hours=3))
+    assert sched.decide(NOW, {}, prev, None).run
