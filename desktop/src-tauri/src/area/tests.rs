@@ -286,6 +286,7 @@ mod levels {
         c.execute_batch(
             "UPDATE person SET current_area_id = 'a1' WHERE email = 'w@x';
              UPDATE person SET current_area_id = 'a2' WHERE email = 'v@x';
+             UPDATE mail SET profile_area_id = (SELECT current_area_id FROM person WHERE email = person_email);
              INSERT INTO area_hit VALUES ('m1','a2','דרום'), ('m2','a2','דרום'), ('m3','a1','צפון'), ('m3','a2','דרום'), ('old','a1','צפון');",
         )
         .unwrap();
@@ -403,6 +404,25 @@ mod levels {
         c.execute("UPDATE mail SET internal_date = ?1, ingested_at = ?2 WHERE gmail_id = 'm2'", rusqlite::params![ms, ago(30)]).unwrap();
         let a2 = query_levels(&c, Local::now()).unwrap().into_iter().find(|l| l.id == "a2").unwrap();
         assert_eq!((a2.level, a2.mail_count), (6, 2), "untrusted internal_date can't pin the area");
+    }
+
+    #[test]
+    fn moving_a_person_does_not_change_past_levels() {
+        let c = setup();
+        let before = query_levels(&c, Local::now()).unwrap();
+        c.execute("UPDATE person SET current_area_id = 'a3' WHERE email = 'w@x'", []).unwrap();
+        assert_eq!(query_levels(&c, Local::now()).unwrap(), before, "AREA-2b: the area at arrival");
+        let ids: Vec<String> = query_area_mails(&c, "a1", Local::now()).unwrap().into_iter().map(|m| m.gmail_id).collect();
+        assert!(ids.contains(&"prof".to_string()), "prof arrived while w@x was in a1");
+    }
+
+    #[test]
+    fn removing_an_area_clears_the_arrival_area_of_its_mails() {
+        let c = setup();
+        let keep: Vec<Area> = query_areas(&c).unwrap().into_iter().filter(|x| x.id != "a1").collect();
+        save_areas_db(&c, &keep).expect("profile_area_id must not block the removal (FK)");
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM mail WHERE profile_area_id = 'a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

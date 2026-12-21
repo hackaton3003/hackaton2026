@@ -1,16 +1,21 @@
 //! Incident correlation (track C, PRD §12.3, INC-1..3).
 //!
 //! Mails with threat >= `inc_threat_min` from at least `inc_min_people` different people that belong to
-//! the same area (AREA-2: its `area_hit` rows; AREA-2b: else the sender's profile area) within
+//! the same area (AREA-2: its `area_hit` rows; AREA-2b: else `mail.profile_area_id`, the sender's area when the
+//! mail was first ingested, so moving a person never changes a past incident) within
 //! `inc_window_h` hours form one incident. Plain code over app.sqlite, no model call (INC-3).
 //!
-//! "Within the window" is read as: every mail of an incident was sent within `inc_window_h` hours of the
-//! incident's first mail (the PRD does not say whether the window slides along a chain; this is the
-//! literal reading and the one place to change is `cluster`).
+//! Time base (INC-1, PO 2026-12-21): the same as AREA-3, `area::received_at` (Gmail receive time with its
+//! clamps; the send time clamped in fixture mode). The `Date:` header is for display only: a backdated or
+//! far-future header changes neither the grouping nor the order. The window is measured from the
+//! incident's first mail, with no chaining (`cluster`).
+//!
+//! Cost: `cluster` is linear after the sort; an ingest recomputes only the areas that got a new mail
+//! (`recompute_touched`); the settings, profile and area saves recompute everything (`recompute_all`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{DateTime, Duration, FixedOffset};
+use chrono::{DateTime, Duration, FixedOffset, Local};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -30,9 +35,14 @@ pub struct IncidentMail {
     pub gmail_id: String,
     pub person_email: String,
     pub person_name: Option<String>,
+    /// The `Date:` header as stored: display only (it is sender-controlled).
     pub sent_at: String,
+    /// When the mail reached the central inbox (`area::received_at`), RFC 3339; what the window and the
+    /// order use. Empty when no usable time exists.
+    pub received_at: String,
     pub threat: i64,
     pub summary_he: Option<String>,
+    /// Handled (IMP-6), or not important at all (no `important` row: nothing could ever be handled).
     pub handled: bool,
 }
 
@@ -57,8 +67,8 @@ pub struct Incident {
 pub struct Candidate {
     pub gmail_id: String,
     pub person: String,
+    /// `area::received_at`: the window and the order.
     pub at: DateTime<FixedOffset>,
-    pub sent_at: String,
     pub threat: i64,
 }
 
@@ -69,51 +79,82 @@ pub struct Candidate {
 pub fn cluster(mut c: Vec<Candidate>, window: Duration, min_people: usize) -> Vec<Vec<Candidate>> {
     c.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.gmail_id.cmp(&b.gmail_id)));
     let mut out = Vec::new();
-    let mut i = 0;
+    // [i, j) is the window that starts at mail i: both ends only move forward (the start's end moves
+    // later as the start does), and `people` counts the distinct people inside, so the loop is linear.
+    let (mut i, mut j) = (0, 0);
+    let mut people: HashMap<&str, usize> = HashMap::new();
     while i < c.len() {
         let end = c[i].at + window;
-        let j = (i..c.len()).take_while(|&k| c[k].at <= end).last().unwrap_or(i);
-        let people: BTreeSet<&str> = c[i..=j].iter().map(|m| m.person.as_str()).collect();
+        while j < c.len() && c[j].at <= end {
+            *people.entry(c[j].person.as_str()).or_insert(0) += 1;
+            j += 1;
+        }
         if people.len() >= min_people {
-            out.push(c[i..=j].to_vec());
-            i = j + 1;
+            out.push(c[i..j].to_vec());
+            i = j; // the next window starts after this incident (no chaining)
+            people.clear();
         } else {
+            let gone = c[i].person.as_str();
+            if let Some(n) = people.get_mut(gone) {
+                *n -= 1;
+                if *n == 0 {
+                    people.remove(gone);
+                }
+            }
             i += 1;
         }
     }
     out
 }
 
-/// Mails with enough threat, once per area they belong to: AREA-2 (area_hit), else AREA-2b (the sender's
-/// profile area). Only areas that exist; mails whose send time can't be read are left out and logged.
-fn candidates(conn: &Connection, threat_min: i64) -> Result<BTreeMap<String, Vec<Candidate>>, String> {
+/// Mails with enough threat, once per area they belong to: AREA-2 (area_hit), else AREA-2b
+/// (`mail.profile_area_id`, the sender's area at arrival). Only areas that exist (and, with `only`, only those); mails with no usable receive time
+/// are left out and logged.
+fn candidates(
+    conn: &Connection,
+    threat_min: i64,
+    now: DateTime<Local>,
+    only: Option<&BTreeSet<String>>,
+) -> Result<BTreeMap<String, Vec<Candidate>>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT gmail_id, person_email, sent_at, threat, area_id FROM (
-               SELECT m.gmail_id, m.person_email, m.original_sent_at AS sent_at, an.threat, h.area_id
+            "SELECT gmail_id, person_email, sent_raw, internal_date, ingested_at, threat, area_id FROM (
+               SELECT m.gmail_id, m.person_email, m.original_sent_at AS sent_raw, m.internal_date, m.ingested_at,
+                      an.threat, h.area_id
                  FROM mail m JOIN analysis an ON an.mail_gmail_id = m.gmail_id
                  JOIN area_hit h ON h.mail_gmail_id = m.gmail_id
                 WHERE an.threat >= ?1
                UNION ALL
-               SELECT m.gmail_id, m.person_email, m.original_sent_at, an.threat, p.current_area_id
+               SELECT m.gmail_id, m.person_email, m.original_sent_at, m.internal_date, m.ingested_at,
+                      an.threat, m.profile_area_id
                  FROM mail m JOIN analysis an ON an.mail_gmail_id = m.gmail_id
-                 JOIN person p ON p.email = m.person_email
-                WHERE an.threat >= ?1 AND p.current_area_id IS NOT NULL
+                WHERE an.threat >= ?1 AND m.profile_area_id IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM area_hit h WHERE h.mail_gmail_id = m.gmail_id)
              ) WHERE area_id IN (SELECT id FROM area)",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([threat_min], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
     let mut by_area: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for row in rows {
-        let (gmail_id, person, sent_at, threat, area) = row.map_err(|e| e.to_string())?;
-        match DateTime::parse_from_rfc3339(&sent_at) {
-            Ok(at) => by_area.entry(area).or_default().push(Candidate { gmail_id, person, at, sent_at, threat }),
-            Err(e) => log::warn!("incident: mail {gmail_id} has an unreadable send time ({e}), not counted"),
+        let (gmail_id, person, sent_raw, internal, ingested, threat, area) = row.map_err(|e| e.to_string())?;
+        if only.is_some_and(|o| !o.contains(&area)) {
+            continue;
+        }
+        match crate::area::received_at(internal, &sent_raw, &ingested, now) {
+            Some(at) => by_area.entry(area).or_default().push(Candidate { gmail_id, person, at, threat }),
+            None => log::warn!("incident: mail {gmail_id} has no usable receive time, not counted"),
         }
     }
     Ok(by_area)
@@ -123,12 +164,17 @@ fn candidates(conn: &Connection, threat_min: i64) -> Result<BTreeMap<String, Vec
 /// An incident keeps its id as long as it shares a mail with an earlier one in the same area, so the
 /// ids the screen keys on stay put while a card grows.
 pub fn recompute(conn: &Connection) -> Result<(), String> {
+    recompute_at(conn, Local::now(), None)
+}
+
+/// `recompute` for the areas in `only` (None: all): their incidents are rebuilt, every other area's stay.
+pub fn recompute_at(conn: &Connection, now: DateTime<Local>, only: Option<&BTreeSet<String>>) -> Result<(), String> {
     let threat_min = setting_i64(conn, "inc_threat_min").unwrap_or(5);
     let window = Duration::hours(setting_i64(conn, "inc_window_h").unwrap_or(6).clamp(1, 720));
     let min_people = usize::try_from(setting_i64(conn, "inc_min_people").unwrap_or(2).max(2)).unwrap_or(2);
 
     let mut found: Vec<(String, Vec<Candidate>)> = Vec::new();
-    for (area, list) in candidates(conn, threat_min)? {
+    for (area, list) in candidates(conn, threat_min, now, only)? {
         for group in cluster(list, window, min_people) {
             found.push((area.clone(), group));
         }
@@ -145,12 +191,15 @@ pub fn recompute(conn: &Connection) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (id, area, mail) = row.map_err(|e| e.to_string())?;
+            if only.is_some_and(|o| !o.contains(&area)) {
+                continue;
+            }
             let e = existing.entry(id).or_insert_with(|| (area, BTreeSet::new()));
             e.1.extend(mail);
         }
     }
 
-    let now = now_iso();
+    let stamp = now_iso();
     let mut kept: BTreeSet<i64> = BTreeSet::new();
     for (area, group) in &found {
         let ids: BTreeSet<&str> = group.iter().map(|m| m.gmail_id.as_str()).collect();
@@ -165,7 +214,7 @@ pub fn recompute(conn: &Connection) -> Result<(), String> {
             Some(id) => {
                 conn.execute(
                     "UPDATE incident SET started_at=?2, ended_at=?3, max_threat=?4, person_count=?5, updated_at=?6 WHERE id=?1",
-                    params![id, first.sent_at, last.sent_at, max_threat, people, now],
+                    params![id, first.at.to_rfc3339(), last.at.to_rfc3339(), max_threat, people, stamp],
                 )
                 .map_err(|e| e.to_string())?;
                 conn.execute("DELETE FROM incident_mail WHERE incident_id=?1", [id]).map_err(|e| e.to_string())?;
@@ -174,7 +223,7 @@ pub fn recompute(conn: &Connection) -> Result<(), String> {
             None => {
                 conn.execute(
                     "INSERT INTO incident(area_id, started_at, ended_at, max_threat, person_count, updated_at) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![area, first.sent_at, last.sent_at, max_threat, people, now],
+                    params![area, first.at.to_rfc3339(), last.at.to_rfc3339(), max_threat, people, stamp],
                 )
                 .map_err(|e| e.to_string())?;
                 conn.last_insert_rowid()
@@ -199,8 +248,49 @@ pub fn recompute(conn: &Connection) -> Result<(), String> {
 /// (`conn` is the transaction, under a savepoint). An `Err` rolls back only this hook's
 /// changes; it is logged and never blocks the ingest.
 pub fn on_ingested(conn: &Connection) -> Result<(), String> {
-    recompute(conn)
+    recompute_touched(conn, Local::now())
 }
+
+/// The ingest's recompute: only the areas that got a mail since the last recompute wrote an incident.
+/// `ingested_at` keeps a mail's FIRST ingest time, and every recompute that finds an incident stamps its
+/// `updated_at`; a mail first ingested at or after the newest stamp may not be in any incident yet. (A
+/// superset is safe: a failed or empty recompute leaves the stamp, and the next ingest widens again.)
+pub fn recompute_touched(conn: &Connection, now: DateTime<Local>) -> Result<(), String> {
+    let since: String = conn
+        .query_row("SELECT COALESCE(MAX(updated_at), '') FROM incident", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT area_id FROM (
+               SELECT h.area_id, m.ingested_at FROM mail m JOIN area_hit h ON h.mail_gmail_id = m.gmail_id
+               UNION ALL
+               SELECT m.profile_area_id, m.ingested_at FROM mail m WHERE m.profile_area_id IS NOT NULL
+             ) WHERE area_id IS NOT NULL AND ingested_at >= ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let touched: BTreeSet<String> = stmt
+        .query_map([since], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    if touched.is_empty() {
+        return Ok(());
+    }
+    recompute_at(conn, now, Some(&touched))
+}
+
+/// For the settings, profile and area saves (INC-1: the thresholds, the areas and who is in them can all
+/// change what is an incident): rebuild every incident, outside any ingest. A failure is logged, never
+/// returned: the save that called it has already succeeded.
+pub fn recompute_all(conn: &Connection) {
+    if let Err(err) = recompute(conn) {
+        log::warn!("incident recompute after a save: {err}");
+    }
+}
+
+/// What `list_incidents` returns at most (newest first), and how many of the newest incidents are read.
+const MAX_INCIDENTS: usize = 100;
+const MAX_INCIDENTS_READ: i64 = 500;
 
 /// Every incident with its people and mails (INC-2), newest first; the ones with something still
 /// unhandled come before the handled ones.
@@ -208,11 +298,12 @@ pub fn load_incidents(conn: &Connection) -> Result<Vec<Incident>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT i.id, i.area_id, COALESCE(a.name, i.area_id), i.started_at, i.ended_at, i.max_threat, i.person_count
-               FROM incident i LEFT JOIN area a ON a.id = i.area_id",
+               FROM incident i LEFT JOIN area a ON a.id = i.area_id
+              ORDER BY i.id DESC LIMIT ?1",
         )
         .map_err(|e| e.to_string())?;
     let mut out: Vec<Incident> = stmt
-        .query_map([], |r| {
+        .query_map([MAX_INCIDENTS_READ], |r| {
             Ok(Incident {
                 id: r.get(0)?,
                 area_id: r.get(1)?,
@@ -233,24 +324,28 @@ pub fn load_incidents(conn: &Connection) -> Result<Vec<Incident>, String> {
     let mut members = conn
         .prepare(
             "SELECT im.incident_id, m.gmail_id, m.person_email, p.name, m.original_sent_at, an.threat, an.summary_he,
-                    imp.handled_at IS NOT NULL
+                    imp.mail_gmail_id IS NULL OR imp.handled_at IS NOT NULL, m.internal_date, m.ingested_at
                FROM incident_mail im JOIN mail m ON m.gmail_id = im.mail_gmail_id
                JOIN person p ON p.email = m.person_email
                LEFT JOIN analysis an ON an.mail_gmail_id = m.gmail_id
                LEFT JOIN important imp ON imp.mail_gmail_id = m.gmail_id
-              ORDER BY m.original_sent_at, m.gmail_id",
+              WHERE im.incident_id IN (SELECT id FROM incident ORDER BY id DESC LIMIT ?1)",
         )
         .map_err(|e| e.to_string())?;
-    let mut by_incident: HashMap<i64, Vec<IncidentMail>> = HashMap::new();
+    let now = Local::now();
     let rows = members
-        .query_map([], |r| {
+        .query_map([MAX_INCIDENTS_READ], |r| {
+            let sent_at: String = r.get(4)?;
+            let received = crate::area::received_at(r.get(8)?, &sent_at, &r.get::<_, String>(9)?, now);
             Ok((
                 r.get::<_, i64>(0)?,
+                received,
                 IncidentMail {
                     gmail_id: r.get(1)?,
                     person_email: r.get(2)?,
                     person_name: r.get::<_, Option<String>>(3)?.filter(|n| !n.trim().is_empty()),
-                    sent_at: r.get(4)?,
+                    sent_at,
+                    received_at: received.map(|d| d.to_rfc3339()).unwrap_or_default(),
                     threat: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                     summary_he: r.get(6)?,
                     handled: r.get(7)?,
@@ -258,12 +353,17 @@ pub fn load_incidents(conn: &Connection) -> Result<Vec<Incident>, String> {
             ))
         })
         .map_err(|e| e.to_string())?;
+    type Timed = (Option<DateTime<FixedOffset>>, IncidentMail); // receive time, for the order
+    let mut by_incident: HashMap<i64, Vec<Timed>> = HashMap::new();
     for row in rows {
-        let (id, mail) = row.map_err(|e| e.to_string())?;
-        by_incident.entry(id).or_default().push(mail);
+        let (id, at, mail) = row.map_err(|e| e.to_string())?;
+        by_incident.entry(id).or_default().push((at, mail));
     }
     for inc in &mut out {
-        inc.mails = by_incident.remove(&inc.id).unwrap_or_default();
+        // oldest first by receive time (an instant, not a string), then id
+        let mut list = by_incident.remove(&inc.id).unwrap_or_default();
+        list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.gmail_id.cmp(&b.1.gmail_id)));
+        inc.mails = list.into_iter().map(|(_, m)| m).collect();
         let mut seen = BTreeSet::new();
         inc.people = inc
             .mails
@@ -273,7 +373,10 @@ pub fn load_incidents(conn: &Connection) -> Result<Vec<Incident>, String> {
             .collect();
         inc.all_handled = !inc.mails.is_empty() && inc.mails.iter().all(|m| m.handled);
     }
-    out.sort_by(|a, b| a.all_handled.cmp(&b.all_handled).then_with(|| b.ended_at.cmp(&a.ended_at)).then(b.id.cmp(&a.id)));
+    // unhandled first, then the newest end (an instant: the stored strings can carry different offsets)
+    let end = |i: &Incident| DateTime::parse_from_rfc3339(&i.ended_at).ok();
+    out.sort_by(|a, b| a.all_handled.cmp(&b.all_handled).then_with(|| end(b).cmp(&end(a))).then(b.id.cmp(&a.id)));
+    out.truncate(MAX_INCIDENTS);
     Ok(out)
 }
 
@@ -292,7 +395,6 @@ mod tests {
             gmail_id: id.into(),
             person: person.into(),
             at: DateTime::parse_from_rfc3339(at).unwrap(),
-            sent_at: at.into(),
             threat: 8,
         }
     }
@@ -384,9 +486,9 @@ mod tests {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO mail(gmail_id, run_id, person_email, attribution_method, original_sent_at, date_source, week_start, subject, raw_path, headers_text, body_text, analysis_state, ingested_at)
-             VALUES (?1,'r',?2,'direct',?3,'header','2026-12-20','s','p','','','analyzed','t')",
-            params![id, person, sent],
+            "INSERT INTO mail(gmail_id, run_id, person_email, attribution_method, original_sent_at, date_source, week_start, subject, raw_path, headers_text, body_text, analysis_state, ingested_at, profile_area_id)
+             VALUES (?1,'r',?2,'direct',?3,'header','2026-12-20','s','p','','','analyzed','t',?4)",
+            params![id, person, sent, area_profile],
         )
         .unwrap();
         c.execute(
@@ -419,6 +521,29 @@ mod tests {
         assert_eq!(inc[0].mails[0].summary_he.as_deref(), Some("סיכום"));
         assert_eq!(inc[0].started_at, "2026-12-20T10:00:00+02:00");
         assert_eq!(inc[0].ended_at, "2026-12-20T10:07:00+02:00");
+    }
+
+    #[test]
+    fn moving_a_person_does_not_change_a_past_incident() {
+        // AREA-2b at arrival: the area is the one stored on the mail, not the sender's current one
+        let c = db();
+        mail(&c, "m1", "p1@x", Some("a1"), "2026-12-20T10:00:00+02:00", 8, None);
+        mail(&c, "m2", "p2@x", Some("a1"), "2026-12-20T10:07:00+02:00", 8, None);
+        recompute(&c).unwrap();
+        let before = load_incidents(&c).unwrap();
+        assert_eq!((before.len(), before[0].area_id.as_str()), (1, "a1"));
+        c.execute("UPDATE person SET current_area_id='a2'", []).unwrap(); // both move to a2
+        recompute(&c).unwrap();
+        assert_eq!(load_incidents(&c).unwrap(), before, "the old incident stays in a1");
+        // a mail that arrives after the move belongs to a2, alone: no new incident
+        mail(&c, "m3", "p3@x", Some("a2"), "2026-12-20T10:10:00+02:00", 8, None);
+        recompute(&c).unwrap();
+        assert_eq!(counts(&c), (1, 2));
+        // a person with a profile area but a mail stored with none (arrived before any area): not counted
+        c.execute("UPDATE mail SET profile_area_id=NULL WHERE gmail_id='m3'", []).unwrap();
+        c.execute("UPDATE person SET current_area_id='a1' WHERE email='p3@x'", []).unwrap();
+        recompute(&c).unwrap();
+        assert_eq!(counts(&c), (1, 2));
     }
 
     #[test]
@@ -512,5 +637,138 @@ mod tests {
         assert_eq!(inc.people[0], IncidentPerson { email: "p1@x".into(), name: Some("נועה".into()) });
         c.execute("UPDATE important SET handled_at='t'", []).unwrap();
         assert!(load_incidents(&c).unwrap()[0].all_handled);
+    }
+
+    // ---- INC-1 time base (AREA-3), cost, handled ----
+
+    fn received(c: &Connection, id: &str, internal_ms: i64, ingested: &str) {
+        c.execute("UPDATE mail SET internal_date=?2, ingested_at=?3 WHERE gmail_id=?1", params![id, internal_ms, ingested]).unwrap();
+    }
+    fn ms(rfc: &str) -> i64 {
+        DateTime::parse_from_rfc3339(rfc).unwrap().timestamp_millis()
+    }
+    fn at(rfc: &str) -> DateTime<Local> {
+        DateTime::parse_from_rfc3339(rfc).unwrap().with_timezone(&Local)
+    }
+
+    #[test]
+    fn a_backdated_or_far_future_date_header_does_not_change_the_grouping() {
+        let now = at("2026-12-21T12:00:00+02:00");
+        // received 10:00 and 10:07 (internal_date); the headers claim 2020, 2099 and a normal time
+        let c = db();
+        mail(&c, "m1", "p1@x", None, "2020-01-01T00:00:00+00:00", 8, Some("a1"));
+        mail(&c, "m2", "p2@x", None, "2099-01-01T00:00:00+00:00", 8, Some("a1"));
+        mail(&c, "m3", "p3@x", None, "2026-12-21T10:03:00+02:00", 8, Some("a1"));
+        received(&c, "m1", ms("2026-12-21T10:00:00+02:00"), "2026-12-21T10:01:00+02:00");
+        received(&c, "m2", ms("2026-12-21T10:07:00+02:00"), "2026-12-21T10:08:00+02:00");
+        received(&c, "m3", ms("2026-12-21T10:03:00+02:00"), "2026-12-21T10:04:00+02:00");
+        recompute_at(&c, now, None).unwrap();
+        let inc = load_incidents(&c).unwrap();
+        assert_eq!(inc.len(), 1);
+        assert_eq!(inc[0].mails.iter().map(|m| m.gmail_id.as_str()).collect::<Vec<_>>(), ["m1", "m3", "m2"], "ordered by receive time");
+        let same = |a: &str, b: &str| DateTime::parse_from_rfc3339(a).unwrap() == DateTime::parse_from_rfc3339(b).unwrap();
+        assert!(same(&inc[0].started_at, "2026-12-21T10:00:00+02:00"), "{}", inc[0].started_at);
+        assert!(same(&inc[0].ended_at, "2026-12-21T10:07:00+02:00"), "{}", inc[0].ended_at);
+        assert_eq!(inc[0].mails[0].sent_at, "2020-01-01T00:00:00+00:00", "the header is kept for display");
+    }
+
+    #[test]
+    fn a_header_that_places_two_mails_together_does_not_make_an_incident() {
+        // received a day apart, but the headers say the same minute
+        let c = db();
+        mail(&c, "m1", "p1@x", None, "2026-12-20T10:00:00+02:00", 8, Some("a1"));
+        mail(&c, "m2", "p2@x", None, "2026-12-20T10:01:00+02:00", 8, Some("a1"));
+        received(&c, "m1", ms("2026-12-19T10:00:00+02:00"), "2026-12-19T10:01:00+02:00");
+        received(&c, "m2", ms("2026-12-20T10:00:00+02:00"), "2026-12-20T10:01:00+02:00");
+        recompute_at(&c, at("2026-12-21T12:00:00+02:00"), None).unwrap();
+        assert_eq!(counts(&c), (0, 0));
+    }
+
+    #[test]
+    fn a_receive_time_in_the_future_is_clamped_to_the_ingest() {
+        let c = db();
+        mail(&c, "m1", "p1@x", None, "2026-12-20T10:00:00+02:00", 8, Some("a1"));
+        mail(&c, "m2", "p2@x", None, "2026-12-20T10:00:00+02:00", 8, Some("a1"));
+        received(&c, "m1", ms("2099-01-01T00:00:00+00:00"), "2026-12-21T09:00:00+02:00");
+        received(&c, "m2", ms("2026-12-21T09:30:00+02:00"), "2026-12-21T09:31:00+02:00");
+        recompute_at(&c, at("2026-12-21T12:00:00+02:00"), None).unwrap();
+        let inc = load_incidents(&c).unwrap();
+        assert_eq!(inc.len(), 1, "m1 counts as received at its ingest, 09:00, not in 2099");
+        assert_eq!(inc[0].started_at, "2026-12-21T09:00:00+02:00"); // clamped to the ingest: its offset is kept
+    }
+
+    #[test]
+    fn incidents_are_ordered_by_the_instant_not_the_string() {
+        // 12:00+05:00 is 07:00Z, earlier than 09:00+00:00 although "12" > "09" as text
+        let c = db();
+        mail(&c, "m1", "p1@x", None, "x", 8, Some("a1"));
+        mail(&c, "m2", "p2@x", None, "x", 8, Some("a1"));
+        mail(&c, "m3", "p3@x", None, "x", 8, Some("a2"));
+        mail(&c, "m4", "p4@x", None, "x", 8, Some("a2"));
+        for (id, t) in [("m1", "2026-12-21T12:00:00+05:00"), ("m2", "2026-12-21T12:05:00+05:00"), ("m3", "2026-12-21T09:00:00+00:00"), ("m4", "2026-12-21T09:05:00+00:00")] {
+            received(&c, id, ms(t), t);
+        }
+        recompute_at(&c, at("2026-12-21T20:00:00+00:00"), None).unwrap();
+        let inc = load_incidents(&c).unwrap();
+        assert_eq!(inc.iter().map(|i| i.area_id.as_str()).collect::<Vec<_>>(), ["a2", "a1"], "09:05Z is later than 07:05Z");
+    }
+
+    #[test]
+    fn mail_that_is_not_important_counts_as_handled_so_a_card_can_be_closed() {
+        let c = db();
+        mail(&c, "m1", "p1@x", None, "2026-12-20T10:00:00+02:00", 8, Some("a1"));
+        mail(&c, "m2", "p2@x", None, "2026-12-20T10:07:00+02:00", 8, Some("a1"));
+        recompute(&c).unwrap();
+        assert!(load_incidents(&c).unwrap()[0].all_handled, "no important row at all: nothing to handle");
+        c.execute("INSERT INTO important(mail_gmail_id, first_triggered_at) VALUES ('m1','t')", []).unwrap();
+        assert!(!load_incidents(&c).unwrap()[0].all_handled, "one is important and open");
+        c.execute("UPDATE important SET handled_at='t'", []).unwrap();
+        assert!(load_incidents(&c).unwrap()[0].all_handled);
+    }
+
+    #[test]
+    fn an_ingest_recomputes_only_the_areas_with_a_new_mail() {
+        let c = db();
+        let now = at("2026-12-21T12:00:00+02:00");
+        for (id, p, a, t) in [("m1", "p1@x", "a1", "10:00"), ("m2", "p2@x", "a1", "10:05"), ("m3", "p3@x", "a2", "10:00"), ("m4", "p4@x", "a2", "10:05")] {
+            let tt = format!("2026-12-21T{t}:00+02:00");
+            mail(&c, id, p, None, &tt, 8, Some(a));
+            received(&c, id, ms(&tt), "2026-12-21T10:10:00+02:00");
+        }
+        recompute_touched(&c, now).unwrap();
+        assert_eq!(counts(&c), (2, 4));
+        // an a2 incident is changed by hand: an ingest that only touches a1 must leave it alone
+        c.execute("UPDATE incident SET max_threat=1 WHERE area_id='a2'", []).unwrap();
+        c.execute("UPDATE incident SET max_threat=1 WHERE area_id='a1'", []).unwrap();
+        c.execute("UPDATE incident SET updated_at='2026-12-21T10:20:00+02:00'", []).unwrap();
+        mail(&c, "m5", "p5@x", None, "2026-12-21T10:30:00+02:00", 9, Some("a1"));
+        received(&c, "m5", ms("2026-12-21T10:30:00+02:00"), "2026-12-21T10:31:00+02:00");
+        recompute_touched(&c, now).unwrap();
+        let by_area = |a: &str| -> (i64, i64) {
+            c.query_row("SELECT max_threat, person_count FROM incident WHERE area_id=?1", [a], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(by_area("a1"), (9, 3), "a1 got a mail: rebuilt");
+        assert_eq!(by_area("a2"), (1, 2), "a2 got none: untouched");
+        // no new mail at all: nothing is written
+        c.execute("UPDATE incident SET max_threat=0", []).unwrap();
+        c.execute("UPDATE incident SET updated_at='2026-12-21T11:00:00+02:00'", []).unwrap();
+        recompute_touched(&c, now).unwrap();
+        assert_eq!(by_area("a1").0, 0);
+    }
+
+    #[test]
+    fn a_long_list_is_grouped_in_linear_time() {
+        // 20 000 mails of one person, then one of another at the end: the sliding window must not rescan
+        let n = 20_000;
+        let base = DateTime::parse_from_rfc3339("2026-12-01T00:00:00+00:00").unwrap();
+        let mut v: Vec<Candidate> = (0..n)
+            .map(|k| Candidate { gmail_id: format!("{k:06}"), person: "p1".into(), at: base + Duration::seconds(k), threat: 8 })
+            .collect();
+        v.push(Candidate { gmail_id: "zz".into(), person: "p2".into(), at: base + Duration::seconds(n), threat: 8 });
+        let t = std::time::Instant::now();
+        let g = cluster(v, Duration::hours(6), 2);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].len(), n as usize + 1, "all of it is inside 6 h of the first mail");
     }
 }

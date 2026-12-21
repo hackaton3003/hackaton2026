@@ -686,15 +686,6 @@ mod tests {
         script(dir, &format!("exec 9>>'{}'; flock 9; exec sleep 30", lock.display()))
     }
 
-    /// The stand-in takes its lock a moment after it starts: wait for it before asserting.
-    fn wait_for_lock(plan: &Path) {
-        let t = Instant::now();
-        while !plan_in_use(plan) {
-            assert!(t.elapsed() < Duration::from_secs(10), "the stand-in burn.sh never took its lock");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     fn script(dir: &Path, body: &str) -> PathBuf {
         let p = dir.join("burn.sh");
         std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
@@ -1072,7 +1063,7 @@ mod tests {
         let held = dir.join("20261221T101500Z-2.json");
         let s = locking_script(tmp.path(), &held);
         let mut child = spawn(&s, &held, tmp.path()).unwrap();
-        wait_for_lock(&held);
+        wait_until_in_use(&held);
         clean_stale(&dir, None);
         assert!(!dir.join("20261221T090000Z-1.lock").exists() && !dir.join("20261221T090000Z-1.json").exists());
         assert!(dir.join("20261221T101500Z-2.lock").exists() && held.exists(), "still burning");
@@ -1287,6 +1278,16 @@ mod tests {
         assert!(!old.exists() && !dir.join("20261221T101500Z-1.d").exists());
     }
 
+    /// The stand-in burn.sh takes its lock a moment after it starts (and between fork and exec a child still
+    /// shows its parent's command line): wait for the lock before asserting.
+    fn wait_until_in_use(plan: &Path) {
+        let t = Instant::now();
+        while !plan_in_use(plan) {
+            assert!(t.elapsed() < Duration::from_secs(10), "the stand-in burn.sh never took its lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn a_plan_a_burn_sh_still_runs_on_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1298,7 +1299,7 @@ mod tests {
         std::fs::write(&old, "{}").unwrap();
         let s = locking_script(tmp.path(), &plan);
         let mut child = spawn(&s, &plan, tmp.path()).unwrap(); // bash <script> <plan>, as burn.sh is
-        wait_for_lock(&plan);
+        wait_until_in_use(&plan);
         assert!(plan_in_use(&plan) && !plan_in_use(&old));
         assert_eq!(running_plan(&dir), Some(plan.clone()));
         clean_stale(&dir, None);
@@ -1322,7 +1323,7 @@ mod tests {
         std::fs::write(&plan, "{}").unwrap();
         let s = locking_script(r.tmp.path(), &plan);
         let mut child = spawn(&s, &plan, r.tmp.path()).unwrap();
-        wait_for_lock(&plan);
+        wait_until_in_use(&plan);
         let e = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap_err();
         assert!(e.starts_with("busy"), "{e}");
         child.kill().unwrap();

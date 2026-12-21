@@ -148,6 +148,8 @@ struct MailRow {
     distress_trigger: bool,
     style_signals: Option<Vec<SignalJson>>,
     areas: Vec<String>, // area ids from area_hit
+    /// AREA-2b fallback: the sender's area when the mail was first ingested (Migration 003).
+    profile_area: Option<String>,
     /// INJ-4: family ids of `injection` triggers, from INJ_FAMILIES only (never matched text).
     injection: Vec<&'static str>,
 }
@@ -231,7 +233,8 @@ fn load(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(Vec<Person
     let mut st = conn.prepare(
         "SELECT m.gmail_id, m.person_email, m.original_sent_at, a.threat, a.distress, a.distress_reason_he,
                 EXISTS(SELECT 1 FROM important_trigger t WHERE t.mail_gmail_id = m.gmail_id AND t.type = 'distress'),
-                f.signals_json, m.internal_date, m.ingested_at
+                f.signals_json, m.internal_date, m.ingested_at,
+                (SELECT x.id FROM area x WHERE x.id = m.profile_area_id)
          FROM mail m LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id
          LEFT JOIN style_flag f ON f.mail_gmail_id = m.gmail_id",
     )?;
@@ -251,6 +254,7 @@ fn load(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(Vec<Person
                 distress_trigger: r.get(6)?,
                 style_signals: sig.map(|s| serde_json::from_str(&s).unwrap_or_default()),
                 areas: Vec::new(),
+                profile_area: r.get(10)?,
                 injection: Vec::new(),
             })
         })?
@@ -402,14 +406,15 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
         files.insert(PathBuf::from(format!("People/{}.md", p.file)), s);
     }
 
-    // Area notes (AREA-2b membership: area hits, otherwise the sender's current area).
+    // Area notes (AREA-2b membership: area hits, otherwise the sender's area when the mail
+    // arrived; moving a person later doesn't change past levels).
     for a in &areas {
         let mut level = 0i64;
         let mut count = 0usize;
         let mut linked: Vec<&str> = Vec::new();
         for m in &mails {
             let from_mail = m.areas.iter().any(|x| *x == a.id);
-            let from_profile = m.areas.is_empty() && person_by_email.get(m.person.as_str()).and_then(|p| p.area_id.as_deref()) == Some(a.id.as_str());
+            let from_profile = m.areas.is_empty() && m.profile_area.as_deref() == Some(a.id.as_str());
             if !(from_mail || from_profile) {
                 continue;
             }

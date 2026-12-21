@@ -56,7 +56,8 @@ fn setup() -> Connection {
          INSERT INTO attachment VALUES ('evil',0,'ATTACH_SECRET.pdf',NULL,NULL,'PDF',1,'h','/p','read');
          INSERT INTO important_trigger(mail_gmail_id,type,score,reason_he) VALUES ('evil','distress',8,'r');
          INSERT INTO style_flag VALUES ('evil','noa@x.com','[{{\"feature\":\"avg_sentence_len\",\"value\":4.1,\"mean\":17.3,\"std\":3.2,\"z\":-4.1}},{{\"feature\":\"distress\",\"value\":8}}]','t');
-         INSERT INTO area_hit VALUES ('m0','a2','x');",
+         INSERT INTO area_hit VALUES ('m0','a2','x');
+         UPDATE mail SET profile_area_id = 'a1';",
         yaml_str(EVIL).replace('"', "'").replace("\\n", "\n")
     ))
     .unwrap();
