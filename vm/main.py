@@ -112,11 +112,13 @@ def run(clock=time.monotonic) -> int:
             keywords = load_keywords(CONFIG)
             areas = load_areas(CONFIG)
             operator_context("")  # parses people-context.json up front: a broken file fails here (invariant 7)
-            src = make_source(os.environ, load_state(STATE))
+            prev_state = load_state(STATE)
+            src = make_source(os.environ, prev_state)
             fetched = src.fetch()
             first_run = src.first_run
             res = process(conn, src, fetched, keywords=keywords, areas=areas, model=model,
-                          distress_threshold=settings.distress_threshold, tz=tz, t0=t0, clock=clock)
+                          distress_threshold=settings.distress_threshold, tz=tz, t0=t0, clock=clock,
+                          carried=frozenset((prev_state or {}).get("pending_ids", [])))
             state = src.next_state(res.done_ids, res.pending_ids)
             pending_count = len(state["pending_ids"])
             if res.ollama_down:
@@ -169,7 +171,8 @@ class Outcome:
 
 
 def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: list[str], areas: list[dict],
-            model: str, distress_threshold: int, tz: tzinfo | None, t0: float, clock=time.monotonic) -> Outcome:
+            model: str, distress_threshold: int, tz: tzinfo | None, t0: float, clock=time.monotonic,
+            carried: frozenset[str] = frozenset()) -> Outcome:
     out = Outcome()
     slowest = MIN_ANALYSIS_S
     for i in range(len(fetched)):  # newest first (IN-7)
@@ -183,7 +186,9 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
         try:
             attribution = attribute(fm.raw, fm.internal_date, tz=tz)
             # collect() measures on time.monotonic(): map the run's extraction deadline from our clock onto it
-            atts = collect(fm.raw, deadline=time.monotonic() + EXTRACT_DEADLINE_S - (clock() - t0))
+            # a mail carried over from the last run is never deferred again: a deadline cut then stores it
+            atts = collect(fm.raw, deadline=time.monotonic() + EXTRACT_DEADLINE_S - (clock() - t0),
+                           defer=fm.gmail_id not in carried)
             text = "\n".join([attribution.subject, attribution.body_text, *(a.text for a in atts if a.text)])
             kw_hits = match_keywords(text, keywords)
             area_hits = match_areas(text, areas)

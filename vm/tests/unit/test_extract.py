@@ -343,3 +343,20 @@ def test_run_worker_timeout_never_above_the_cap(monkeypatch):
     assert ex.run_worker("text", b"x", timeout=99) == ("not_read_too_large", "")
     assert ex.run_worker("text", b"x", timeout=3.5)[0] == "not_read_too_large"
     assert seen == [ex.TIMEOUT_S, 3.5]
+
+
+def test_run_deadline_a_little_before_the_mail_end_is_the_mails_own_limit(monkeypatch):
+    """Code review: the deadline is the cause only if it takes >= CUT_SLACK_S from a worker."""
+    monkeypatch.setattr(ex, "run_worker", lambda *a, **k: ("not_read_too_large", ""))
+    t = iter([0.0, 0.0, 41.0])  # start, worker 1, worker 2 (own 19 s, the deadline leaves 18 s)
+    atts = _two_txt()
+    ex.extract_all(atts, clock=lambda: next(t), deadline=59.0)  # took 1 s from a 19 s worker: no carry-over
+    assert [a.text_status for a in atts] == ["not_read_too_large", "not_read_too_large"]
+
+
+def test_defer_false_marks_not_read_instead_of_raising(monkeypatch):
+    monkeypatch.setattr(ex, "run_worker", lambda *a, **k: ("read", "x"))
+    t = iter([0.0, 0.0, 29.5])
+    atts = _two_txt()
+    ex.extract_all(atts, clock=lambda: next(t), deadline=30.0, defer=False)
+    assert [a.text_status for a in atts] == ["read", "not_read_too_large"]

@@ -707,11 +707,11 @@ def test_extract_deadline_carries_the_mail_over_without_rows(env, monkeypatch):
 
     real, seen = main.collect, []
 
-    def collect(raw, deadline=None):
+    def collect(raw, deadline=None, defer=True):
         seen.append(deadline - time.monotonic())
         if b"016-attachments-mixed" in raw or len(seen) == 3:
             raise ExtractDeadline()
-        return real(raw, deadline=deadline)
+        return real(raw, deadline=deadline, defer=defer)
 
     monkeypatch.setattr(main, "collect", collect)
     main.run()
@@ -723,3 +723,22 @@ def test_extract_deadline_carries_the_mail_over_without_rows(env, monkeypatch):
         assert rows(out, "SELECT count(*) FROM mail WHERE gmail_id = ?", gid) == [(0,)]
         assert gid not in st["seen_ids"]
     assert all(main.EXTRACT_DEADLINE_S - 30 < left <= main.EXTRACT_DEADLINE_S for left in seen)
+
+
+def test_a_carried_over_mail_is_never_deferred_twice(env, monkeypatch, demo_dir):
+    """Code review: a mail already in pending_ids gets defer=False, so a flood can't keep it pending forever."""
+    ids = sorted(p.stem for p in (demo_dir / "eml").glob("*.eml"))
+    state = env["tmp"] / "state" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"history_id": "1", "last_internal_date": 0, "seen_ids": ids[1:],
+                                 "pending_ids": [ids[0]]}))
+    real, seen = main.collect, {}
+
+    def collect(raw, deadline=None, defer=True):
+        seen[len(seen)] = defer
+        return real(raw, deadline=deadline, defer=defer)
+
+    monkeypatch.setattr(main, "collect", collect)
+    main.run()
+    assert seen == {0: False}
+    assert rows(env["out"], "SELECT count(*) FROM mail WHERE gmail_id = ?", ids[0]) == [(1,)]

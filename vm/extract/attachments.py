@@ -32,6 +32,7 @@ MEM_LIMIT = 768 * 1024 * 1024  # the VM has 2 GB
 MAIL_BUDGET_S = 60.0  # extraction wall time per mail; the rest -> not_read_too_large (bytes still kept)
 MAX_EXTRACT_PER_MAIL = 20  # worker runs per mail
 MIN_WORKER_S = 1.0  # don't start a worker with less time than this left
+CUT_SLACK_S = 5.0  # the run deadline counts as the cause only if it took at least this much from a worker
 _CHARSET = re.compile(r"^[A-Za-z0-9._:-]{1,40}$")
 WORKER = Path(__file__).with_name("worker.py")
 
@@ -147,9 +148,11 @@ class ExtractDeadline(Exception):  # noqa: N818 - a signal to the caller, not an
 # ---------------------------------------------------------------- collection
 
 
-def collect(raw: bytes, extract_text: bool = True, deadline: float | None = None) -> list[AttachmentInfo]:
+def collect(raw: bytes, extract_text: bool = True, deadline: float | None = None,
+            defer: bool = True) -> list[AttachmentInfo]:
     """All attachments in MIME order (forwarded originals' attachments included), bytes kept, text extracted.
-    deadline: a time.monotonic() value for the whole run; raises ExtractDeadline if it cuts extraction."""
+    deadline: a time.monotonic() value for the whole run. If it cuts extraction, raises ExtractDeadline when
+    defer is True, else marks the rest not_read_too_large (a mail is deferred at most once)."""
     msg, full = parse_message(raw)
     out: list[AttachmentInfo] = []
     charsets: list[str | None] = []
@@ -187,20 +190,19 @@ def collect(raw: bytes, extract_text: bool = True, deadline: float | None = None
             cs = None
         charsets.append(cs if cs and _CHARSET.match(cs) else None)
     if extract_text:
-        extract_all(out, charsets, deadline=deadline)
+        extract_all(out, charsets, deadline=deadline, defer=defer)
     return out
 
 
 def extract_all(atts: list[AttachmentInfo], charsets: list[str | None] | None = None,
-                clock=time.monotonic, deadline: float | None = None) -> None:
+                clock=time.monotonic, deadline: float | None = None, defer: bool = True) -> None:
     """Fill text_status/text in place. Per mail: 200k characters, MAIL_BUDGET_S seconds (a hard cap: each worker
     gets only the time left), MAX_EXTRACT_PER_MAIL worker runs. Text cut at a limit is kept for the analysis but
-    marked not_read_too_large (not fully read). If the run deadline (not the mail's own budget) leaves no time
-    for a worker, raises ExtractDeadline."""
+    marked not_read_too_large (not fully read). If the run deadline, not the mail's own limits, takes at least
+    CUT_SLACK_S from a worker that then can't start or runs out of time, raises ExtractDeadline (defer=True)."""
     budget = MAX_TEXT_PER_MAIL
     start, runs = clock(), 0
     mail_end = start + MAIL_BUDGET_S
-    end = mail_end if deadline is None else min(mail_end, deadline)
     for i, a in enumerate(atts):
         kind = text_kind(a)
         if kind is None:
@@ -209,17 +211,19 @@ def extract_all(atts: list[AttachmentInfo], charsets: list[str | None] | None = 
         if a.size > MAX_BYTES or budget <= 0 or runs >= MAX_EXTRACT_PER_MAIL:
             a.text_status = "not_read_too_large"
             continue
-        left = end - clock()
-        if left < MIN_WORKER_S:
-            if deadline is not None and deadline < mail_end:
+        now = clock()
+        own = min(TIMEOUT_S, mail_end - now)  # what the mail's own limits allow this worker
+        given = own if deadline is None else min(own, deadline - now)
+        run_cut = defer and own - given >= CUT_SLACK_S  # the run deadline, not the mail, is what's short
+        if given < MIN_WORKER_S:
+            if run_cut:
                 raise ExtractDeadline()
             a.text_status = "not_read_too_large"
             continue
         runs += 1
-        status, text = run_worker(kind, a.data, charsets[i] if charsets else None, timeout=min(TIMEOUT_S, left))
-        if status == "not_read_too_large" and not text and deadline is not None and deadline < mail_end \
-                and clock() >= deadline - MIN_WORKER_S:
-            raise ExtractDeadline()  # the worker was cut by the run deadline, not by its own limits
+        status, text = run_worker(kind, a.data, charsets[i] if charsets else None, timeout=given)
+        if run_cut and status == "not_read_too_large" and not text and clock() >= now + given - MIN_WORKER_S:
+            raise ExtractDeadline()  # the worker used all the time the run deadline left it
         a.text_status = status
         if status in ("read", "not_read_too_large") and text:
             if len(text) > budget:
