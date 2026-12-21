@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -278,8 +279,28 @@ class PlanTest(unittest.TestCase):
         stage.validate(self.one(src), self.data)
 
     def test_bad_gmail_id(self):
-        for gid in ("../x", "a b", "", None, "a\nb"):
+        for gid in ("../x", "a b", "", None, "a\nb", ".", "..", "a/b", "x" * 129):
             self.bad(self.plan(mails=[dict(MAILS[1], gmail_id=gid)]), "gmail_id")
+
+    def test_gmail_id_pattern_matches_ingest(self):
+        # ingest.rs accepts ^[A-Za-z0-9_.-]{1,128}$; every id it accepts must be burnable
+        for gid in ("18c2f.a-b_C", "x" * 128, "a.b"):
+            self.src(gid)
+            stage.validate(self.one(str(self.files / gid / "0"), gmail_id=gid), self.data)
+
+    def test_fifo_is_refused_without_hanging(self):
+        fifo = self.files / "b2" / "0"
+        fifo.parent.mkdir(parents=True)
+        os.mkfifo(fifo)
+        self.bad(self.one(str(fifo)), "regular file")  # returns at once instead of blocking in open()
+
+    def test_fifo_swapped_in_after_lstat_does_not_hang(self):
+        fifo = self.files / "b2" / "0"
+        fifo.parent.mkdir(parents=True)
+        os.mkfifo(fifo)
+        reg = os.stat_result((stat.S_IFREG | 0o644, 1, 1, 1, 0, 0, 10, 0, 0, 0))
+        with mock.patch.object(stage.os, "lstat", return_value=reg):  # lstat saw a file; now it's a FIFO
+            self.bad(self.one(str(fifo)), "changed while it was checked")
 
     def test_file_swapped_after_validation(self):
         orig = stage.validate

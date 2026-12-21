@@ -61,7 +61,7 @@ FORBIDDEN = set('/\\:*?"<>|;')         # Windows-forbidden, plus ';' which Jolie
 SEPARATOR = "=========="
 BLOCK_START = "mail FROM:"
 RUN_ID_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z")          # CONTRACT §2: UTC YYYYMMDDTHHMMSSZ
-GMAIL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+GMAIL_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")    # the same pattern as the app's ingest (ingest.rs)
 IDX_RE = re.compile(r"[0-9]{1,4}")
 BOM = b"\xef\xbb\xbf"
 
@@ -151,16 +151,23 @@ def attachment_source(raw: object, gmail_id: str, runs: Path) -> tuple[Path, tup
     if real.resolve() != real:  # a symlinked run, attachments, mail folder or file
         raise PlanError(f"attachment src must not go through a symlink: {raw!r}")
     try:
-        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW)
+        before = os.lstat(real)
+    except OSError as e:
+        raise PlanError(f"attachment src can't be read: {raw!r}") from e
+    if not stat.S_ISREG(before.st_mode):  # checked before opening: a FIFO would block open() forever
+        raise PlanError(f"attachment src is not a regular file: {raw!r}")
+    try:  # O_NONBLOCK: if it was swapped for a FIFO since lstat, open() still returns at once
+        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError as e:
         raise PlanError(f"attachment src can't be opened: {raw!r}") from e
     try:
         st = os.fstat(fd)
     finally:
         os.close(fd)
-    if not stat.S_ISREG(st.st_mode):
-        raise PlanError(f"attachment src is not a regular file: {raw!r}")
-    return real, (st.st_dev, st.st_ino, st.st_size)
+    ident = (st.st_dev, st.st_ino, st.st_size)
+    if not stat.S_ISREG(st.st_mode) or ident != (before.st_dev, before.st_ino, before.st_size):
+        raise PlanError(f"attachment src changed while it was checked: {raw!r}")
+    return real, ident
 
 
 def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> list[tuple[str, Path, tuple]]:
@@ -189,7 +196,7 @@ def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> list
     for m in mails:
         datetime.fromisoformat(m["original_sent_at"])
         gid = m.get("gmail_id")
-        if not isinstance(gid, str) or not GMAIL_ID_RE.fullmatch(gid):
+        if not isinstance(gid, str) or not GMAIL_ID_RE.fullmatch(gid) or gid in (".", ".."):
             raise PlanError(f"bad gmail_id {gid!r}")
         if not isinstance(m.get("headers_text"), str) or not isinstance(m.get("body_text"), str):
             raise PlanError(f"mail {m.get('gmail_id')}: headers_text and body_text are required")
