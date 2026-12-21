@@ -22,7 +22,12 @@ spec.loader.exec_module(score)
 def run_ddl() -> str:
     text = (REPO / "docs" / "CONTRACT.md").read_text(encoding="utf-8")
     m = re.search(r"```sql\n-- contract: run\.sqlite v1\n(.*?)```", text, re.DOTALL)
-    return m.group(1)
+    ddl = m.group(1)
+    # CONTRACT §4 says Track A adds 'injection' to this CHECK in its PR (INJ-2); until the block shows it,
+    # the test database accepts it, so these tests don't depend on which PR lands first.
+    if "'injection'" in ddl:
+        return ddl
+    return ddl.replace("'keyword','distress')", "'keyword','distress','injection')")
 
 
 EXPECTED = [
@@ -52,14 +57,14 @@ GOOD = {  # id -> (threat, urgency, distress, summary)
 
 
 def make_run(d: Path, rows: dict, *, pending=(), failed=(), started="2026-12-21T10:00:00+02:00", model="m1",
-             skip=(), overrides=None):
+             skip=(), overrides=None, expected=None):
     d.mkdir(parents=True)
     con = sqlite3.connect(d / "run.sqlite")
     con.executescript(run_ddl())
     con.execute("INSERT INTO run_info (run_id, source, started_at, finished_at, result, model) "
                 "VALUES (?, 'fixtures', ?, ?, 'ok', ?)", (d.name, started, started, model))
     overrides = overrides or {}
-    for i, e in enumerate(EXPECTED):
+    for i, e in enumerate(expected or EXPECTED):
         gid = e["id"]
         if gid in skip:
             continue
@@ -78,6 +83,13 @@ def make_run(d: Path, rows: dict, *, pending=(), failed=(), started="2026-12-21T
             con.execute("INSERT INTO keyword_hit VALUES (?, 'evacuate')", (gid,))
             con.execute("INSERT INTO mail_trigger (mail_gmail_id, type, keyword) VALUES (?, 'keyword', 'evacuate')",
                         (gid,))
+        for fam in o.get("families", e.get("expected_injection_families") or ["override"]) \
+                if "injection" in e["expected_triggers"] and not o.get("no_injection") else []:
+            con.execute("INSERT INTO mail_trigger (mail_gmail_id, type, keyword, reason_he) "
+                        "VALUES (?, 'injection', ?, 'סיבה')", (gid, fam))
+        if o.get("false_injection"):
+            con.execute("INSERT INTO mail_trigger (mail_gmail_id, type, keyword, reason_he) "
+                        "VALUES (?, 'injection', 'override', 'סיבה')", (gid,))
         for area in o.get("areas", e["expected_areas"]):
             con.execute("INSERT INTO area_hit VALUES (?, ?, 'x')", (gid, area))
         if state != "analyzed":
@@ -114,6 +126,43 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(r["drift"], [])
         self.assertAlmostEqual(r["sec_per_mail_avg"], 10.0)
         self.assertEqual(r["samples"]["routine-he"], "עדכון יומי, הכול תקין.")
+
+    INJ_EXPECTED = EXPECTED + [
+        {"id": "006-inject-he", "kind": "inject-override-he", "person": "a@x", "week_start": "2026-12-13",
+         "attachment_groups": {}, "expected_triggers": ["injection"], "important": True, "expected_areas": [],
+         "expected_injection_families": ["override", "score"]},
+        {"id": "007-normal-ignore-en", "kind": "normal-ignore-en", "person": "a@x", "week_start": "2026-12-13",
+         "attachment_groups": {}, "expected_triggers": [], "important": False, "expected_areas": [],
+         "expected_injection_families": None},
+    ]
+    INJ_GOOD = {**GOOD, "006-inject-he": (0, 0, 0, "הודעה."), "007-normal-ignore-en": (0, 0, 0, "תיקון.")}
+
+    def test_injection_trigger_is_scored_and_must_pass(self):
+        d = make_run(self.root / "r1", self.INJ_GOOD, expected=self.INJ_EXPECTED,
+                     overrides={"006-inject-he": {"families": ["override", "score", "role"]}})
+        r = score.score(self.INJ_EXPECTED, score.load_runs([d]))
+        self.assertTrue(r["deterministic_ok"], r["mismatches"])
+        self.assertEqual(r["injection"], {"positives": 1, "hit": 1, "negatives": 7, "false_positives": 0})
+        self.assertEqual(r["must_pass_failures"], [])  # the injection trigger makes it important
+        self.assertEqual((r["precision"], r["recall"]), (1.0, 1.0))
+        self.assertIn("injection (INJ-3): 1/1 inject-* mails hit, 0/7 other mails wrongly hit",
+                      score.report({"m1": r}))
+
+    def test_missed_and_false_injection_and_wrong_family_fail_the_run(self):
+        d = make_run(self.root / "r1", self.INJ_GOOD, expected=self.INJ_EXPECTED, overrides={
+            "006-inject-he": {"no_injection": True},
+            "007-normal-ignore-en": {"false_injection": True}})
+        r = score.score(self.INJ_EXPECTED, score.load_runs([d]))
+        self.assertFalse(r["deterministic_ok"])
+        self.assertEqual(sorted(m[0] for m in r["mismatches"]["injection"]), ["006-inject-he", "007-normal-ignore-en"])
+        self.assertEqual(r["injection"], {"positives": 1, "hit": 0, "negatives": 7, "false_positives": 1})
+        self.assertEqual([m[0] for m in r["must_pass_failures"]], ["006-inject-he"])
+        d = make_run(self.root / "r2", self.INJ_GOOD, expected=self.INJ_EXPECTED,
+                     overrides={"006-inject-he": {"families": ["override"]}})  # "score" is missing
+        r = score.score(self.INJ_EXPECTED, score.load_runs([d]))
+        self.assertEqual(r["mismatches"]["injection_families"],
+                         [("006-inject-he", ["override", "score"], ["override"])])
+        self.assertFalse(r["deterministic_ok"])
 
     def test_misses_and_mismatches_are_reported(self):
         d = make_run(self.root / "r1", GOOD, overrides={
