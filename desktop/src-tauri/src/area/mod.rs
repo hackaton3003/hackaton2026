@@ -13,7 +13,7 @@ use tauri::State;
 
 use crate::configfiles;
 use crate::paths;
-use crate::state::{e, AppState};
+use crate::state::AppState;
 
 /// Same shape as one entry of config/areas.json (CONTRACT §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,10 @@ pub mod err {
     pub const HAS_INCIDENTS: &str = "אי אפשר למחוק אזור שיש לו אירועים";
     pub const EMPTY_ALIAS: &str = "כינוי חייב לכלול אותיות, לא רק ניקוד או סימנים";
     pub const SHARED_ALIAS: &str = "הכינוי הזה כבר שייך לאזור אחר";
+    pub const SHORT_ALIAS: &str = "כינוי צריך לפחות 2 אותיות";
+    pub const DB: &str = "שגיאה במסד הנתונים. השינוי לא נשמר.";
+    pub const LOAD: &str = "שגיאה בקריאת האזורים ממסד הנתונים";
+    pub const FILE: &str = "האזורים נשמרו, אבל קובץ ההגדרות למערכת לא נכתב. שמרו שוב.";
 }
 
 /// Area numbers stay below a billion: ids that the VM wrote into area hits are untrusted,
@@ -80,25 +84,60 @@ fn clean_text(s: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The text AREA-2 / IMP-2 compares: lower case, without niqqud and Hebrew cantillation,
-/// Arabic harakat and tatweel, or other combining marks. Used here to reject aliases that
-/// match nothing but would match everything once normalised to "", and to find aliases that
-/// two areas share.
-pub fn match_form(s: &str) -> String {
-    s.chars()
-        .filter(|c| {
-            !matches!(c,
-                '\u{0300}'..='\u{036F}' | '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}' | '\u{05C2}' | '\u{05C4}' | '\u{05C5}' | '\u{05C7}'
-                | '\u{0610}'..='\u{061A}' | '\u{0640}' | '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06DC}' | '\u{06DF}'..='\u{06E4}'
-                | '\u{06E7}' | '\u{06E8}' | '\u{06EA}'..='\u{06ED}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}'
-                | '\u{FE20}'..='\u{FE2F}')
-        })
-        .flat_map(char::to_lowercase)
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Arabic presentation-form marks that NFKC turns into space + mark: dropped before NFKC,
+/// as the VM does.
+fn pre_nfkc_drop(c: char) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    ('\u{FE70}'..='\u{FE7F}').contains(&c) && std::iter::once(c).nfkc().next() == Some(' ')
 }
+
+/// Dropped after NFKC, as in the VM: every nonspacing or enclosing mark and format character
+/// (Mn, Me, Cf), the skill's Hebrew and Arabic marks and tatweel, and Hangul fillers.
+fn match_drop(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    matches!(c.general_category(), GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark | GeneralCategory::Format)
+        || matches!(c, '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}' | '\u{05C2}' | '\u{05C4}' | '\u{05C5}' | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06ED}' | '\u{0640}'
+            | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
+}
+
+/// Python's `str.casefold()` beyond `to_lowercase()`: the full case foldings that differ
+/// (others are already handled by NFKC, e.g. ligatures).
+fn casefold(c: char, out: &mut String) {
+    match c {
+        'ß' | 'ẞ' => out.push_str("ss"),
+        'ς' => out.push('σ'),
+        'ſ' => out.push('s'),
+        'ϐ' => out.push('β'),
+        'ϑ' => out.push('θ'),
+        'ϕ' => out.push('φ'),
+        'ϖ' => out.push('π'),
+        'ϰ' => out.push('κ'),
+        'ϱ' => out.push('ρ'),
+        'ϵ' => out.push('ε'),
+        'ẛ' => out.push('ṡ'),
+        'ŉ' => out.push_str("ʼn"),
+        'İ' => out.push_str("i\u{0307}"),
+        _ => out.extend(c.to_lowercase()),
+    }
+}
+
+/// The text AREA-2 / IMP-2 compares, the same as the VM's `rules.match.normalize()`: NFKC,
+/// marks and format characters dropped, whitespace runs collapsed, casefold. Used to reject
+/// aliases with fewer than 2 letters (a lone letter, or only marks that become "", would
+/// match nearly every mail) and to find aliases that two areas share.
+pub fn match_form(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let nfkc: String = s.chars().filter(|c| !pre_nfkc_drop(*c)).nfkc().filter(|c| !match_drop(*c)).collect();
+    let collapsed = nfkc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::with_capacity(collapsed.len());
+    for c in collapsed.chars() {
+        casefold(c, &mut out);
+    }
+    out
+}
+
+pub const MIN_ALIAS_LETTERS: usize = 2;
 
 /// Validate and normalise the editor's list. The name is always one of the aliases (as in the
 /// CONTRACT §3 example), so a mail that names the area by its name matches (AREA-2).
@@ -143,8 +182,11 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
                 return Err(err::LONG_ALIAS.into());
             }
             let key = match_form(&al);
-            if key.is_empty() {
+            if key.trim().is_empty() {
                 return Err(err::EMPTY_ALIAS.into());
+            }
+            if key.chars().filter(|c| c.is_alphabetic()).count() < MIN_ALIAS_LETTERS {
+                return Err(err::SHORT_ALIAS.into());
             }
             match owner.get(&key) {
                 Some(&o) if o != me => return Err(err::SHARED_ALIAS.into()),
@@ -181,11 +223,14 @@ pub fn query_areas(c: &Connection) -> rusqlite::Result<Vec<Area>> {
 /// so a run still in flight with an older areas.json can't put its hits on a new area.
 const LAST_ID_KEY: &str = "area_last_id";
 
-/// Highest area number ever used: the stored mark, and any id still in area, area hits or
-/// incidents (area hits come from the VM and are untrusted: only `a` + up to 9 digits counts).
+/// Highest area number ever handed out: the stored mark, and any id in `area` or `incident`
+/// (both only hold ids the app created). Area hits are not counted: they come from the VM,
+/// and a hostile run could otherwise push the next id to the limit and lock area creation.
+/// A hit on an id above the mark can't belong to any area, and the views ignore hits on
+/// areas that don't exist.
 fn max_used_id(c: &Connection) -> rusqlite::Result<u64> {
     let mut max = crate::db::get_setting(c, LAST_ID_KEY)?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    for sql in ["SELECT id FROM area", "SELECT DISTINCT area_id FROM area_hit", "SELECT DISTINCT area_id FROM incident"] {
+    for sql in ["SELECT id FROM area", "SELECT DISTINCT area_id FROM incident"] {
         let ids: Vec<String> = c.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         max = ids.iter().filter_map(|i| id_num(i)).fold(max, u64::max);
     }
@@ -204,9 +249,13 @@ pub struct Saved {
 /// area hits and incidents keep pointing at them); new entries get fresh ids.
 pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> {
     let list = clean_areas(list)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let db = |err: rusqlite::Error| {
+        log::error!("areas: {err}");
+        err::DB.to_string()
+    };
+    let tx = conn.unchecked_transaction().map_err(db)?;
     let existing: BTreeSet<String> =
-        tx.prepare("SELECT id FROM area").map_err(e)?.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        tx.prepare("SELECT id FROM area").map_err(db)?.query_map([], |r| r.get(0)).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
     // An id the editor sends must be one we have: the app alone hands out ids.
     if list.iter().any(|a| !a.id.is_empty() && !existing.contains(&a.id)) {
         return Err(err::BAD_ID.into());
@@ -214,40 +263,40 @@ pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> 
     let keep: BTreeSet<String> = list.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
     let removed: Vec<&String> = existing.difference(&keep).collect();
     for id in &removed {
-        let incidents: i64 = tx.query_row("SELECT COUNT(*) FROM incident WHERE area_id = ?1", [id], |r| r.get(0)).map_err(e)?;
+        let incidents: i64 = tx.query_row("SELECT COUNT(*) FROM incident WHERE area_id = ?1", [id], |r| r.get(0)).map_err(db)?;
         if incidents > 0 {
             return Err(err::HAS_INCIDENTS.into());
         }
     }
-    let mut next = max_used_id(&tx).map_err(e)?;
+    let mut next = max_used_id(&tx).map_err(db)?;
     let mut cleared = 0;
     for id in &removed {
-        cleared += tx.execute("UPDATE person SET current_area_id = NULL WHERE current_area_id = ?1", [id]).map_err(e)?;
+        cleared += tx.execute("UPDATE person SET current_area_id = NULL WHERE current_area_id = ?1", [id]).map_err(db)?;
         // The mails that named it now fall back to their sender's area (AREA-2b), and
         // incidents can't be grouped on an area that is gone (incident.area_id is a FK).
-        tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [id]).map_err(e)?;
-        tx.execute("DELETE FROM area WHERE id = ?1", [id]).map_err(e)?; // aliases cascade
+        tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [id]).map_err(db)?;
+        tx.execute("DELETE FROM area WHERE id = ?1", [id]).map_err(db)?; // aliases cascade
     }
     // Names are UNIQUE: park the kept ones first, so swapping two names doesn't collide.
     for id in &keep {
-        tx.execute("UPDATE area SET name = char(1) || id WHERE id = ?1", [id]).map_err(e)?;
+        tx.execute("UPDATE area SET name = char(1) || id WHERE id = ?1", [id]).map_err(db)?;
     }
     for mut a in list {
         if a.id.is_empty() {
             next = next.checked_add(1).filter(|n| *n < 10u64.pow(MAX_ID_DIGITS as u32)).ok_or_else(|| err::TOO_MANY_AREAS.to_string())?;
             a.id = format!("a{next}");
-            tx.execute("INSERT INTO area(id, name) VALUES (?1, ?2)", params![a.id, a.name]).map_err(e)?;
+            tx.execute("INSERT INTO area(id, name) VALUES (?1, ?2)", params![a.id, a.name]).map_err(db)?;
         } else {
-            tx.execute("UPDATE area SET name = ?2 WHERE id = ?1", params![a.id, a.name]).map_err(e)?;
-            tx.execute("DELETE FROM area_alias WHERE area_id = ?1", [&a.id]).map_err(e)?;
+            tx.execute("UPDATE area SET name = ?2 WHERE id = ?1", params![a.id, a.name]).map_err(db)?;
+            tx.execute("DELETE FROM area_alias WHERE area_id = ?1", [&a.id]).map_err(db)?;
         }
         for al in &a.aliases {
-            tx.execute("INSERT INTO area_alias(area_id, alias) VALUES (?1, ?2)", params![a.id, al]).map_err(e)?;
+            tx.execute("INSERT INTO area_alias(area_id, alias) VALUES (?1, ?2)", params![a.id, al]).map_err(db)?;
         }
     }
-    tx.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)", params![LAST_ID_KEY, next.to_string()]).map_err(e)?;
-    tx.commit().map_err(e)?;
-    Ok(Saved { areas: query_areas(conn).map_err(e)?, cleared_profiles: cleared })
+    tx.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)", params![LAST_ID_KEY, next.to_string()]).map_err(db)?;
+    tx.commit().map_err(db)?;
+    Ok(Saved { areas: query_areas(conn).map_err(db)?, cleared_profiles: cleared })
 }
 
 pub fn areas_value(conn: &Connection) -> rusqlite::Result<serde_json::Value> {
@@ -256,8 +305,16 @@ pub fn areas_value(conn: &Connection) -> rusqlite::Result<serde_json::Value> {
 
 /// Write `areas.json` from the tables, atomically (temp file + rename).
 pub fn write_areas_json(conn: &Connection, config_dir: &Path) -> Result<(), String> {
-    let v = areas_value(conn).map_err(e)?;
-    configfiles::write_json_atomic(&config_dir.join("areas.json"), &v).map_err(|err| format!("areas.json: {err}"))
+    let v = areas_value(conn).map_err(file_err("areas.json"))?;
+    configfiles::write_json_atomic(&config_dir.join("areas.json"), &v).map_err(file_err("areas.json"))
+}
+
+/// The DB is already saved when a config file can't be written: say so in Hebrew, log the cause.
+fn file_err<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> String {
+    move |err| {
+        log::error!("{name}: {err}");
+        err::FILE.to_string()
+    }
 }
 
 /// DB first, then the files the VM reads. If a file write fails, the DB is already saved and
@@ -267,15 +324,18 @@ pub fn save_areas(conn: &Connection, list: &[Area], config_dir: &Path) -> Result
     // Both files on every save, so a failed write is repaired by the next save. People first:
     // a profile must never point at an area that areas.json no longer lists (a removed id
     // still listed for a moment is harmless).
-    let v = configfiles::people_context_value(conn).map_err(e)?;
-    configfiles::write_json_atomic(&config_dir.join("people-context.json"), &v).map_err(|err| format!("people-context.json: {err}"))?;
+    let v = configfiles::people_context_value(conn).map_err(file_err("people-context.json"))?;
+    configfiles::write_json_atomic(&config_dir.join("people-context.json"), &v).map_err(file_err("people-context.json"))?;
     write_areas_json(conn, config_dir)?;
     Ok(saved.areas)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_areas(state: State<'_, AppState>) -> Result<Vec<Area>, String> {
-    query_areas(&*state.conn()?).map_err(e)
+    query_areas(&*state.conn()?).map_err(|err| {
+        log::error!("list_areas: {err}");
+        err::LOAD.to_string()
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]

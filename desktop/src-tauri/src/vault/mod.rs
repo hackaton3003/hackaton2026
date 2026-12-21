@@ -146,6 +146,27 @@ struct MailRow {
     distress_trigger: bool,
     style_signals: Option<Vec<SignalJson>>,
     areas: Vec<String>, // area ids from area_hit
+    /// INJ-4: family ids of `injection` triggers, from INJ_FAMILIES only (never matched text).
+    injection: Vec<&'static str>,
+}
+
+/// INJ-1 families (CONTRACT: `keyword` = family id) and their fixed Hebrew names. The DB value
+/// comes from the VM's run: only these ids are written, anything else becomes "other".
+const INJ_FAMILIES: [(&str, &str); 5] = [
+    ("override", "הוראה לעקוף או להתעלם מהכללים"),
+    ("score", "הוראה לגבי ציונים או חשיבות"),
+    ("role", "התחזות להוראות מערכת או לתפקיד"),
+    ("fence", "סימוני גבול או הקשר מזויפים"),
+    ("hidden", "טקסט מוסתר או תווי היפוך כיוון"),
+];
+const INJ_OTHER: (&str, &str) = ("other", "אחר");
+
+fn inj_family(db_value: Option<&str>) -> &'static str {
+    INJ_FAMILIES.iter().find(|(id, _)| Some(*id) == db_value).map_or(INJ_OTHER.0, |(id, _)| id)
+}
+
+fn inj_label(id: &str) -> &'static str {
+    INJ_FAMILIES.iter().find(|(f, _)| *f == id).map_or(INJ_OTHER.1, |(_, he)| he)
 }
 
 #[derive(Debug, Default)]
@@ -227,11 +248,24 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
                 distress_trigger: r.get(6)?,
                 style_signals: sig.map(|s| serde_json::from_str(&s).unwrap_or_default()),
                 areas: Vec::new(),
+                injection: Vec::new(),
             })
         })?
         .collect::<Result<_, _>>()?;
+    let mut inj: HashMap<String, Vec<&'static str>> = HashMap::new();
+    let mut st = conn.prepare("SELECT mail_gmail_id, keyword FROM important_trigger WHERE type = 'injection'")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))? {
+        let (m, k) = row?;
+        let f = inj_family(k.as_deref());
+        let v = inj.entry(m).or_default();
+        if !v.contains(&f) {
+            v.push(f);
+        }
+    }
     for m in &mut mails {
         m.areas = hits.remove(&m.id).unwrap_or_default();
+        m.injection = inj.remove(&m.id).unwrap_or_default();
+        m.injection.sort_by_key(|f| INJ_FAMILIES.iter().position(|(id, _)| id == f).unwrap_or(usize::MAX));
     }
     // Newest first: the reverse of STY's order (sty::chrono_key), so undated mails come first.
     mails.sort_by_cached_key(|m| std::cmp::Reverse(sty::chrono_key(m.sent, &m.sent_raw, &m.id)));
@@ -252,19 +286,33 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
     let mut files = BTreeMap::new();
     let mut stats = Stats { people: people.len(), areas: areas.len(), flags: 0 };
 
-    // Flag notes: one per mail with a style flag or a distress trigger.
+    // Flag notes: one per mail with a style flag, a distress trigger or an injection trigger.
     let mut flag_file: HashMap<&str, String> = HashMap::new();
     let mut used = HashSet::new();
     for m in mails.iter().rev() {
-        if m.style_signals.is_none() && !m.distress_trigger {
+        if m.style_signals.is_none() && !m.distress_trigger && m.injection.is_empty() {
             continue;
         }
         let Some(p) = person_by_email.get(m.person.as_str()) else { continue };
         let base = sanitize_file(&format!("{} {}", local_stamp(m, "%Y-%m-%d %H%M"), p.file));
         let file = unique(base, &mut used);
         let mut s = String::new();
-        let _ = writeln!(s, "---\ntype: flag\ndate: {}\nperson: {}\ndistress: {}\n---\n", yaml_str(&local_stamp(m, "%Y-%m-%d %H:%M")), yaml_str(&p.file), m.distress.map_or("null".into(), |d| d.to_string()));
-        let _ = writeln!(s, "# {} {}\n", if m.style_signals.is_some() { "שינוי בדפוס כתיבה" } else { "מצוקה" }, local_stamp(m, "%Y-%m-%d %H:%M"));
+        let _ = writeln!(
+            s,
+            "---\ntype: flag\ndate: {}\nperson: {}\ndistress: {}\ninjection: [{}]\n---\n",
+            yaml_str(&local_stamp(m, "%Y-%m-%d %H:%M")),
+            yaml_str(&p.file),
+            m.distress.map_or("null".into(), |d| d.to_string()),
+            m.injection.join(", ")
+        );
+        let title = if m.style_signals.is_some() {
+            "שינוי בדפוס כתיבה"
+        } else if m.distress_trigger {
+            "מצוקה"
+        } else {
+            "ניסיון הטעיה"
+        };
+        let _ = writeln!(s, "# {} {}\n", title, local_stamp(m, "%Y-%m-%d %H:%M"));
         let _ = writeln!(s, "- אדם: [[People/{}]]", p.file);
         let mail_areas: Vec<&Area> = if m.areas.is_empty() {
             p.area_id.as_deref().and_then(|a| area_by_id.get(a)).copied().into_iter().collect()
@@ -276,6 +324,10 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
         }
         if let Some(d) = m.distress {
             let _ = writeln!(s, "- מצוקה: {d}/10");
+        }
+        // INJ-4: only that the trigger fired and its family, never the matched text.
+        for f in &m.injection {
+            let _ = writeln!(s, "- ניסיון הטעיה: {}", inj_label(f));
         }
         if let Some(sig) = &m.style_signals {
             s.push_str("\n## אותות\n\n| מאפיין | ערך | ערך רגיל | z |\n|---|---|---|---|\n");
@@ -333,7 +385,7 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
             }
             s.push('\n');
         }
-        s.push_str("## מיילים אחרונים\n\n| תאריך | מצוקה | אותות | דגל |\n|---|---|---|---|\n");
+        s.push_str("## מיילים אחרונים\n\n| תאריך | מצוקה | אותות | ניסיון הטעיה | דגל |\n|---|---|---|---|---|\n");
         for m in mails.iter().filter(|m| m.person == p.email).take(RECENT_MAILS) {
             let signals = m
                 .style_signals
@@ -341,7 +393,8 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
                 .map(|v| v.iter().filter(|g| g.z.is_some()).map(|g| feature_he(&g.feature)).collect::<Vec<_>>().join(", "))
                 .unwrap_or_default();
             let link = flag_file.get(m.id.as_str()).map(|f| format!("[[Flags/{f}]]")).unwrap_or_default();
-            let _ = writeln!(s, "| {} | {} | {} | {} |", local_stamp(m, "%Y-%m-%d %H:%M"), m.distress.map_or("".into(), |d| format!("{d}/10")), signals, link);
+            let inj = m.injection.iter().map(|f| inj_label(f)).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(s, "| {} | {} | {} | {} | {} |", local_stamp(m, "%Y-%m-%d %H:%M"), m.distress.map_or("".into(), |d| format!("{d}/10")), signals, inj, link);
         }
         files.insert(PathBuf::from(format!("People/{}.md", p.file)), s);
     }

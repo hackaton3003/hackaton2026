@@ -7,6 +7,7 @@ export const areaHe = {
     addArea: "הוספת אזור",
     empty: "עדיין אין אזורים",
     exists: "כבר קיים",
+    belongsTo: (area: string) => `כבר שייך לאזור ${area}`,
     saving: "שומר…",
     aliasPlaceholder: "כינוי נוסף",
     addAlias: "הוספת כינוי",

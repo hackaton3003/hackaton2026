@@ -17,7 +17,14 @@ import { areaHe } from "./strings.he";
 import type { Area } from "./types";
 
 const t = areaHe.editor;
-const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+/** Close to the backend's match form (NFKC, marks and format characters dropped, case):
+ *  only for hints; the server decides. */
+const norm = (s: string) =>
+  s.normalize("NFKC").replace(/[\p{Mn}\p{Me}\p{Cf}\u0640]/gu, "").replace(/\s+/g, " ").trim().toLowerCase();
+const same = (a: string, b: string) => norm(a) === norm(b);
+/** The other area that already has this text as its name or an alias. */
+const ownerOf = (text: string, others: Area[]) => (norm(text) ? others.find((o) => o.aliases.some((x) => same(x, text)) || same(o.name, text)) : undefined);
+const focusLater = (id: string) => requestAnimationFrame(() => document.getElementById(id)?.focus());
 
 /** null = saved; otherwise the error text to show where the operator acted. */
 type SaveResult = string | null;
@@ -38,12 +45,18 @@ function StatusLine({ msg, busy }: { msg: Msg; busy?: boolean }) {
   );
 }
 
-function DupHint({ id, show }: { id: string; show: boolean }) {
-  return show ? (
+function DupHint({ id, text }: { id: string; text: string | null }) {
+  return text ? (
     <p id={id} className="text-xs text-urgency">
-      {t.exists}
+      {text}
     </p>
   ) : null;
+}
+
+/** "Already exists", or which other area already has it. */
+function dupText(inThisArea: boolean, owner: Area | undefined): string | null {
+  if (owner) return t.belongsTo(owner.name);
+  return inThisArea ? t.exists : null;
 }
 
 function AreaRow({ area, others, busy, onSave, afterRemove }: {
@@ -61,8 +74,10 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
   const [err, setErr] = useState<string | null>(null);
   const nm = name.trim();
   const al = alias.trim();
-  const dupName = others.some((o) => same(o.name, nm));
-  const dupAlias = area.aliases.some((x) => same(x, al));
+  const nameOwner = ownerOf(nm, others);
+  const dupName = !!nameOwner;
+  const aliasOwner = ownerOf(al, others);
+  const dupAlias = !!aliasOwner || area.aliases.some((x) => same(x, al));
 
   async function run(next: Area | null, done: () => void) {
     setErr(null);
@@ -73,8 +88,11 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
   function close() {
     setMode("view");
     setErr(null);
-    setName(area.name);
     setAlias("");
+  }
+  function startRename() {
+    setName(area.name); // the current name, also after an earlier rename
+    setMode("rename");
   }
   const onEsc = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
@@ -92,7 +110,11 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
             onSubmit={(e) => {
               e.preventDefault();
               // The old name stops matching: it was the name, not an alias the operator added.
-              if (nm && !dupName && nm !== area.name) void run({ ...area, name: nm, aliases: area.aliases.filter((x) => !same(x, area.name)) }, close);
+              if (nm && !dupName && nm !== area.name)
+                void run({ ...area, name: nm, aliases: area.aliases.filter((x) => !same(x, area.name)) }, () => {
+                  close();
+                  focusLater(`${uid}-ren`);
+                });
             }}
           >
             <div className="flex gap-2">
@@ -104,18 +126,18 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
                 <X aria-hidden />
               </Button>
             </div>
-            <DupHint id={`${uid}-dn`} show={!!nm && dupName} />
+            <DupHint id={`${uid}-dn`} text={dupText(false, nameOwner)} />
           </form>
         ) : (
           <>
             <h4 className="min-w-0 flex-1 text-sm font-semibold [overflow-wrap:anywhere]">
               <bdi>{area.name}</bdi>
             </h4>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setMode("alias")} aria-expanded={mode === "alias"}>
+            <Button id={`${uid}-add`} size="sm" variant="ghost" disabled={busy} onClick={() => setMode("alias")} aria-expanded={mode === "alias"}>
               <Plus aria-hidden />
               {t.addAlias}
             </Button>
-            <Button size="icon" variant="ghost" disabled={busy} aria-label={t.rename(area.name)} onClick={() => setMode("rename")}>
+            <Button id={`${uid}-ren`} size="icon" variant="ghost" disabled={busy} aria-label={t.rename(area.name)} onClick={startRename}>
               <Pencil aria-hidden />
             </Button>
             <Button id={`${uid}-trash`} size="icon" variant="ghost" disabled={busy} aria-label={t.remove(area.name)} onClick={() => setMode("confirm")}>
@@ -147,7 +169,7 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
         </div>
       )}
       <ul className="flex flex-wrap gap-2" aria-label={t.aliasesLabel(area.name)}>
-        {area.aliases.map((x) => {
+        {area.aliases.map((x, i) => {
           const isName = same(x, area.name);
           return (
             <li key={x} className="max-w-full">
@@ -159,8 +181,16 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
                 ) : (
                   <button
                     type="button"
+                    id={`${uid}-rm-${i}`}
                     disabled={busy}
-                    onClick={() => void run({ ...area, aliases: area.aliases.filter((y) => y !== x) }, () => {})}
+                    onClick={() =>
+                      // Focus moves to the next alias's remove button, else the previous, else "add alias".
+                      void run({ ...area, aliases: area.aliases.filter((y) => y !== x) }, () =>
+                        requestAnimationFrame(() =>
+                          (document.getElementById(`${uid}-rm-${i}`) ?? document.getElementById(`${uid}-rm-${i - 1}`) ?? document.getElementById(`${uid}-add`))?.focus(),
+                        ),
+                      )
+                    }
                     aria-label={t.removeAlias(x)}
                     className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full hover:bg-muted"
                   >
@@ -190,11 +220,11 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
               {he.common.cancel}
             </Button>
           </div>
-          <DupHint id={`${uid}-da`} show={!!al && dupAlias} />
+          <DupHint id={`${uid}-da`} text={al ? dupText(dupAlias, aliasOwner) : null} />
         </form>
       )}
       {err && (
-        <p role="status" className="text-sm text-threat">
+        <p role="alert" className="text-sm text-threat">
           {`${he.errors.save}: ${err}`}
         </p>
       )}
@@ -212,7 +242,8 @@ export function AreaEditor() {
   const ready = data !== undefined;
   const list = data ?? [];
   const n = input.trim();
-  const dupName = list.some((a) => same(a.name, n));
+  const newOwner = ownerOf(n, list);
+  const dupName = !!newOwner;
 
   async function save(next: Area[]): Promise<SaveResult> {
     if (!ready) return he.errors.load;
@@ -268,7 +299,7 @@ export function AreaEditor() {
               {t.addArea}
             </Button>
           </div>
-          <DupHint id={`${uid}-dup`} show={!!n && dupName} />
+          <DupHint id={`${uid}-dup`} text={dupText(false, newOwner)} />
         </form>
         <StatusLine msg={msg} busy={busy} />
         {loading && !data && <LoadingState label={he.common.loading} className="p-2" />}
@@ -277,7 +308,7 @@ export function AreaEditor() {
         <ul className="flex flex-col gap-2">
           {list.map((a) => (
             <AreaRow
-              key={`${a.id}:${a.name}`}
+              key={a.id}
               area={a}
               others={list.filter((x) => x.id !== a.id)}
               busy={busy}
