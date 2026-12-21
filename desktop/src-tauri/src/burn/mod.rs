@@ -23,6 +23,13 @@ use crate::state::AppState;
 
 static BURNER: LazyLock<run::Burner> = LazyLock::new(run::Burner::new);
 
+/// Plans and work dirs a past run left behind are removed once per app run, before the first burn
+/// command; lib.rs's setup (Track B) may call it too.
+pub fn clean_stale_plans() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| BURNER.clean_at_start(&crate::paths::data_dir()));
+}
+
 /// `host/burn.sh` as shipped with the app (resource dir), or, running from a build tree, the repo's own.
 fn burn_script(app: &AppHandle) -> Result<PathBuf, String> {
     let bundled = app.path().resource_dir().ok().map(|d| d.join("host/burn.sh"));
@@ -49,6 +56,9 @@ pub struct WeekSummary {
     pub unburned_bytes: i64,
     /// Discs the unburned mails need (BRN-6); 0 when everything is burned.
     pub discs_needed: i64,
+    /// Payload and discs of the whole week, burned mail included: what a re-burn (BRN-5) takes. 0 if unknown.
+    pub all_bytes: i64,
+    pub all_discs: i64,
     /// Set when the unburned mails can't be planned, e.g. `mail_too_large:<gmail_id>: ...`.
     pub plan_error: Option<String>,
 }
@@ -79,6 +89,7 @@ pub struct BurnStarted {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_weeks(state: State<'_, AppState>, email: String) -> Result<Vec<WeekSummary>, String> {
+    clean_stale_plans();
     let conn = state.conn()?;
     store::week_summaries(&conn, &email)
 }
@@ -104,6 +115,7 @@ pub async fn start_burn(
             })
         },
     };
+    clean_stale_plans();
     BURNER.start(&env, &email, &week_start, &label, confirm_reburn)
 }
 
@@ -114,6 +126,7 @@ pub async fn cancel_burn() -> Result<(), String> {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_discs(state: State<'_, AppState>, email: String) -> Result<Vec<DiscRow>, String> {
+    clean_stale_plans();
     let conn = state.conn()?;
     store::list_discs(&conn, &email)
 }

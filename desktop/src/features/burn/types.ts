@@ -11,6 +11,9 @@ export interface WeekSummary {
   unburned_bytes: number;
   /** Discs the unburned mails need (BRN-6); 0 when everything is burned. */
   discs_needed: number;
+  /** Payload and discs of the whole week, burned mail included: what a re-burn (BRN-5) takes. 0 if unknown. */
+  all_bytes: number;
+  all_discs: number;
   /** Set when the unburned mails can't be planned, e.g. "mail_too_large:<gmail_id>: ...". */
   plan_error: string | null;
 }
@@ -40,5 +43,6 @@ export interface DiscRow {
 export type BurnPhase = "staging" | "iso" | "burn" | "verify";
 export const BURN_PHASES: readonly BurnPhase[] = ["staging", "iso", "burn", "verify"];
 
-export interface BurnProgressEvent { phase: BurnPhase; percent: number }
-export interface BurnDoneEvent { ok: boolean; disc_id: number | null; error: string | null }
+/** `plan_id` is `BurnStarted.plan_id` of the burn the event belongs to (CONTRACT §7). */
+export interface BurnProgressEvent { plan_id: string; phase: BurnPhase; percent: number }
+export interface BurnDoneEvent { plan_id: string; ok: boolean; disc_id: number | null; error: string | null }

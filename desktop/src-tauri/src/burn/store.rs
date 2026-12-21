@@ -111,6 +111,7 @@ pub fn week_summaries(conn: &Connection, email: &str) -> Result<Vec<WeekSummary>
     for (week_start, mails) in weeks.into_iter().rev() {
         let mail_count = mails.len() as i64;
         let already_burned = mails.iter().filter(|m| m.burned).count() as i64;
+        let everything: Vec<SrcMail> = mails.iter().map(|m| m.mail.clone()).collect();
         let unburned: Vec<SrcMail> = mails.into_iter().filter(|m| !m.burned).map(|m| m.mail).collect();
         let (mut unburned_bytes, mut discs_needed, mut plan_error) = (0i64, 0i64, None);
         if !unburned.is_empty() {
@@ -122,6 +123,15 @@ pub fn week_summaries(conn: &Connection, email: &str) -> Result<Vec<WeekSummary>
                 Err(e) => plan_error = Some(e.to_string()),
             }
         }
+        // What a whole-week re-burn (BRN-5) would take. The same plan as above when nothing is burned yet.
+        let (all_bytes, all_discs) = if already_burned == 0 {
+            (unburned_bytes, discs_needed)
+        } else {
+            match plan_week(Some(name.as_deref().unwrap_or(ESTIMATE_NAME)), everything, PAYLOAD_LIMIT) {
+                Ok(p) => (p.discs.iter().map(|d| d.bytes as i64).sum(), p.discs.len() as i64),
+                Err(_) => (0, 0), // the UI then shows no figure
+            }
+        };
         out.push(WeekSummary {
             week_start,
             mail_count,
@@ -129,6 +139,8 @@ pub fn week_summaries(conn: &Connection, email: &str) -> Result<Vec<WeekSummary>
             already_burned,
             unburned_bytes,
             discs_needed,
+            all_bytes,
+            all_discs,
             plan_error,
         });
     }
