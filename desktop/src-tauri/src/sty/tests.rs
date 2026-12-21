@@ -288,3 +288,37 @@ fn style_flag_through_b_ingest_counts_as_new_important() {
     assert!(t.signals_json.as_deref().is_some_and(|s| s.contains("has_greeting")));
     assert!(person_style(&app, "noa@example.com").unwrap().has_baseline);
 }
+
+/// Gate 1/2 check on real features (ignored; needs run dirs built from docs/DEMO-MAILS.md with
+/// vm/sty/features.py). STY_GATE1_RUNS = dir of run dirs, STY_GATE1_OUT = where to dump the
+/// get_style / get_person_style / list_important JSON for the screenshot harness.
+#[test]
+#[ignore]
+fn demo_mails_flags_and_dump() {
+    let (Ok(runs), Ok(out)) = (std::env::var("STY_GATE1_RUNS"), std::env::var("STY_GATE1_OUT")) else { return };
+    let mut app = crate::ingest::tests::app_db();
+    let mut dirs: Vec<_> = std::fs::read_dir(&runs).unwrap().map(|e| e.unwrap().path()).collect();
+    dirs.sort();
+    for d in &dirs {
+        crate::ingest::ingest_run_dir(&mut app, d).unwrap().expect("ingested");
+    }
+    let flagged: Vec<String> =
+        app.prepare("SELECT mail_gmail_id FROM style_flag ORDER BY 1").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    println!("flagged: {flagged:?}");
+    assert!(flagged.contains(&"demo-2002".to_string()), "distressed flagged");
+    assert!(flagged.contains(&"demo-4004".to_string()), "impersonation flagged");
+    assert!(!flagged.contains(&"demo-6006".to_string()), "normal not flagged");
+    assert!(flagged.iter().all(|m| m.starts_with("demo-")), "no seed mail flagged");
+
+    let out = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&out).unwrap();
+    let ids: Vec<String> = app.prepare("SELECT gmail_id FROM mail").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let styles: serde_json::Map<String, serde_json::Value> =
+        ids.iter().map(|id| (id.clone(), serde_json::to_value(mail_style(&app, id).unwrap()).unwrap())).collect();
+    let people: Vec<String> = app.prepare("SELECT email FROM person").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let persons: serde_json::Map<String, serde_json::Value> =
+        people.iter().map(|p| (p.clone(), serde_json::to_value(person_style(&app, p).unwrap()).unwrap())).collect();
+    let important = serde_json::to_value(crate::mail::query_important(&app).unwrap()).unwrap();
+    let dump = serde_json::json!({ "get_style": styles, "get_person_style": persons, "list_important": important });
+    std::fs::write(out.join("gate1.json"), serde_json::to_string_pretty(&dump).unwrap()).unwrap();
+}
