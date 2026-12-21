@@ -27,7 +27,9 @@ _BLOCK = {
     "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol", "blockquote",
     "pre", "hr", "section", "article", "header", "footer", "dd", "dt",
 }
-_ZERO = r"-?0*\.?0+(?:px|pt|em|rem|%|vh|vw)?\s*(?:!important)?\s*(?:;|$)"
+# No two quantifiers may compete for the same characters, or a long run of zeros or spaces backtracks
+# quadratically (code review of D119: 1 MB of "opacity:000..." took 170 s). Same language as before.
+_ZERO = r"-?(?:0+(?:\.0+)?|\.0+)(?:px|pt|em|rem|%|vh|vw)?\s*(?:!important\s*)?(?:;|$)"
 _HIDDEN_STYLE = re.compile(
     r"display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
     rf"|font-size\s*:\s*{_ZERO}|opacity\s*:\s*{_ZERO}|(?:max-)?(?:height|width)\s*:\s*{_ZERO}"
@@ -41,9 +43,15 @@ _WHITE = (
 )
 _WHITE_COLOR = re.compile(rf"(?:^|;)\s*color\s*:\s*{_WHITE}", re.I)
 _BG = re.compile(r"background(?:-color)?\s*:\s*([^;]+)", re.I)
-_WHITE_ONLY = re.compile(rf"^\s*{_WHITE}\s*(?:!important)?\s*$", re.I)
-_STYLE_BLOCK = re.compile(r"<style[^>]*>(.*?)</style\s*>", re.I | re.S)
-_RULE = re.compile(r"([^{}]{1,500})\{([^{}]{0,2000})\}")
+_WHITE_ONLY = re.compile(rf"^\s*{_WHITE}\s*(?:!important\s*)?$", re.I)
+_STYLE_TAG = re.compile(r"<style", re.I)
+_RAW_SLASH = {"script", "style"}  # `<x/>` that both passes treat as a start tag with raw text after it
+# CSS strings are kept whole (a `/*` inside one is no comment); comments (an unclosed one runs to the block's
+# end) and CDO/CDC become a space. Every alternative always matches once started, so the scan is linear.
+_CSS_TOKEN = re.compile(r""""(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|/\*.*?(?:\*/|\Z)|<!--|-->""", re.S)
+_BRACES = re.compile(r"([{}])")
+MAX_SELECTOR = 500
+MAX_RULE_BODY = 2000
 _SIMPLE_SEL = re.compile(r"^[a-z0-9]*([.#])([\w-]+)$", re.I)
 
 # HTML5 implied end tags: a start tag closes these open elements (as a browser would), so an unclosed hidden
@@ -63,18 +71,82 @@ _CLOSES.update({
 _SCOPE = {"table", "ul", "ol", "dl", "select", "html", "body", "td", "th"}  # implied closing stops here
 
 
+class _StyleText(HTMLParser):
+    """First pass: the text of every <style> element, as the tokenizer _Text uses splits it, so a block starts and
+    ends where the parser (and a browser) says, not where a regex guesses (comments, attribute values, `</style/>`).
+    No block or size cap below MAX_HTML: a hiding rule after many empty blocks still counts (D119, D120).
+    `<style/>` opens a block too (a browser ignores the slash on a non-void element), and each block's CSS
+    comments and `<!--`/`-->` are dropped before its rules are read (D122)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.css: list[str] = []
+        self.block: list[str] | None = None  # the open <style> element's text
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "style" and self.block is None:
+            self.block = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in _RAW_SLASH:  # as _Text does: <script/> text is never CSS
+            self.handle_starttag(tag, attrs)
+            self.set_cdata_mode(tag.lower())
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "style":
+            self.end_block()
+
+    def handle_data(self, data: str) -> None:
+        if self.block is not None:
+            self.block.append(data)
+
+    def end_block(self) -> None:
+        """A block ends at </style> or at the end of the mail. Its trailing `}` closes an unfinished rule, as a
+        browser closes open blocks at the end of a stylesheet, and stops a rule spanning two blocks."""
+        if self.block is not None:
+            self.css.append(_strip_css_comments("".join(self.block)) + "}")
+            self.block = None
+
+
+def _strip_css_comments(css: str) -> str:
+    """Drop /* ... */ comments and the CDO/CDC tokens, keeping CSS strings as they are (D123). Linear."""
+    return _CSS_TOKEN.sub(lambda m: m.group() if m.group()[0] in "\"'" else " ", css)
+
+
+def _style_text(html: str) -> str:
+    if not _STYLE_TAG.search(html):
+        return ""  # most mails: skip the second parse
+    p = _StyleText()
+    try:
+        p.feed(html)
+        p.close()
+    except Exception:  # noqa: BLE001,S110 - hostile HTML: keep what was parsed so far
+        pass
+    p.end_block()  # a <style> still open at the end of the mail
+    return "".join(p.css)
+
+
+def _rules(block: str):
+    """(selectors, body) of every innermost `selectors { body }` in style text, as the old regex
+    ([^{}]{1,500})\\{([^{}]{0,2000})\\} found them (the last MAX_SELECTOR chars before '{', a body of at most
+    MAX_RULE_BODY chars), from one linear split at the braces instead of a 500-char try at every position (D119)."""
+    parts = _BRACES.split(block)  # text, brace, text, brace, ...: the texts hold no braces
+    for i in range(0, len(parts) - 3, 2):
+        if parts[i + 1] == "{" and parts[i + 3] == "}" and parts[i] and len(parts[i + 2]) <= MAX_RULE_BODY:
+            yield parts[i][-MAX_SELECTOR:], parts[i + 2]
+
+
 def _hidden_selectors(html: str) -> tuple[set[str], set[str]]:
-    """Classes and ids that a <style> block hides (simple .x / #x / tag.x selectors only)."""
+    """Classes and ids that a <style> block hides (simple .x / #x / tag.x selectors only). Linear time."""
     classes: set[str] = set()
     ids: set[str] = set()
-    for block in _STYLE_BLOCK.findall(html[:MAX_HTML])[:50]:
-        for selectors, body in _RULE.findall(block[:200_000]):
-            if not _HIDDEN_STYLE.search(body) and not _WHITE_COLOR.search(body):
-                continue
-            for sel in selectors.split(","):
-                m = _SIMPLE_SEL.match(sel.strip())
-                if m:
-                    (classes if m.group(1) == "." else ids).add(m.group(2).lower())
+    for selectors, body in _rules(_style_text(html[:MAX_HTML])):
+        if not _HIDDEN_STYLE.search(body) and not _WHITE_COLOR.search(body):
+            continue
+        for sel in selectors.split(","):
+            m = _SIMPLE_SEL.match(sel.strip())
+            if m:
+                (classes if m.group(1) == "." else ids).add(m.group(2).lower())
     return classes, ids
 
 
@@ -127,9 +199,9 @@ class _Text(HTMLParser):
                 bg = _BG.search(v)
                 if bg and not _WHITE_ONLY.match(bg.group(1)):
                     dark = True
-            elif name == "color" and tag == "font" and re.fullmatch(_WHITE, value.strip(), re.I):
+            elif name == "color" and tag == "font" and re.fullmatch(_WHITE, value[:200].strip(), re.I):
                 white = True
-            elif name == "bgcolor" and value.strip() and not _WHITE_ONLY.match(value):
+            elif name == "bgcolor" and value.strip() and not _WHITE_ONLY.match(value[:200]):
                 dark = True
         if white and not dark and self.n_dark == 0:
             hidden = True  # white (or transparent) text on the default white background
@@ -155,7 +227,15 @@ class _Text(HTMLParser):
         self.n_skip += skip
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in _BLOCK and not self.n_suppress:
+        tag = tag.lower()
+        if tag in _RAW_SLASH:
+            # `<style/>`/`<script/>`: a browser ignores the slash and reads raw text up to the end tag; both passes
+            # (_StyleText too) do the same, so they split the mail alike. Other `<x/>` stay no-ops here: honouring
+            # the slash on svg/math (foreign content) and implying </head> need more than this (D123).
+            self.handle_starttag(tag, attrs)
+            self.set_cdata_mode(tag)
+            return
+        if tag in _BLOCK and not self.n_suppress:
             self.out.append("\n")
 
     def handle_endtag(self, tag: str) -> None:

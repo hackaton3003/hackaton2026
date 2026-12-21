@@ -50,3 +50,34 @@ def test_body_texts_bounded_on_many_parts():
         m.add_attachment(f"part {i}", disposition="inline")
     bt = body_texts(bytes(m))
     assert bt.visible.count("part ") < 1000  # MAX_PARTS
+
+
+@pytest.mark.parametrize("html", [
+    "<style>a" * 125_000,  # 1 MB of unclosed <style>: was ~470 s (issue #20 hang)
+    "<style " * 140_000,  # openings with no '>'
+    "<style>" + "a" * 999_000 + "</style><p>x",  # a block with no braces: _RULE tried 500 chars per position
+    "<style>" + "{a}" * 330_000 + "</style>",
+    ("<style>" + "x{" * 2000 + "</style>") * 60,
+    "<style>" + (".a{opacity:" + "0" * 1990 + "x}") * 480,  # _ZERO backtracked: 17 s
+    ('<p style="opacity:' + "0" * 3980 + 'x">.</p>') * 250,  # 170 s
+    ('<p style="opacity:0' + " " * 3980 + 'x">.</p>') * 250,
+    ('<p style="background: white' + " " * 3980 + 'x">.</p>') * 250,
+    "<style>.a{x}</style>" * 50_000,
+    '<td bgcolor="white' + " " * 1_000_000 + 'x">a</td>',  # security review of D119: 88 s for 200 KB
+    "<div/>" * 166_000,  # D122: a non-void <x/> now opens an element
+    "<style>" + "/*a*/" * 200_000 + "</style>",
+    "<style>/*" + "x" * 999_000,
+    "<style>" + '"' * 999_000,  # D123: CSS string scan
+    "<style>" + '"a\n' * 330_000,
+    '<style>"' + "\\" * 999_000,
+])
+def test_hostile_style_blocks_are_linear(html):
+    """D119: no hostile 1 MB shape is super-linear (the style pass, the rule split, the zero/space patterns).
+    Here, not in tests/unit: ten 1 MB parses take ~1.3 s."""
+    import time
+
+    from forensics.htmltext import html_to_text
+
+    t = time.perf_counter()
+    html_to_text(html)
+    assert time.perf_counter() - t < 1.0

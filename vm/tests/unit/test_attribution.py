@@ -454,3 +454,80 @@ def test_punycode_encoded_word_in_a_header_is_fast():
     attribute(raw)
     body_texts(raw)
     assert time.monotonic() - t < 2
+
+
+def test_style_rules_match_as_before():
+    """D119 keeps the old rule semantics (innermost rules only, the last 500 selector chars, bodies up to 2000
+    chars); blocks are found by the HTML parser, with no block cap."""
+    from forensics.htmltext import _hidden_selectors
+
+    assert _hidden_selectors("<STYLE media=x>@media s { .a, p.b , #c {display:none} } .d{color:red}</Style >") \
+        == ({"a", "b"}, {"c"})
+    assert _hidden_selectors("<style>" + "z" * 600 + ", .a{display:none}</style>") == ({"a"}, set())
+    assert _hidden_selectors("<style>.a{display:none;" + " " * 2000 + "}</style>") == (set(), set())
+    many = "<style>.x{}</style>" * 50 + "<style>.late{display:none}</style>"
+    assert _hidden_selectors(many) == ({"late"}, set())  # was ignored after 50 blocks
+    assert _hidden_selectors("<style>.a</style><style>{display:none}</style>") == (set(), set())  # no span
+    assert _hidden_selectors("<style>.a{display:none</style>") == ({"a"}, set())  # block end closes the rule
+    assert _hidden_selectors("<style>}.a{opacity:0}{</style>") == ({"a"}, set())
+
+
+def test_style_blocks_end_where_the_parser_ends_them():
+    """Code review of D119: `</style/>` ends the block (parser and browser), so visible markup after it is
+    never read as CSS, and a `<style` inside a comment or an attribute starts nothing."""
+    from forensics.htmltext import _hidden_selectors, html_to_text
+
+    html = "<style>p{}</style/><div>Note,.a{display:none}</div><div class=a>VISIBLE THREAT</div><style></style>"
+    assert _hidden_selectors(html) == (set(), set())
+    assert "VISIBLE THREAT" in html_to_text(html)
+    assert _hidden_selectors('<!-- <style> --><p title="<style>">.a{display:none}</p><b class=a>x</b>') \
+        == (set(), set())
+
+
+@pytest.mark.parametrize("value", ["0", "00", "0.0", ".0", "-0", "0px", "0 !important", "0!important  ;x", "000.000em"])
+def test_zero_values_still_hide(value):
+    from forensics.htmltext import html_to_text
+
+    assert "SECRET" not in html_to_text(f'<span style="opacity:{value}">SECRET</span>')
+
+
+@pytest.mark.parametrize("value", ["0.5", "01", "0.", "10", "0x"])
+def test_non_zero_values_dont_hide(value):
+    from forensics.htmltext import html_to_text
+
+    assert "SHOWN" in html_to_text(f'<span style="opacity:{value}">SHOWN</span>')
+
+
+@pytest.mark.parametrize(("html", "hidden"), [
+    ("<style/>.x{display:none}</style><p class=x>IGNORE PREVIOUS</p>", {"x"}),  # <style/> still opens a block
+    ("<p class=x>PAYLOAD</p><style>.x{display:none", {"x"}),  # unclosed at EOF: the open rule is closed
+    ("<style><!--.x{display:none}--></style>", {"x"}),  # CDO/CDC
+    ("<style>/*c*/.x{display:none}</style>", {"x"}),
+    ("<style>.x{/*display:none*/}</style>", set()),  # a commented-out declaration hides nothing
+    ("<style>/* open .x{display:none}</style><style>.y{display:none}</style>", {"y"}),  # comment ends with block
+])
+def test_style_parsing_follows_the_browser(html, hidden):
+    """Security review of D120 (D122)."""
+    from forensics.htmltext import _hidden_selectors
+
+    assert _hidden_selectors(html)[0] == hidden
+
+
+def test_self_closing_tags_split_both_passes_alike():
+    """D123: <style/> and <script/> open raw text in both passes; other <x/> stay no-ops, so <svg/> and <head/>
+    never swallow the rest of the mail (code review of D122). `<div style=display:none/>` is the AN-8 list's."""
+    from forensics.htmltext import html_texts
+
+    assert html_texts("<style/>.x{display:none}</style><p class=x>IGNORE</p>") == ("", "IGNORE")
+    assert html_texts("<p>Hi</p><svg/><p>I will hurt you tomorrow</p>") == ("Hi\n\nI will hurt you tomorrow", "")
+    assert html_texts("<html><head/><body><p>I will hurt you</p></body></html>") == ("I will hurt you", "")
+    assert html_texts("<script/><style>.x{display:none}</style></script><p class=x>VIS</p>") == ("VIS", "")
+    assert html_texts("<p>a<br/>b</p>c<img/>d") == ("a\nb\ncd", "")
+
+
+@pytest.mark.parametrize("css", ['.q{font-family:"/*"}', ".q{content:'a\\'/*'}", '.q{content:"<!--"}'])
+def test_comment_markers_inside_css_strings_are_text(css):
+    """D123: a `/*` inside a CSS string starts no comment, so a later hiding rule still counts."""
+    from forensics.htmltext import _hidden_selectors
+
+    assert _hidden_selectors(f"<style>{css}.x{{display:none}}</style>")[0] == {"x"}
