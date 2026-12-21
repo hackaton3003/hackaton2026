@@ -5,6 +5,9 @@
 #   1. flock -n: if a run holds the lock, exit 0 (its own end-of-run check leaves a waiting request for the next tick)
 #   2. host/lib/patrol.py decide: not due, or within 60 s of the last run's end -> exit 0, no VM
 #   3. fail closed: the mailnet nft allowlist must be loaded, or no VM starts (exit 1)
+#   3b. reachability check (SCHED-7, CONTRACT §3.1 4b), ≤ 10 s, as the service user, no token, no mail: Gmail and
+#      OAuth answer (Gmail mode), Ollama answers with the model. On a failure: no VM, last_check + last_attempt_at
+#      in scheduler.json (the waiting request is used up), exit 0
 #   4. commit scheduler.json (running, last_started_at, next_run_at), run the VM under timeout 540,
 #      promote state.json after DONE, and always write running: false + last_finished_at at the end.
 #
@@ -49,6 +52,42 @@ if [[ ${MAIL_SOURCE+set} == set ]]; then
     *) source_mode=invalid ;;   # still passed through: the VM records an INTERNAL error run (IN-8)
   esac
 fi
+# --- 3b. reachability check (SCHED-7), still before any VM ----------------------------------------------------
+# All curls run in parallel (Google 4 s each, Ollama 3 s): the whole check takes at most ~4 s. Any HTTP answer
+# from Google counts as reachable; curl exit 6 = DNS, anything else = unreachable.
+as_svc() { if [[ $EUID -eq 0 ]]; then runuser -u "$SVC_USER" -- "$@"; else "$@"; fi; }
+reach_check() {   # prints the failure code, or nothing
+  local tmp h rc code=""
+  tmp=$(mktemp -d)
+  if [[ $source_mode == gmail ]]; then
+    for h in oauth2.googleapis.com gmail.googleapis.com; do
+      ( rc=0; as_svc curl -sS -o /dev/null --max-time 4 "https://$h/" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/$h" ) &
+    done
+  fi
+  ( rc=0; as_svc curl -sS --max-time 3 --max-filesize 4194304 "http://$OLLAMA_IP:$OLLAMA_PORT/api/tags" \
+      >"$tmp/tags" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/ollama" ) &
+  wait
+  if [[ $source_mode == gmail ]]; then
+    for h in oauth2.googleapis.com gmail.googleapis.com; do
+      rc=$(<"$tmp/$h")
+      if [[ $rc == 6 ]]; then code=NET_DNS; break
+      elif [[ $rc != 0 ]]; then code=GMAIL_UNREACHABLE; fi
+    done
+  fi
+  if [[ -z $code ]]; then
+    if [[ $(<"$tmp/ollama") != 0 ]]; then code=OLLAMA_DOWN
+    elif ! patrol model-ok <"$tmp/tags"; then code=MODEL_MISSING; fi
+  fi
+  rm -rf "$tmp"
+  printf '%s' "$code"
+}
+check=$(reach_check)
+if [[ -n $check ]]; then
+  patrol check-failed --code "$check" <<<"$plan" || die "could not write scheduler.json"
+  log "no run: reachability check failed ($check); no VM started (SCHED-7)"
+  exit 0
+fi
+
 mounts=(-v "$DATA/config:/config:ro" -v "$DATA/state:/state:ro")
 pins=()
 if [[ $source_mode == fixtures ]]; then

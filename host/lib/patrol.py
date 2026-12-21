@@ -97,14 +97,15 @@ def _sane_past(t: datetime | None, now: datetime) -> datetime | None:
 def request_pending(request: dict | None, sched: dict | None, now: datetime) -> datetime | None:
     """requested_at of a waiting request, or None (CONTRACT §3.1 step 3).
 
-    Waiting = after last_started_at AND after last_request_at (the request the last run already consumed). The
-    second test keeps a request with a future timestamp from starting a run every minute (SCHED-4).
+    Waiting = after last_started_at, after last_request_at (the request the last run already consumed) AND after
+    last_attempt_at (a failed reachability check uses the request up, SCHED-7). The last two keep a request with
+    a future timestamp from starting a run every minute (SCHED-4).
     """
     req = _sane_past(parse_time(request.get("requested_at")) if isinstance(request, dict) else None, now)
     if req is None:
         return None
     s = sched if isinstance(sched, dict) else {}
-    for key in ("last_started_at", "last_request_at"):
+    for key in ("last_started_at", "last_request_at", "last_attempt_at"):
         t = parse_time(s.get(key))
         if t is not None and req <= t:
             return None
@@ -169,10 +170,42 @@ def decide(
         "next_run_at": fmt_time(now + timedelta(seconds=delay)),
         "last_request_at": fmt_time(req) if req is not None else (
             prev.get("last_request_at") if parse_time(prev.get("last_request_at")) else None),
+        "last_attempt_at": prev.get("last_attempt_at") if parse_time(prev.get("last_attempt_at")) else None,
+        "last_check": prev.get("last_check") if isinstance(prev.get("last_check"), dict) else None,
         "interval_min": interval,
         "jitter_min": jitter,
     }
     return Decision(True, why + stale, state)
+
+
+CHECK_CODES = ("NET_DNS", "GMAIL_UNREACHABLE", "OLLAMA_DOWN", "MODEL_MISSING")  # SCHED-7, CONTRACT §3.1 4b
+
+
+def check_failed(now: datetime, plan_state: dict, prev: dict | None, code: str) -> dict:
+    """scheduler.json after a failed reachability check (CONTRACT §3.1 step 4b): no VM started, so the last
+    run's times stay; last_attempt_at = now uses up a waiting request; next_run_at counted from now as usual."""
+    if code not in CHECK_CODES:
+        raise ValueError(f"unknown check code {code!r}")
+    state = dict(prev) if isinstance(prev, dict) else {}
+    at = fmt_time(now)
+    state.update({
+        "running": False,
+        "next_run_at": plan_state["next_run_at"],
+        "last_attempt_at": at,
+        "last_check": {"ok": False, "code": code, "at": at},
+        "interval_min": plan_state["interval_min"],
+        "jitter_min": plan_state["jitter_min"],
+    })
+    return state
+
+
+def model_present(tags: object, model: str) -> bool:
+    """True if Ollama's /api/tags answer lists the model ("name" or "model"; a bare name means :latest)."""
+    want = {model, model if ":" in model else f"{model}:latest"}
+    models = tags.get("models") if isinstance(tags, dict) else None
+    if not isinstance(models, list):
+        return False
+    return any(isinstance(m, dict) and (m.get("name") in want or m.get("model") in want) for m in models)
 
 
 def finish(now: datetime, sched: dict | None) -> dict:
@@ -260,8 +293,32 @@ def cmd_commit(p: Paths) -> int:
     state = plan["state"]
     if not isinstance(state, dict) or state.get("running") is not True:
         raise ValueError("commit expects the state printed by decide")
+    state["last_check"] = {"ok": True, "code": None, "at": state["last_started_at"]}  # 4b passed (SCHED-7)
     write_json_atomic(p.sched, state)
     return 0
+
+
+def cmd_check_failed(p: Paths, code: str) -> int:
+    plan = json.loads(sys.stdin.read(MAX_JSON_BYTES))
+    if not isinstance(plan.get("state"), dict):
+        raise ValueError("check-failed expects the plan printed by decide")
+    write_json_atomic(p.sched, check_failed(now_local(), plan["state"], read_json(p.sched), code))
+    return 0
+
+
+DEFAULT_MODEL = "aya-expanse:8b"  # vm/analyze/config.py (D37)
+
+
+def cmd_model_ok(p: Paths) -> int:
+    """stdin: Ollama's /api/tags JSON. Exit 0 if the settings.json model (or the default) is there, else 1."""
+    try:
+        tags = json.loads(sys.stdin.read(4 * 1024 * 1024))
+    except ValueError:
+        return 1
+    settings = read_json(p.settings) or {}
+    model = settings.get("model")
+    model = model.strip() if isinstance(model, str) and model.strip() else DEFAULT_MODEL
+    return 0 if model_present(tags, model) else 1
 
 
 def cmd_finish(p: Paths) -> int:
@@ -325,15 +382,23 @@ def cmd_promote(p: Paths, out: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("command", choices=["decide", "commit", "finish", "request", "promote"])
+    ap.add_argument("command", choices=["decide", "commit", "finish", "request", "promote", "check-failed",
+                                        "model-ok"])
     ap.add_argument("--data", type=Path, default=Path(os.environ.get("DATA", "/var/lib/mail-sentinel")))
     ap.add_argument("--out", type=Path, help="run dir (promote)")
+    ap.add_argument("--code", choices=CHECK_CODES, help="failed check (check-failed)")
     a = ap.parse_args(argv)
     p = Paths(a.data)
     if a.command == "promote":
         if a.out is None:
             ap.error("promote needs --out")
         return cmd_promote(p, a.out)
+    if a.command == "check-failed":
+        if a.code is None:
+            ap.error("check-failed needs --code")
+        return cmd_check_failed(p, a.code)
+    if a.command == "model-ok":
+        return cmd_model_ok(p)
     return {"decide": cmd_decide, "commit": cmd_commit, "finish": cmd_finish, "request": cmd_request}[a.command](p)
 
 

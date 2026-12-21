@@ -52,6 +52,22 @@ STUBS = {
         esac
     """,
     "timedatectl": r"""echo Asia/Jerusalem""",
+    # curl (SCHED-7 reachability check): record the URL; Google answers unless STUB_GOOGLE_RC, Ollama lists the
+    # default model unless STUB_OLLAMA_RC / STUB_TAGS.
+    "curl": r"""
+        url="${@: -1}"
+        echo "$url" >> "$STUB_LOG/curl"
+        case "$url" in
+          https://*) exit "${STUB_GOOGLE_RC:-0}" ;;
+          */api/tags)
+            [[ ${STUB_OLLAMA_RC:-0} == 0 ]] || exit "$STUB_OLLAMA_RC"
+            tags=${STUB_TAGS:-}
+            [[ -n $tags ]] || tags='{"models": [{"name": "aya-expanse:8b"}]}'
+            printf '%s' "$tags"
+            exit 0 ;;
+        esac
+        exit 7
+    """,
 }
 
 
@@ -265,3 +281,55 @@ def test_gmail_run_empties_google_and_dns_at_the_end(env):
     assert run_once(env).returncode == 0
     tx = (env["log"] / "nft-tx").read_text()
     assert tx.rstrip().endswith("flush set inet mailsentinel dns4")  # the last transaction, after the VM
+
+
+# --- SCHED-7: reachability check before any VM (CONTRACT §3.1 step 4b) ---------------------------------------
+
+
+def curl_urls(env) -> list[str]:
+    f = env["log"] / "curl"
+    return f.read_text().splitlines() if f.exists() else []
+
+
+@pytest.mark.parametrize("extra, code", [
+    ({"STUB_GOOGLE_RC": "6"}, "NET_DNS"),
+    ({"STUB_GOOGLE_RC": "28"}, "GMAIL_UNREACHABLE"),
+    ({"STUB_GOOGLE_RC": "7"}, "GMAIL_UNREACHABLE"),
+    ({"STUB_OLLAMA_RC": "7"}, "OLLAMA_DOWN"),
+    ({"STUB_TAGS": '{"models": [{"name": "qwen3:8b"}]}'}, "MODEL_MISSING"),
+])
+def test_failed_check_starts_no_vm_and_records_the_code(env, extra, code):
+    prev = write_scheduler(env, next_run_at=(datetime.now().astimezone() - timedelta(seconds=5)).isoformat())
+    r = run_once(env, **extra)  # Gmail mode (MAIL_SOURCE unset)
+    assert r.returncode == 0, r.stderr
+    assert nerdctl_runs(env) == [] and f"reachability check failed ({code})" in r.stderr
+    s = scheduler(env)
+    assert s["running"] is False and s["last_check"]["ok"] is False and s["last_check"]["code"] == code
+    assert s["last_attempt_at"] == s["last_check"]["at"]
+    assert s["last_started_at"] == prev["last_started_at"]  # no run started
+    assert datetime.fromisoformat(s["next_run_at"]) > datetime.now().astimezone()  # counted as usual
+
+
+def test_failed_check_uses_up_the_waiting_request(env):
+    write_scheduler(env)
+    (env["data"] / "config" / "run-request.json").write_text(
+        json.dumps({"requested_at": datetime.now().astimezone().isoformat()}), encoding="utf-8")
+    r = run_once(env, STUB_OLLAMA_RC="7")
+    assert "OLLAMA_DOWN" in r.stderr and nerdctl_runs(env) == []
+    r = run_once(env)  # Ollama back: the old request doesn't start a run, "run now" can be pressed again
+    assert r.returncode == 0 and "not due" in r.stderr and nerdctl_runs(env) == []
+
+
+def test_fixture_mode_checks_only_ollama_and_a_good_check_is_recorded(env):
+    r = run_once(env, MAIL_SOURCE="fixtures")
+    assert r.returncode == 0, r.stderr
+    assert [u for u in curl_urls(env) if u.startswith("https://")] == []
+    assert any(u.endswith("/api/tags") for u in curl_urls(env))
+    s = scheduler(env)
+    assert s["last_check"] == {"ok": True, "code": None, "at": s["last_started_at"]}
+    assert len(nerdctl_runs(env)) == 1
+
+
+def test_gmail_mode_checks_both_google_hosts(env):
+    run_once(env)
+    assert {"https://oauth2.googleapis.com/", "https://gmail.googleapis.com/"} <= set(curl_urls(env))

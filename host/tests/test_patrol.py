@@ -172,6 +172,8 @@ def test_started_state_shape():
         "last_finished_at": prev["last_finished_at"],
         "next_run_at": sched.fmt_time(NOW + timedelta(minutes=10)),
         "last_request_at": prev["last_request_at"],
+        "last_attempt_at": None,
+        "last_check": None,
         "interval_min": 10,
         "jitter_min": 0,
     }
@@ -453,3 +455,34 @@ def test_promote_refuses_a_bad_shape(data):
 def test_valid_state_has_no_count_cap_on_pending_ids():
     # Re-review L-b: a mail flood must not stop promotion forever (the 8 MiB size cap bounds it).
     assert sched.valid_state({**GOOD_STATE, "pending_ids": [f"id{i}" for i in range(60_000)]})
+
+
+# --- SCHED-7 -------------------------------------------------------------------------------------------------
+
+
+def test_model_present_accepts_latest_and_model_key():
+    from patrol import model_present
+
+    tags = {"models": [{"name": "aya-expanse:8b"}, {"model": "llama3:latest"}]}
+    assert model_present(tags, "aya-expanse:8b") and model_present(tags, "llama3")
+    assert not model_present(tags, "qwen3:8b") and not model_present({"models": "x"}, "a") and not model_present(
+        None, "a")
+
+
+def test_check_failed_keeps_run_times_and_sets_attempt():
+    from datetime import datetime
+
+    from patrol import check_failed
+
+    now = datetime(2026, 12, 21, 15, 0, tzinfo=UTC)
+    prev = {"running": False, "last_started_at": "2026-12-21T14:40:00+00:00",
+            "last_finished_at": "2026-12-21T14:45:00+00:00", "next_run_at": "2026-12-21T14:50:00+00:00"}
+    plan = {"next_run_at": "2026-12-21T15:10:00+00:00", "interval_min": 10, "jitter_min": 0}
+    s = check_failed(now, plan, prev, "GMAIL_UNREACHABLE")
+    assert s["last_started_at"] == prev["last_started_at"] and s["last_finished_at"] == prev["last_finished_at"]
+    assert s["next_run_at"] == plan["next_run_at"] and s["running"] is False
+    assert s["last_check"] == {"ok": False, "code": "GMAIL_UNREACHABLE", "at": s["last_attempt_at"]}
+    import pytest
+
+    with pytest.raises(ValueError):
+        check_failed(now, plan, prev, "BOGUS")
