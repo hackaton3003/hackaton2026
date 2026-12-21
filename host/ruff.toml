@@ -1,0 +1,5 @@
+# host/ Python (lib/patrol.py and its tests): the same rules as vm/.
+extend = "../vm/pyproject.toml"
+
+[lint.per-file-ignores]
+"tests/*" = ["S603", "S607"]  # the tests run the host scripts and flock on purpose
