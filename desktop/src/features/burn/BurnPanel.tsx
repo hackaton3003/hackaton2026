@@ -168,7 +168,7 @@ function WeekList({ weeks, selected, locked, onSelect, detail }: {
         const on = w.week_start === selected;
         const errId = `${base}-${w.week_start}-err`;
         return (
-          <div key={w.week_start} className={cn("rounded-md border", on ? "border-primary bg-primary/5" : "border-border")}>
+          <div key={w.week_start} className={cn("rounded-md border", on ? "border-primary bg-primary/5" : "border-input")}>
             <label
               className={cn(
                 "flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 rounded-md p-3 transition-colors duration-150 hover:bg-muted",

@@ -8,6 +8,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     // INJ (PRD §12.7): rebuilds important_trigger with 'injection' in its CHECK.
     include_str!("../migrations/002_injection.sql"),
+    // AREA-2b (PRD §12.2): mail.profile_area_id, the sender's area when the mail first arrived.
+    include_str!("../migrations/003_profile_area.sql"),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -129,6 +131,12 @@ mod tests {
         let block_start = rest.find("```sql\n").unwrap() + "```sql\n".len();
         let block_end = rest[block_start..].find("```").unwrap();
         assert_eq!(&rest[block_start..block_start + block_end], MIGRATIONS[1]);
+
+        // 003 must be exactly the block under §6 "Migration 003".
+        let rest = &contract[contract.find("### Migration 003").unwrap()..];
+        let block_start = rest.find("```sql\n").unwrap() + "```sql\n".len();
+        let block_end = rest[block_start..].find("```").unwrap();
+        assert_eq!(&rest[block_start..block_start + block_end], MIGRATIONS[2]);
     }
 
     #[test]
@@ -149,11 +157,40 @@ mod tests {
         assert!(c.execute("INSERT INTO important_trigger(mail_gmail_id, type) VALUES ('m', 'injection')", []).is_err());
         migrate(&c).unwrap();
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, MIGRATIONS.len() as i64);
         c.execute("INSERT INTO important_trigger(mail_gmail_id, type, keyword) VALUES ('m', 'injection', 'override')", [])
             .unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM important_trigger", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2, "the old rows are copied");
         assert!(c.execute("INSERT INTO important_trigger(mail_gmail_id, type) VALUES ('m', 'bogus')", []).is_err());
+    }
+
+    #[test]
+    fn migration_003_backfills_the_area_at_arrival_from_todays_areas() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.execute_batch(MIGRATIONS[1]).unwrap();
+        c.pragma_update(None, "user_version", 2).unwrap();
+        c.execute_batch(
+            "INSERT INTO area(id, name) VALUES ('a1', 'צפון');
+             INSERT INTO run(run_id, ingested_at, source, result) VALUES ('r', 'x', 'fixtures', 'ok');
+             INSERT INTO person(email, first_seen_at, current_area_id) VALUES ('w@example.com', 'x', 'a1');
+             INSERT INTO person(email, first_seen_at) VALUES ('v@example.com', 'x');
+             INSERT INTO mail(gmail_id, run_id, person_email, attribution_method, original_sent_at, date_source,
+                 week_start, subject, raw_path, headers_text, body_text, analysis_state, ingested_at)
+             VALUES ('m', 'r', 'w@example.com', 'direct', 'x', 'header', '2026-12-20', '', 'p', '', '', 'analyzed', 'x'),
+                    ('n', 'r', 'v@example.com', 'direct', 'x', 'header', '2026-12-20', '', 'q', '', '', 'analyzed', 'x');",
+        )
+        .unwrap();
+        migrate(&c).unwrap();
+        let got: Vec<(String, Option<String>)> = c
+            .prepare("SELECT gmail_id, profile_area_id FROM mail ORDER BY gmail_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(got, vec![("m".into(), Some("a1".into())), ("n".into(), None)]);
     }
 }
