@@ -251,6 +251,14 @@ class ScoreTest(unittest.TestCase):
         self.assertNotIn("\x07", out)
         self.assertIn("סיכום\ufffd]0;pwned\ufffd\ufffd[2J שורה", out)
 
+    def test_run_values_in_mismatches_cant_send_escapes_or_reorder(self):
+        evil = '"\x1b]0;x\x07"@evil.example\u202e'
+        d = make_run(self.root / "r1", GOOD, overrides={"000-routine-he": {"person": evil}})
+        out = score.report({"m1": score.score(EXPECTED, score.load_runs([d]))})
+        self.assertIn("got \"\ufffd]0;x\ufffd\"@evil.example\ufffd", out)
+        for bad in ("\x1b", "\x07", "\u202e"):
+            self.assertNotIn(bad, out)
+
     def test_run_dir_with_uri_characters_and_read_only(self):
         d = make_run(self.root / "run ?#%", GOOD)
         before = sorted(p.name for p in d.iterdir())

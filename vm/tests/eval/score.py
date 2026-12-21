@@ -196,12 +196,17 @@ def score(expected: list[dict], data: dict) -> dict:
     return r
 
 
+BIDI = set("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
 def clean(text) -> str:
-    """Model text for the terminal: control characters (Cc, including ESC) shown as U+FFFD, so text
-    the model copied from a mail can't send terminal escape sequences. Line breaks become spaces."""
+    """Run or model text for the terminal: control characters (Cc, including ESC) and bidi controls
+    shown as U+FFFD, so text copied from a mail can't send terminal escape sequences or reorder a
+    report line. Line breaks become spaces. Anything else (tuples, lists) is cleaned as its repr."""
     if text is None:
         return "None"
-    return "".join(" " if c in "\r\n\t" else "\ufffd" if unicodedata.category(c) == "Cc" else c for c in str(text))
+    return "".join(" " if c in "\r\n\t" else "\ufffd" if unicodedata.category(c) == "Cc" or c in BIDI else c
+                   for c in str(text))
 
 
 def pct(x):
@@ -227,13 +232,14 @@ def report(results: dict[str, dict]) -> str:
             out.append(f"- {t}: {s['hit']} hit, {len(s['miss'])} missed, {len(s['extra'])} on non-important mail")
             out += [f"  - missed {i}: score {sc}, reason: {clean(why)}" for i, sc, why in s["miss"]]
         for k, v in r["mismatches"].items():
-            out += [f"- ✗ {k} {i}: expected {want}, got {got}" for i, want, got in v]
+            out += [f"- ✗ {k} {clean(i)}: expected {clean(want)}, got {clean(got)}" for i, want, got in v]
         out += [f"- ✗ not in any run: {i}" for i in r["missing"]]
         out += [f"- ✗ must be important: {i} (threat {t}, urgency {u}): {clean(why)}"
                 for i, t, u, why in r["must_pass_failures"]]
         out += [f"- ✗ distress {i}: {d} < {lo}: {clean(why)}" for i, d, lo, why in r["distress_failures"]]
         if r["failed"] or r["pending"] or r["drift"]:
-            out.append(f"- invalid output: {r['failed']}; still pending: {r['pending']}; drift: {r['drift']}")
+            out.append(f"- invalid output: {clean(r['failed'])}; still pending: {clean(r['pending'])}; "
+                       f"drift: {clean(r['drift'])}")
         out.append("- Hebrew summaries (for a person to judge):")
         out += [f"  - {k}: {clean(v)}" for k, v in r["samples"].items()]
     return "\n".join(out)

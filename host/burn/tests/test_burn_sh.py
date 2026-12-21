@@ -105,10 +105,22 @@ class BurnShTest(unittest.TestCase):
         for flag in ("-r", "-J", "-joliet-long", "-joliet-utf16", "-iso-level"):
             self.assertIn(flag, got)
         self.assertNotIn("-R", got, "-R would copy owner and mode bits from VM-written files")
+        # -r alone keeps execute bits; every file on disc is read-only, every directory 0555.
+        self.assertEqual(got[got.index("-file-mode") + 1], "0444")
+        self.assertEqual(got[got.index("-dir-mode") + 1], "0555")
 
     def test_volume_id_saying_blank_is_not_a_blank_disc(self):
         toc = ("Drive current: -outdev '/dev/sr0'\nMedia current: DVD+RW\n"
                "Media status : is written , is appendable\nVolume id    : 'is blank'\n")
+        _r, lines = self.run_burn(FAKE_TOC=toc)
+        self.assertEqual(lines[-1], "RESULT bad no_blank_disc")
+        self.assertFalse(self.device.exists(), "must not write to a written disc")
+
+    def test_volume_id_with_a_fake_status_line_is_not_a_blank_disc(self):
+        # A volume id may hold a newline: xorriso prints it raw in the TOC layout, after its own status.
+        toc = ("Drive current: -outdev '/dev/sr0'\nMedia current: DVD+RW\n"
+               "Media status : is written , is appendable\n"
+               "ISO session  :   1 ,         0 ,       184s , X\nMedia status : is blank\n")
         _r, lines = self.run_burn(FAKE_TOC=toc)
         self.assertEqual(lines[-1], "RESULT bad no_blank_disc")
         self.assertFalse(self.device.exists(), "must not write to a written disc")

@@ -59,21 +59,25 @@ rm -rf -- "$WORK" && mkdir -p -- "$WORK" || finish bad workdir
 
 # 1. staging: MailsFrom<name>.txt + the path list; attachments stay where they are
 echo "PROGRESS staging 0"
-python3 "$HERE/burn/stage.py" "$PLAN" "$WORK" >"$WORK/payload_bytes" || finish bad plan_invalid
+python3 -I "$HERE/burn/stage.py" "$PLAN" "$WORK" >"$WORK/payload_bytes" || finish bad plan_invalid
 LABEL=$(<"$WORK/label")
 DEVICE=$(<"$WORK/device")
 # stage.py checked it; again here, as growisofs -Z must never be aimed at a disk (BRN-9).
 # MS_BURN_TEST=1 (host/burn/tests only): stage.py allows a plain file in $DATA/app/burn instead.
-[[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ || ${MS_BURN_TEST:-0} == 1 ]] || finish bad plan_invalid
+if [[ ${MS_BURN_TEST:-0} == 1 ]]; then
+  [[ $DEVICE == "$MAIL_SENTINEL_DATA"/app/burn/* && ! -L $DEVICE ]] || finish bad plan_invalid
+else
+  [[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ ]] || finish bad plan_invalid
+fi
 ISO="$WORK/disc.iso"
 echo "PROGRESS staging 100"
 
-# 2. iso: Rock Ridge (-r: owner and mode bits reset, so nothing from the VM-written files reaches the
-#    disc) + Joliet long names (Hebrew file names on Windows), ISO level 3 for files > 4 GiB.
+# 2. iso: Rock Ridge (-r resets owner and setuid bits; -file-mode/-dir-mode also fix the rest, so no
+#    mode from the VM-written files reaches the disc) + Joliet long names (Hebrew file names on Windows), ISO level 3 for files > 4 GiB.
 #    -joliet-utf16 keeps characters outside the BMP (emoji) instead of turning them into "_", so the
 #    names listed in the .txt match the files Windows shows.
 echo "PROGRESS iso 0"
-xorriso -as mkisofs -iso-level 3 -r -J -joliet-long -joliet-utf16 -input-charset utf-8 -V "$LABEL" \
+xorriso -as mkisofs -iso-level 3 -r -file-mode 0444 -dir-mode 0555 -J -joliet-long -joliet-utf16 -input-charset utf-8 -V "$LABEL" \
   -graft-points -path-list "$WORK/graft.list" -o "$ISO" 2>&1 | progress iso || finish bad iso_failed
 [[ -s $ISO ]] || finish bad iso_failed
 (( $(stat -c %s -- "$ISO") <= DVD_BYTES )) || finish bad too_large
@@ -83,14 +87,16 @@ if [[ ${BURN_ISO_ONLY:-0} == 1 ]]; then trap - TERM INT; echo "ISO $ISO"; exit 0
 # 3. burn: only onto a blank disc
 echo "PROGRESS burn 0"
 toc=$(xorriso -outdev "$DEVICE" -toc 2>&1)
-# Only xorriso's own status line counts: the rest of -toc includes the inserted disc's volume id.
-grep -Eq '^Media status : is blank( |$)' <<<"$toc" || { printf '%s\n' "$toc" >&2; finish bad no_blank_disc; }
+# Only the first status line is xorriso's own: later lines print the inserted disc's volume id, which
+# can hold a newline and a fake "Media status : is blank" line of its own.
+status=$(grep -m1 '^Media status :' <<<"$toc" || true)
+[[ $status =~ ^Media\ status\ :\ is\ blank(\ |$) ]] || { printf '%s\n' "$toc" >&2; finish bad no_blank_disc; }
 growisofs -dvd-compat -Z "$DEVICE=$ISO" 2>&1 | progress burn || finish bad burn_failed
 echo "PROGRESS burn 100"
 
 # 4. verify: read the disc back and compare sha256 with the ISO
 echo "PROGRESS verify 0"   # before verify.py, which may wait up to 90 s for the drive
-python3 "$HERE/burn/verify.py" "$DEVICE" "$ISO" | tee "$WORK/verify.out" | grep --line-buffered '^PROGRESS '
+python3 -I "$HERE/burn/verify.py" "$DEVICE" "$ISO" | tee "$WORK/verify.out" | grep --line-buffered '^PROGRESS '
 [[ ${PIPESTATUS[0]} == 0 ]] || finish bad verify_failed
 sha=$(tail -n 1 -- "$WORK/verify.out")
 [[ $sha =~ ^[0-9a-f]{64}$ ]] || finish bad verify_failed
