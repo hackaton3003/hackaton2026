@@ -726,16 +726,18 @@ fn write_tx(conn: &mut Connection, d: RunData, skipped_rows: &[String]) -> rusql
         tx.execute(
             "INSERT INTO mail(gmail_id, run_id, person_email, via_account, attribution_method, original_sent_at,
                  date_source, week_start, internal_date, subject, raw_path, headers_text, body_text, analysis_state,
-                 style_features, ingested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 style_features, ingested_at, profile_area_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                 (SELECT current_area_id FROM person WHERE email = ?3))
              ON CONFLICT(gmail_id) DO UPDATE SET run_id = excluded.run_id, person_email = excluded.person_email,
                  via_account = excluded.via_account, attribution_method = excluded.attribution_method,
                  original_sent_at = excluded.original_sent_at, date_source = excluded.date_source,
                  week_start = excluded.week_start, internal_date = excluded.internal_date, subject = excluded.subject,
                  raw_path = excluded.raw_path, headers_text = excluded.headers_text, body_text = excluded.body_text,
                  analysis_state = excluded.analysis_state, style_features = excluded.style_features
-             -- ingested_at is not updated: it keeps the FIRST ingest time, which AREA-3's
-             -- fixture-mode clamp relies on. A later pending -> analyzed upsert (IN-7) keeps it.",
+             -- ingested_at and profile_area_id are not updated: they keep the FIRST ingest's
+             -- time (AREA-3 fixture-mode clamp) and the sender's area at arrival (AREA-2b,
+             -- CONTRACT §6 Migration 003). A later pending -> analyzed upsert (IN-7) keeps both.",
             params![
                 m.gmail_id,
                 d.info.run_id,

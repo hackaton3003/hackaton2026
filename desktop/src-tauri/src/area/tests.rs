@@ -106,6 +106,25 @@ fn removing_an_area_removes_its_hits() {
 }
 
 #[test]
+fn removing_an_area_clears_the_area_at_arrival() {
+    // Migration 003: mail.profile_area_id references area(id); removing the area must not fail.
+    let c = db();
+    save_areas_db(&c, &[a("", "אלף", &[]), a("", "בית", &[])]).unwrap();
+    mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
+    mail(&c, "m2", "w@x", "2026-12-01T10:00:00+02:00", "{}", 0);
+    c.execute("UPDATE mail SET profile_area_id = CASE gmail_id WHEN 'm1' THEN 'a1' ELSE 'a2' END", []).unwrap();
+    save_areas_db(&c, &[a("a2", "בית", &[])]).unwrap();
+    let got: Vec<Option<String>> = c
+        .prepare("SELECT profile_area_id FROM mail ORDER BY gmail_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got, vec![None, Some("a2".to_string())]);
+}
+
+#[test]
 fn an_alias_belongs_to_one_area_only() {
     let c = db();
     assert_err(save_areas_db(&c, &[a("", "נמל צפוני", &["נמל"]), a("", "נמל", &[])]), err::SHARED_ALIAS, "");

@@ -413,3 +413,37 @@ fn injection_triggers_use_the_apps_fixed_reason() {
     let summary: String = app.query_row("SELECT summary_he FROM analysis", [], |r| r.get(0)).unwrap();
     assert_eq!(summary, "סיכום");
 }
+
+#[test]
+fn profile_area_is_the_senders_area_at_first_arrival() {
+    // AREA-2b / CONTRACT §6 Migration 003: set on first insert only; a later re-ingest and a
+    // move of the person to another area never change it.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_db();
+    app.execute_batch(
+        "INSERT INTO area(id, name) VALUES ('a1', 'צפון'), ('a2', 'דרום');
+         INSERT INTO person(email, first_seen_at, current_area_id) VALUES ('w@example.com', '2026-12-21T08:00:00+02:00', 'a1');",
+    )
+    .unwrap();
+    let area = |c: &Connection| -> Option<String> {
+        c.query_row("SELECT profile_area_id FROM mail WHERE gmail_id='p1'", [], |r| r.get(0)).unwrap()
+    };
+
+    let rb = RunBuilder::new(tmp.path(), "20261221T080000Z", "ok", None);
+    rb.mail("p1", "w@example.com", "pending_analysis", "2026-12-21T09:00:00+02:00");
+    ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!(area(&app).as_deref(), Some("a1"));
+
+    app.execute("UPDATE person SET current_area_id = 'a2' WHERE email = 'w@example.com'", []).unwrap();
+    let rb = RunBuilder::new(tmp.path(), "20261221T081000Z", "ok", None);
+    rb.mail("p1", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00").analysis("p1", 1, 0, 0);
+    ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!(area(&app).as_deref(), Some("a1"), "the IN-7 upsert keeps the area at arrival");
+
+    // A new mail from the moved person gets the new area.
+    let rb = RunBuilder::new(tmp.path(), "20261221T082000Z", "ok", None);
+    rb.mail("p2", "w@example.com", "pending_analysis", "2026-12-21T09:30:00+02:00");
+    ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    let p2: Option<String> = app.query_row("SELECT profile_area_id FROM mail WHERE gmail_id='p2'", [], |r| r.get(0)).unwrap();
+    assert_eq!(p2.as_deref(), Some("a2"));
+}

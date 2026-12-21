@@ -58,7 +58,9 @@ fn int_in(v: &str, lo: i64, hi: i64) -> bool {
 
 /// Returns the normalised value, or an error naming the key.
 pub fn validate_setting(key: &str, value: &str) -> Result<String, String> {
-    let v = value.trim();
+    // PUSH-3 (one fixed topic): the topic is checked and stored exactly as entered, never
+    // trimmed or rewritten; anything else is trimmed.
+    let v = if key == "ntfy_topic" { value } else { value.trim() };
     let ok = match key {
         "sound_interval_min" => int_in(v, 1, 120),
         "ntfy_topic" => TOPIC.is_match(v),
@@ -269,6 +271,8 @@ mod tests {
         assert!(validate_setting("ntfy_topic", "abcdefghijklmnop").is_ok());
         assert!(validate_setting("ntfy_topic", "short").is_err());
         assert!(validate_setting("ntfy_topic", "UPPERCASEUPPERCASE").is_err());
+        assert!(validate_setting("ntfy_topic", " abcdefghijklmnop").is_err(), "never trimmed (PUSH-3)");
+        assert!(validate_setting("ntfy_topic", "Abcdefghijklmnop").is_err(), "never lower-cased (PUSH-3)");
         assert!(validate_setting("sound_interval_min", "0").is_err());
         assert!(validate_setting("sty_sigma", "2.5").is_ok());
         assert!(validate_setting("nope", "1").is_err());
