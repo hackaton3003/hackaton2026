@@ -15,6 +15,7 @@ from html.parser import HTMLParser
 
 MAX_HTML = 1_000_000
 MAX_STACK = 1000
+MAX_HIDDEN = 20_000  # hidden text kept for the INJ-1 scan
 SEARCH = 64
 
 _SKIP = {"script", "style", "head", "title", "template", "noscript", "object", "embed", "iframe", "svg", "math"}
@@ -78,16 +79,20 @@ class _Text(HTMLParser):
     def __init__(self, hidden_classes: set[str], hidden_ids: set[str]) -> None:
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
-        self.stack: list[tuple[str, bool, bool]] = []  # (tag, suppresses text, sets a dark background)
+        self.stack: list[tuple[str, bool, bool, bool]] = []  # (tag, suppresses text, dark background, _SKIP tag)
         self.n_suppress = 0
         self.n_dark = 0
+        self.n_skip = 0  # open script/style/head/... elements: not "hidden text" for INJ-1
+        self.hidden: list[str] = []  # text a reader can't see (hidden by style/attribute), capped at MAX_HIDDEN
+        self.n_hidden = 0
         self.hidden_classes = hidden_classes
         self.hidden_ids = hidden_ids
 
     def _pop_to(self, i: int) -> None:
-        for _, s, d in self.stack[i:]:
+        for _, s, d, k in self.stack[i:]:
             self.n_suppress -= s
             self.n_dark -= d
+            self.n_skip -= k
         del self.stack[i:]
 
     def _find(self, tags: set[str], scope: set[str] = frozenset()) -> int | None:
@@ -137,9 +142,11 @@ class _Text(HTMLParser):
         if tag in _VOID or len(self.stack) >= MAX_STACK:
             return
         hidden, dark = self._classify(tag, attrs)
-        self.stack.append((tag, hidden, dark))
+        skip = tag in _SKIP
+        self.stack.append((tag, hidden, dark, skip))
         self.n_suppress += hidden
         self.n_dark += dark
+        self.n_skip += skip
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() in _BLOCK and not self.n_suppress:
@@ -156,9 +163,12 @@ class _Text(HTMLParser):
     def handle_data(self, data: str) -> None:
         if not self.n_suppress:
             self.out.append(data)
+        elif not self.n_skip and self.n_hidden < MAX_HIDDEN:
+            self.hidden.append(data[: MAX_HIDDEN - self.n_hidden])
+            self.n_hidden += len(self.hidden[-1])
 
 
-def html_to_text(html: str) -> str:
+def _parse(html: str) -> _Text:
     html = html[:MAX_HTML]
     p = _Text(*_hidden_selectors(html))
     try:
@@ -166,6 +176,17 @@ def html_to_text(html: str) -> str:
         p.close()
     except Exception:  # noqa: BLE001,S110 - hostile HTML: keep what was parsed so far
         pass
+    return p
+
+
+def hidden_text(html: str) -> str:
+    """The text html_to_text() drops because it is hidden from the reader (style, hidden attribute, white text,
+    hiding classes), not script/style/head content; space-joined, at most MAX_HIDDEN chars (INJ-1 `hidden`)."""
+    return " ".join(" ".join(_parse(html).hidden).split())
+
+
+def html_to_text(html: str) -> str:
+    p = _parse(html)
     text = "".join(p.out).replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
     text = "\n".join(lines)

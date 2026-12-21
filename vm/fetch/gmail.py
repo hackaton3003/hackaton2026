@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fetch.source import FetchedMail, GmailReauthError, merged_state
+from fetch.source import FetchedMail, GmailReauthError, GmailUnreachable, merged_state
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 MAX_FETCH = 100  # raw gets per run; the rest is carried over in pending_ids (IN-7)
@@ -25,26 +25,62 @@ UNITS_PER_MIN = 5000  # Gmail allows 6000 per user per minute
 COST = {"getProfile": 1, "history.list": 2, "messages.list": 5, "messages.get": 60, "messages.modify": 5}
 RETRIES = 4
 RATE_LIMIT_REASONS = ("rateLimitExceeded", "userRateLimitExceeded")  # Gmail also rate-limits with HTTP 403
+# SCHED-8: every Gmail and OAuth request gets a 5 s connect timeout and a 20 s socket timeout, and a connection
+# error (DNS, connect, timeout) is retried once, then the run ends with GMAIL_UNREACHABLE (worst case ~45 s).
+CONNECT_TIMEOUT_S = 5.0
+REQUEST_TIMEOUT_S = 20.0
+NET_RETRIES = 1
+
+
+def _http() -> Any:
+    """httplib2.Http whose HTTPS connections connect within CONNECT_TIMEOUT_S, then read with REQUEST_TIMEOUT_S.
+
+    httplib2 has one timeout for connect and reads; this connection class swaps it around connect()."""
+    import httplib2
+
+    class _Conn(httplib2.HTTPSConnectionWithTimeout):
+        def connect(self) -> None:
+            self.timeout = CONNECT_TIMEOUT_S
+            try:
+                super().connect()
+            finally:
+                self.timeout = REQUEST_TIMEOUT_S
+            if self.sock is not None:
+                self.sock.settimeout(REQUEST_TIMEOUT_S)
+
+    class _Http(httplib2.Http):
+        def request(self, uri, method="GET", body=None, headers=None, redirections=httplib2.DEFAULT_MAX_REDIRECTS,
+                    connection_type=None):
+            if connection_type is None and str(uri).startswith("https:"):
+                connection_type = _Conn
+            return super().request(uri, method, body, headers, redirections, connection_type)
+
+    return _Http(timeout=REQUEST_TIMEOUT_S)
 
 
 def build_gmail(token_path: Path) -> Any:
-    """Gmail client from the read-only token; refreshed creds stay in memory only."""
-    from google.auth.exceptions import RefreshError
-    from google.auth.transport.requests import Request
+    """Gmail client from the read-only token; refreshed creds stay in memory only.
+
+    The OAuth refresh and every API call go through one httplib2 transport with the SCHED-8 timeouts."""
+    from google.auth.exceptions import RefreshError, TransportError
     from google.oauth2.credentials import Credentials
+    from google_auth_httplib2 import AuthorizedHttp, Request
     from googleapiclient.discovery import build
 
+    http = _http()
     try:
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
         if not creds.valid:
-            creds.refresh(Request())
+            creds.refresh(Request(http))
     except RefreshError as e:
         raise GmailReauthError("refresh failed (invalid_grant)") from e
+    except TransportError as e:  # DNS, connect or timeout talking to oauth2.googleapis.com (SCHED-8)
+        raise GmailUnreachable(f"oauth: {type(e).__name__}") from e
     except (OSError, ValueError) as e:
         raise GmailReauthError(f"token unusable: {type(e).__name__}") from e
     # static_discovery: use the discovery doc bundled with google-api-python-client. The VM allowlist has no
     # www.googleapis.com, so fetching the doc at run time would fail (kata-nerdctl allowlist).
-    return build("gmail", "v1", credentials=creds, cache_discovery=False, static_discovery=True)
+    return build("gmail", "v1", http=AuthorizedHttp(creds, http=http), cache_discovery=False, static_discovery=True)
 
 
 def http_status(e: BaseException) -> int | None:
@@ -70,7 +106,10 @@ def _connection_error(e: BaseException) -> bool:
     """No HTTP status: socket errors and timeouts (OSError) or httplib2's own errors (ServerNotFoundError)."""
     if http_status(e) is not None:
         return False
-    return isinstance(e, OSError) or any(c.__module__.startswith("httplib2") for c in type(e).__mro__)
+    if isinstance(e, OSError) or any(c.__module__.startswith("httplib2") for c in type(e).__mro__):
+        return True
+    # google.auth's TransportError: the token refresh that AuthorizedHttp does mid-run couldn't connect
+    return any(c.__name__ == "TransportError" and c.__module__.startswith("google.auth") for c in type(e).__mro__)
 
 
 def _is_reauth(e: BaseException) -> bool:
@@ -104,9 +143,11 @@ class GmailSource:
     # ------------------------------------------------------------ API plumbing
 
     def _call(self, op: str, request: Any) -> Any:
-        """execute() with the per-minute unit limiter, GMAIL_REAUTH on 401/invalid_grant, and backoff retries on
-        429, 403 rate limits, 5xx and connection errors (socket, timeout, DNS)."""
+        """execute() with the per-minute unit limiter, GMAIL_REAUTH on 401/invalid_grant, backoff retries on
+        429, 403 rate limits and 5xx, and one retry on a connection error (socket, timeout, DNS), after which
+        GmailUnreachable ends the run (SCHED-8)."""
         cost = COST.get(op, 5)
+        net_failures = 0
         for attempt in range(RETRIES + 1):
             self._throttle(cost)
             try:
@@ -114,6 +155,10 @@ class GmailSource:
             except Exception as e:  # noqa: BLE001 - classified below
                 if _is_reauth(e):
                     raise GmailReauthError(str(e)[:200]) from e
+                if _connection_error(e):
+                    net_failures += 1
+                    if net_failures > NET_RETRIES:
+                        raise GmailUnreachable(f"{op}: {type(e).__name__}") from e
                 status = http_status(e)
                 retry = status in (429, 500, 502, 503, 504) or _rate_limited_403(e) or _connection_error(e)
                 if retry and attempt < RETRIES:

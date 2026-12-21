@@ -13,7 +13,7 @@ import pytest
 from fetch import source as src
 from fetch.fixtures import FixtureSource
 from fetch.gmail import GmailSource
-from fetch.source import GmailReauthError, StateError, load_state, make_source
+from fetch.source import GmailReauthError, GmailUnreachable, StateError, load_state, make_source
 
 VM = Path(__file__).resolve().parents[2]
 
@@ -229,7 +229,6 @@ def test_build_gmail_refresh_failure_is_reauth(monkeypatch, tmp_path):
 
 def test_build_gmail_uses_static_discovery(monkeypatch, tmp_path):
     """www.googleapis.com isn't allowlisted: the bundled discovery doc must be used, never fetched."""
-    import types
 
     built: list[dict] = []
 
@@ -245,30 +244,120 @@ def test_build_gmail_uses_static_discovery(monkeypatch, tmp_path):
         built.append({"service": service, "version": version, **kw})
         return "svc"
 
+    _fake_google(monkeypatch, Creds, build)
+    from fetch.gmail import REQUEST_TIMEOUT_S, build_gmail
+
+    assert build_gmail(tmp_path / "token.json") == "svc"
+    assert built == [{"service": "gmail", "version": "v1", "http": built[0]["http"],
+                      "cache_discovery": False, "static_discovery": True}]
+    assert "discoveryServiceUrl" not in built[0]
+    assert built[0]["http"].http.timeout == REQUEST_TIMEOUT_S  # SCHED-8: the API calls share the timed transport
+
+
+class TransportError(Exception):  # stands in for google.auth.exceptions.TransportError
+    pass
+
+
+TransportError.__module__ = "google.auth.exceptions"
+
+
+def _fake_google(monkeypatch, creds, build=lambda *a, **kw: "svc"):
+    import types
+
+    class AuthorizedHttp:
+        def __init__(self, credentials, http):
+            self.credentials, self.http = credentials, http
+
+    class Request:
+        def __init__(self, http):
+            self.http = http
+
     mods = {
-        "google": {}, "google.auth": {}, "google.auth.transport": {}, "google.oauth2": {}, "googleapiclient": {},
-        "google.auth.exceptions": {"RefreshError": type("RefreshError", (Exception,), {})},
-        "google.auth.transport.requests": {"Request": object},
-        "google.oauth2.credentials": {"Credentials": Creds},
+        "google": {}, "google.auth": {}, "google.oauth2": {}, "googleapiclient": {},
+        "google.auth.exceptions": {"RefreshError": type("RefreshError", (Exception,), {}),
+                                   "TransportError": TransportError},
+        "google_auth_httplib2": {"AuthorizedHttp": AuthorizedHttp, "Request": Request},
+        "google.oauth2.credentials": {"Credentials": creds},
         "googleapiclient.discovery": {"build": build},
     }
     for name, attrs in mods.items():
         monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**attrs))
-    from fetch.gmail import build_gmail
-
-    assert build_gmail(tmp_path / "token.json") == "svc"
-    assert built == [{"service": "gmail", "version": "v1", "credentials": built[0]["credentials"],
-                      "cache_discovery": False, "static_discovery": True}]
-    assert "discoveryServiceUrl" not in built[0]
 
 
-@pytest.mark.parametrize("err", [HttpError(403, "userRateLimitExceeded"), HttpError(403, "rateLimitExceeded"),
-                                 TimeoutError("timed out"), ConnectionResetError()])
-def test_retry_403_rate_limit_and_connection_errors(err):
+def test_oauth_refresh_network_failure_is_gmail_unreachable(monkeypatch, tmp_path):
+    """SCHED-8: the token refresh can't reach oauth2.googleapis.com -> GMAIL_UNREACHABLE, not GMAIL_REAUTH."""
+    used: list = []
+
+    class Creds:
+        valid = False
+
+        @classmethod
+        def from_authorized_user_file(cls, path, scopes):
+            return cls()
+
+        def refresh(self, request):
+            used.append(request)
+            raise TransportError("timed out")
+
+    _fake_google(monkeypatch, Creds)
+    from fetch.gmail import REQUEST_TIMEOUT_S, build_gmail
+
+    with pytest.raises(GmailUnreachable):
+        build_gmail(tmp_path / "token.json")
+    assert used[0].http.timeout == REQUEST_TIMEOUT_S  # the refresh goes through the timed transport too
+
+
+def test_https_connections_connect_in_5_s_then_read_in_20_s(monkeypatch):
+    """SCHED-8: httplib2 has one timeout; the connection class uses 5 s for connect + TLS, 20 s afterwards."""
+    import httplib2
+
+    from fetch import gmail as g
+
+    seen: list[float] = []
+
+    class Sock:
+        def settimeout(self, t):
+            seen.append(("sock", t))
+
+    def connect(self):
+        seen.append(("connect", self.timeout))
+        self.sock = Sock()
+
+    monkeypatch.setattr(httplib2.HTTPSConnectionWithTimeout, "connect", connect)
+    captured: dict = {}
+
+    def request(self, uri, method, body, headers, redirections, connection_type):
+        captured["type"] = connection_type
+        conn = connection_type("gmail.googleapis.com", timeout=self.timeout)
+        conn.connect()
+        return "resp", b""
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    http = g._http()
+    assert http.timeout == g.REQUEST_TIMEOUT_S == 20.0
+    http.request("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+    assert seen == [("connect", g.CONNECT_TIMEOUT_S), ("sock", 20.0)] and g.CONNECT_TIMEOUT_S == 5.0
+
+
+@pytest.mark.parametrize("err", [HttpError(403, "userRateLimitExceeded"), HttpError(403, "rateLimitExceeded")])
+def test_retry_403_rate_limit(err):
     svc = FakeGmail({"a": 1}, history_pages=[added("a")])
     svc.get_errors["a"] = [err, err]
     assert [m.gmail_id for m in gmail(svc, STATE).fetch()] == ["a"]
     assert svc.get_errors["a"] == []  # both failures were retried
+
+
+@pytest.mark.parametrize("err", [TimeoutError("timed out"), ConnectionResetError(), TransportError("dns")])
+def test_connection_error_is_retried_once(err):
+    """SCHED-8: one retry, so a flaky connection still works but a dead network ends the run quickly."""
+    svc = FakeGmail({"a": 1}, history_pages=[added("a")])
+    svc.get_errors["a"] = [err]
+    assert [m.gmail_id for m in gmail(svc, STATE).fetch()] == ["a"]
+    svc = FakeGmail({"a": 1}, history_pages=[added("a")])
+    svc.get_errors["a"] = [err, err, err]
+    with pytest.raises(GmailUnreachable):
+        gmail(svc, STATE).fetch()
+    assert len(svc.get_errors["a"]) == 1  # two attempts, not five
 
 
 def test_403_permission_error_is_not_retried():
@@ -319,7 +408,7 @@ def test_one_id_failing_persistently_is_carried_over(capsys):
 def test_network_down_after_retries_fails_the_run():
     svc = FakeGmail({"a": 1}, history_pages=[added("a")])
     svc.get_errors["a"] = [ConnectionResetError()] * 10
-    with pytest.raises(ConnectionResetError):
+    with pytest.raises(GmailUnreachable):
         gmail(svc, STATE).fetch()
 
 

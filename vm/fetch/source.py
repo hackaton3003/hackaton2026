@@ -29,6 +29,11 @@ class GmailReauthError(Exception):
     """invalid_grant or 401 after refresh: the run fails with GMAIL_REAUTH (IN-9)."""
 
 
+class GmailUnreachable(Exception):
+    """Gmail or OAuth didn't answer (DNS, connect, timeout) after the short retries: the run ends quickly with
+    GMAIL_UNREACHABLE instead of hanging until the host's 9-minute limit (SCHED-8)."""
+
+
 class StateError(Exception):
     """/state/state.json exists but can't be used: fail the run instead of silently skipping mail."""
 

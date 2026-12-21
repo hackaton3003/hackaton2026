@@ -25,9 +25,26 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from analyze.config import load_operator_context, load_settings
 from analyze.llm import AnalysisFailed, BudgetExhausted, OllamaUnavailable, analyze
 from extract.attachments import ExtractDeadline, collect
-from fetch.source import STATE_FILE, GmailReauthError, MailSource, SourceError, load_state, make_source
-from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, parse_date, week_start_of
+from fetch.source import (
+    STATE_FILE,
+    GmailReauthError,
+    GmailUnreachable,
+    MailSource,
+    SourceError,
+    load_state,
+    make_source,
+)
+from forensics.attribution import (
+    UNKNOWN,
+    attribute,
+    headers_text,
+    parse_address,
+    parse_date,
+    scan_texts,
+    week_start_of,
+)
 from forensics.model import Attribution, MailForAnalysis
+from rules.injection import detect_injection
 from rules.match import load_areas, load_keywords, match_areas, match_keywords
 from runout.writer import (
     create_db,
@@ -125,6 +142,8 @@ def run(clock=time.monotonic) -> int:
                 result, code, message = "error", "OLLAMA_DOWN", "Ollama unreachable; mails left pending_analysis"
         except GmailReauthError:
             result, code, message = "error", "GMAIL_REAUTH", "Gmail authorization expired: re-authorize Gmail"
+        except GmailUnreachable:  # SCHED-8: DNS, connect or timeout to Gmail/OAuth after one retry
+            result, code, message = "error", "GMAIL_UNREACHABLE", "Gmail or Google OAuth unreachable"
         except SourceError:  # IN-8: never guess the mailbox
             result, code, message = "error", "INTERNAL", "MAIL_SOURCE must be gmail or fixtures"
         except ConfigError:
@@ -168,6 +187,7 @@ class Outcome:
         self.pending_ids: list[str] = []  # carried over (IN-7)
         self.ollama_down = False
         self.budget_out = False  # analyze() hit the deadline: the rest stays pending (IN-7)
+        self.gmail_down = False  # mark_read lost Gmail (SCHED-8): no more mark_read calls this run
 
 
 def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: list[str], areas: list[dict],
@@ -189,9 +209,13 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             # a mail carried over from the last run is never deferred again: a deadline cut then stores it
             atts = collect(fm.raw, deadline=time.monotonic() + EXTRACT_DEADLINE_S - (clock() - t0),
                            defer=fm.gmail_id not in carried)
-            text = "\n".join([attribution.subject, attribution.body_text, *(a.text for a in atts if a.text)])
+            att_text = "\n".join(a.text for a in atts if a.text)
+            text = "\n".join([attribution.subject, attribution.body_text, att_text])
             kw_hits = match_keywords(text, keywords)
             area_hits = match_areas(text, areas)
+            raw_body, hidden_html = scan_texts(fm.raw)
+            inj_hits = detect_injection(attribution.subject, attribution.display_name_hint or "",
+                                        attribution.body_text, hidden_html, raw_body, att_text)  # INJ-1, code only
             mail = MailForAnalysis(gmail_id=fm.gmail_id, attribution=attribution, attachments=atts,
                                    internal_date=fm.internal_date)
 
@@ -218,7 +242,7 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
                        attachments=atts, raw_path=raw_path, attachment_paths=att_paths, analysis_state=state,
                        analysis=analysis, model=model if analysis else None, analyzed_at=analyzed_at,
                        style_features=style, keyword_hits=kw_hits, area_hits=area_hits,
-                       distress_threshold=distress_threshold)
+                       distress_threshold=distress_threshold, injection_hits=inj_hits)
             conn.commit()
         except (GmailReauthError, ConfigError):
             raise
@@ -243,11 +267,14 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             out.pending_ids.append(fm.gmail_id)
             continue
         out.done_ids.append(fm.gmail_id)
-        if state == "analyzed":
+        if state == "analyzed" and not out.gmail_down:
             try:
                 src.mark_read(fm.gmail_id)  # IN-2: only after the analysis is stored
             except GmailReauthError:
                 raise
+            except GmailUnreachable as e:  # stays UNREAD; don't spend ~45 s per mail on a dead network
+                log("mark_read: Gmail unreachable, no more mark_read this run", e, fm.gmail_id)
+                out.gmail_down = True
             except Exception as e:  # noqa: BLE001 - stays UNREAD in Gmail; nothing else depends on it
                 log("mark_read failed", e, fm.gmail_id)
     return out
@@ -265,7 +292,8 @@ def _style(attribution: Attribution) -> str | None:
 def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], tz: tzinfo | None,
                   distress_threshold: int) -> None:
     """A mail that broke parsing: raw eml kept, top From if cheaply found, a bounded best-effort body,
-    analysis_state 'failed', keyword rules still applied (IMP-3), so it is visible and can still warn."""
+    analysis_state 'failed', keyword and injection rules still applied (IMP-3, INJ-1), so it is visible and can
+    still warn."""
     raw = fm.raw
     m = re.search(rb"\r?\n\r?\n", raw[:1_000_000])
     head, body = (raw[: m.start()], raw[m.end():]) if m else (raw[:1_000_000], b"")
@@ -289,7 +317,8 @@ def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], tz: tzin
     write_mail(conn, gmail_id=fm.gmail_id, internal_date=fm.internal_date, attribution=attribution, attachments=[],
                raw_path=raw_path, attachment_paths=[], analysis_state="failed", analysis=None, model=None,
                analyzed_at=None, style_features=None, keyword_hits=match_keywords(text, keywords), area_hits=[],
-               distress_threshold=distress_threshold)
+               distress_threshold=distress_threshold,
+               injection_hits=detect_injection("", name or "", text, "", text, ""))  # INJ-1 on the minimal text
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from email.message import EmailMessage, Message
 from email.parser import BytesHeaderParser
 from email.utils import parseaddr, parsedate_to_datetime
 
-from forensics.htmltext import html_to_text
+from forensics.htmltext import MAX_HIDDEN, hidden_text, html_to_text
 from forensics.model import Attribution, AttributionMethod, DateSource
 
 UNKNOWN = "unknown@invalid"
@@ -236,6 +236,39 @@ def body_of(msg: Message) -> str:
     if part.get_content_subtype() == "html":
         text = html_to_text(text)
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+MAX_SCAN = 200_000  # chars of raw text-part content kept for the INJ-1 scan (rules/injection.MAX_FIELD)
+
+
+def scan_texts(raw: bytes) -> tuple[str, str]:
+    """(raw_body, hidden_html_text) for the INJ-1 scan (CONTRACT §5.2), never raises on hostile input.
+
+    raw_body: every non-attachment text part (plain and HTML source, forwarded messages included), decoded but not
+    converted, at most MAX_SCAN chars. hidden_html_text: the text that the HTML parts hide from a reader."""
+    raw_parts: list[str] = []
+    hidden: list[str] = []
+    n_raw = n_hidden = 0
+    try:
+        msg, _ = parse_message(raw)
+        for part in iter_parts(msg):
+            if n_raw >= MAX_SCAN:
+                break
+            if part.is_multipart() or part.get_content_maintype() != "text":
+                continue
+            if part.get_content_disposition() == "attachment" or part.get_filename():
+                continue
+            text = _part_text(part)[: MAX_SCAN - n_raw]
+            raw_parts.append(text)
+            n_raw += len(text)
+            if part.get_content_subtype() == "html" and n_hidden < MAX_HIDDEN:
+                h = hidden_text(text)[: MAX_HIDDEN - n_hidden]
+                if h:
+                    hidden.append(h)
+                    n_hidden += len(h)
+    except Exception:  # noqa: BLE001,S110 - hostile MIME: scan what was read so far
+        pass
+    return "\n".join(raw_parts), " ".join(hidden)
 
 
 def _part_text(part: Message) -> str:

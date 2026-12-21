@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rules.injection import REASON_HE as INJ_REASON_HE
 from runout.schema import DDL
 
 if TYPE_CHECKING:
@@ -60,8 +61,10 @@ class Trigger:
     reason_he: str | None = None
 
 
-def triggers(analysis: Analysis | None, keyword_hits: list[str], distress_threshold: int) -> list[Trigger]:
-    """IMP-1 + IMP-1b, computed in code: threat >= 5, urgency >= 7, one per keyword, distress >= threshold."""
+def triggers(analysis: Analysis | None, keyword_hits: list[str], distress_threshold: int,
+             injection_hits: list[str] = ()) -> list[Trigger]:
+    """IMP-1 + IMP-1b + INJ-2, computed in code: threat >= 5, urgency >= 7, one per keyword, distress >= threshold,
+    one `injection` per family (keyword = family id, score NULL, the family's fixed Hebrew reason, never mail text)."""
     out: list[Trigger] = []
     if analysis is not None:
         if analysis.threat >= THREAT_MIN:
@@ -71,6 +74,7 @@ def triggers(analysis: Analysis | None, keyword_hits: list[str], distress_thresh
     out.extend(Trigger("keyword", None, kw, None) for kw in keyword_hits)
     if analysis is not None and analysis.distress >= distress_threshold:
         out.append(Trigger("distress", analysis.distress, None, analysis.distress_reason_he))
+    out.extend(Trigger("injection", None, fam, INJ_REASON_HE[fam]) for fam in injection_hits)
     return out
 
 
@@ -111,6 +115,7 @@ def write_mail(
     keyword_hits: list[str],
     area_hits: list[tuple[str, str]],
     distress_threshold: int,
+    injection_hits: list[str] = (),
 ) -> None:
     """All CONTRACT §4 rows of one mail, in one transaction (the caller commits)."""
     a = attribution
@@ -150,7 +155,7 @@ def write_mail(
     conn.executemany(
         "INSERT INTO mail_trigger (mail_gmail_id, type, score, keyword, reason_he) VALUES (?, ?, ?, ?, ?)",
         [(gmail_id, t.type, t.score, t.keyword, t.reason_he)
-         for t in triggers(analysis, keyword_hits, distress_threshold)],
+         for t in triggers(analysis, keyword_hits, distress_threshold, injection_hits)],
     )
 
 

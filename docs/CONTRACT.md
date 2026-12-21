@@ -182,7 +182,7 @@ CREATE TABLE area_hit (       -- only places named in the mail; profile fallback
 );
 CREATE TABLE mail_trigger (        -- per-mail importance triggers computed in the VM
   mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
-  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress')),
+  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','injection')),
   score INTEGER,              -- for threat/urgency/distress
   keyword TEXT,               -- for keyword
   reason_he TEXT
