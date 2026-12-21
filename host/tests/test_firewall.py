@@ -117,3 +117,18 @@ def test_pull_opens_https_and_dns_for_ollama_only_and_flush_closes_both(cni, tmp
     opened, closed = r.stdout.split("---")
     assert "10.89.0.2" in opened and "192.0.2.53" in opened
     assert "elements" not in closed
+
+
+def test_unknown_bridge_loads_the_fallback_drops_and_fails(cni):
+    """Security LOW 1 (D113): an nftables restart without the CNI config never leaves mailnet open."""
+    (cni / "nerdctl-mailnet.conflist").unlink()
+    r = ns(cni, "nft_apply_rules; echo rc=$?; nft list table inet mailsentinel; nft_table_ok || echo NOT-OK")
+    assert "rc=1" in r.stdout and "NOT-OK" in r.stdout
+    assert "ip saddr 10.89.0.0/24 counter packets 0 bytes 0 drop" in r.stdout
+    assert "ip daddr 10.89.0.0/24 counter packets 0 bytes 0 drop" in r.stdout
+
+
+def test_pull_refuses_without_upstream_dns(cni):
+    r = ns(cni, "nft_apply_rules; upstream_dns() { :; }; nft_open_pull || echo REFUSED; "
+                "nft list set inet mailsentinel pull4")
+    assert "REFUSED" in r.stdout and "elements" not in r.stdout

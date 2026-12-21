@@ -142,17 +142,22 @@ def decide(
     else:
         started = parse_time(s.get("last_started_at"))
         nxt = parse_time(s.get("next_run_at"))
+        # A failed reachability check (SCHED-7) counts like a start for the schedule: the next try comes an interval
+        # later, not at the next tick (D113). One newer than a future last start means the clock moved back before it.
+        attempt = _sane_past(parse_time(s.get("last_attempt_at")), now)
         if req is not None:
             due, why = True, "run requested"
-        elif started is not None and started > now + FUTURE_SKEW:
+        elif started is not None and started > now + FUTURE_SKEW and attempt is None:
             due, why = True, "last start lies in the future (clock moved back)"
         elif nxt is None:
             due, why = True, "no valid next_run_at"
         else:
             # A shorter interval takes effect at the next decision (SCHED-5): never wait longer than the current
-            # settings allow after the last start. This also bounds a next_run_at left far ahead by a clock jump.
-            if started is not None:
-                nxt = min(nxt, started + timedelta(minutes=interval + jitter))
+            # settings allow after the last start or failed check. This also bounds a next_run_at left far ahead
+            # by a clock jump.
+            base = [t for t in (_sane_past(started, now), attempt) if t is not None]
+            if base:
+                nxt = min(nxt, max(base) + timedelta(minutes=interval + jitter))
             due, why = now >= nxt, ("scheduled" if now >= nxt else f"not due until {fmt_time(nxt)}")
         if due:
             finished = _sane_past(parse_time(s.get("last_finished_at")), now)

@@ -1,17 +1,17 @@
 # Track A host status (`track-a-host-run`, PR #25)
 
-**As of 2026-12-21 ~16:50.** Replace this file each session, don't append. One session does all of track A;
+**As of 2026-12-21 ~17:20.** Replace this file each session, don't append. One session does all of track A;
 `STATUS.md` (main tree) covers PR #12. Worktree: `~/Desktop/hackathon/hackaton2026-flow2`.
 
 ## Branch
 `track-a-host-run` → PR #25, stacked on `track-a-runout` (PR #12). Retarget it to main once #12 is merged.
 It holds `setup-host.sh`, `lib/common.sh`, `lib/patrol.py`, `run-once.sh`, `run-now.sh`, `firewall-up.sh`, the
-systemd units, `host/tests/`, and decisions D47–D50 and D100–D111.
+systemd units, `host/tests/`, and decisions D47–D50 and D100–D113.
 
 ## Checks (from the repo root, system `/usr/bin/python3`)
 | What | Result |
 |---|---|
-| `python3 -m pytest host/tests -q` | 121 passed, ~11 s (`test_firewall.py` loads the real ruleset in `unshare -rn`) |
+| `python3 -m pytest host/tests -q` | 126 passed, ~11 s (`test_firewall.py` loads the real ruleset in `unshare -rn`) |
 | `ruff check host/`, `bash -n host/run-once.sh` | clean |
 
 ## Reviews
@@ -19,11 +19,12 @@ systemd units, `host/tests/`, and decisions D47–D50 and D100–D111.
 |---|---|---|
 | SCHED 2d (patrol, run-once, units) | `/code-review high` + `mail-security-reviewer`, then a re-review | fixed (0da1e45, 75c001d) |
 | SCHED-7, 25b761f | `mail-security-reviewer`: 0 HIGH/MED, 3 LOW + 1 note | all fixed in D110 |
-| SCHED-7, 25b761f | `/code-review high` | not run (stopped by the user) |
+| SCHED-7 + hardening + D111/D112 (25b761f^..f9d0768) | `/code-review high`: 1 important (outage retried every tick) | fixed, D113 |
+| 10a4122 + 37d19aa | `mail-security-reviewer`: 0 HIGH/MED, 4 LOW; agrees with D112 | LOW 1–3 fixed (D113, D102 note); LOW 4 noted in D111 |
 
 ## Open (needed for Gate 1: "mail-security-reviewer clean on host/")
-1. ~~MED: IPv6 and spoofed sources~~: fixed by D111 (rules keyed on the bridge from the CNI config). Not reviewed yet.
-2. ~~MED: DNS to upstream resolvers~~: fixed by D111 (the VM gets no DNS; dns4 is for a pulling Ollama only). Not reviewed yet.
+1. ~~MED: IPv6 and spoofed sources~~: fixed by D111 (rules keyed on the bridge from the CNI config), reviewed.
+2. ~~MED: DNS to upstream resolvers~~: fixed by D111 (the VM gets no DNS; dns4 is for a pulling Ollama only), reviewed.
 3. ~~MED: a VM can take 10.89.0.2~~: closed by the D112 mitigation (SCHED-7 check + no extra rights on .2), no
    `--ip-range` (it would most likely block Ollama's static IP). Decided by the user on 2026-12-21.
 

@@ -127,11 +127,36 @@ EOF
 }
 
 # Load (or reload) the table for mailnet's current bridge. Idempotent; sets start empty, so call nft_refresh_sets
-# afterwards. Fails (and loads nothing) if the bridge isn't known.
+# afterwards. If the bridge isn't known it still loads a fallback table that drops all mailnet traffic by address
+# (so an nftables restart never leaves a running Ollama with open egress), and returns 1: nft_table_ok fails on
+# it, so no VM starts and containerd's --check fails (D113).
 nft_apply_rules() {
   local br
-  br=$(mailnet_bridge) || return 1
+  if ! br=$(mailnet_bridge); then
+    nft_fallback_ruleset | nft -f - || log "could not load even the fallback table"
+    return 1
+  fi
   nft_ruleset "$br" | nft -f -
+}
+
+nft_fallback_ruleset() {
+  cat <<EOF
+table $NFT_TABLE {}
+delete table $NFT_TABLE
+table $NFT_TABLE {
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    meta nfproto ipv4 ip saddr $SUBNET counter drop
+    meta nfproto ipv4 ip daddr $SUBNET counter drop
+  }
+
+  chain input {
+    type filter hook input priority filter - 10; policy accept;
+    ip saddr $SUBNET ct state established,related accept
+    ip saddr $SUBNET counter drop
+  }
+}
+EOF
 }
 
 # Empty the egress sets a run doesn't need: pull4 + dns4 always (a killed --pull leaves Ollama's IP in them), and
@@ -187,7 +212,12 @@ nft_refresh_sets() {
 # Open egress for an Ollama model pull (setup-host.sh --pull, under the run lock): HTTPS anywhere and DNS to the
 # host's upstream resolvers, for Ollama's IP only, in one transaction. nft_flush_sets closes both again.
 nft_open_pull() {
-  local ip tx="add element $NFT_TABLE pull4 { $OLLAMA_IP }"$'\n'
-  while read -r ip; do [[ -n $ip ]] && tx+="add element $NFT_TABLE dns4 { $ip }"$'\n'; done < <(upstream_dns)
+  local ip n=0 tx="add element $NFT_TABLE pull4 { $OLLAMA_IP }"$'\n'
+  while read -r ip; do
+    [[ -n $ip ]] || continue
+    tx+="add element $NFT_TABLE dns4 { $ip }"$'\n'
+    n=$((n + 1))
+  done < <(upstream_dns)
+  [[ $n -gt 0 ]] || { log "no upstream DNS server found on the host: Ollama can't resolve the registry"; return 1; }
   printf '%s' "$tx" | nft -f -
 }

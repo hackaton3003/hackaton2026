@@ -84,9 +84,16 @@ ollama_ok() {
   [[ $(nerdctl inspect -f '{{.State.Running}}' ollama 2>/dev/null) == true ]] &&
   [[ $(nerdctl inspect -f "{{index .Config.Labels \"${OLLAMA_LABEL%%=*}\"}}" ollama 2>/dev/null) == "${OLLAMA_LABEL#*=}" ]]
 }
+# A pull resolves through the --dns servers fixed when the container was made, and dns4 opens only the host's
+# current ones: after a network change (another venue's DHCP) they differ, so recreate Ollama first (D113).
+ollama_dns_ok() {
+  [[ -z $PULL ]] && return 0
+  [[ $(nerdctl exec ollama awk '$1 == "nameserver" {print $2}' /etc/resolv.conf 2>/dev/null | sort -u) \
+     == "$(upstream_dns)" ]]
+}
 dns_args=()
 while read -r ip; do [[ -n $ip ]] && dns_args+=(--dns "$ip"); done < <(upstream_dns)
-if ollama_ok; then
+if ollama_ok && ollama_dns_ok; then
   log "ollama already on $NET"
 else
   nerdctl rm -f ollama >/dev/null 2>&1 || true
