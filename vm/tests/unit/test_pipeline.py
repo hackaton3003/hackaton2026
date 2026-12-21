@@ -31,7 +31,16 @@ def fake_analysis(kind: str) -> Analysis:
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch, demo_dir):
+def env(tmp_path, monkeypatch, small_demo):
+    return make_env(tmp_path, monkeypatch, small_demo)
+
+
+@pytest.fixture
+def full_env(tmp_path, monkeypatch, demo_dir):
+    return make_env(tmp_path, monkeypatch, demo_dir)
+
+
+def make_env(tmp_path, monkeypatch, demo_dir):
     out = tmp_path / "out"
     out.mkdir()
     monkeypatch.setattr(main, "OUT", out)
@@ -73,8 +82,8 @@ def assert_done_last(out: Path) -> None:
 # ---------------------------------------------------------------- Gate 1
 
 
-def test_gate1_all_fixtures(env, demo_dir, expected):
-    out = env["out"]
+def test_gate1_all_fixtures(full_env, demo_dir, expected):
+    out = full_env["out"]
     assert main.run() == 0
     assert rows(out, "SELECT result, error_code, source, first_run, pending_count FROM run_info") == [
         ("ok", None, "fixtures", 0, 0)]
@@ -174,7 +183,7 @@ def test_failed_analysis(env, monkeypatch):
     assert state["pending_ids"] == [] and len(state["seen_ids"]) == rows(out, "SELECT count(*) FROM mail")[0][0]
 
 
-def test_budget_exhausted_is_pending_not_failed(env, monkeypatch, capsys, demo_dir):
+def test_budget_exhausted_is_pending_not_failed(env, monkeypatch, capsys, small_demo):
     """IN-7: analyze() found no time left before the deadline: pending, never the poison-mail handler."""
     def out_of_time(mail, ctx, **kw):
         env["calls"].append(mail.gmail_id)
@@ -183,7 +192,7 @@ def test_budget_exhausted_is_pending_not_failed(env, monkeypatch, capsys, demo_d
     monkeypatch.setattr(main, "analyze", out_of_time)
     main.run()
     out = env["out"]
-    n = len(list((demo_dir / "eml").glob("*.eml")))
+    n = len(list((small_demo / "eml").glob("*.eml")))
     assert rows(out, "SELECT result, error_code, pending_count FROM run_info") == [("ok", None, n)]
     assert {r[0] for r in rows(out, "SELECT analysis_state FROM mail")} == {"pending_analysis"}
     assert len(env["calls"]) == 1  # no further attempts once the budget is gone
@@ -722,9 +731,9 @@ def test_extract_deadline_carries_the_mail_over_without_rows(env, monkeypatch):
     assert all(main.EXTRACT_DEADLINE_S - 30 < left <= main.EXTRACT_DEADLINE_S for left in seen)
 
 
-def test_a_carried_over_mail_is_never_deferred_twice(env, monkeypatch, demo_dir):
+def test_a_carried_over_mail_is_never_deferred_twice(env, monkeypatch, small_demo):
     """Code review: a mail already in pending_ids gets defer=False, so a flood can't keep it pending forever."""
-    ids = sorted(p.stem for p in (demo_dir / "eml").glob("*.eml"))
+    ids = sorted(p.stem for p in (small_demo / "eml").glob("*.eml"))
     state = env["tmp"] / "state" / "state.json"
     state.parent.mkdir()
     state.write_text(json.dumps({"history_id": "1", "last_internal_date": 0, "seen_ids": ids[1:],

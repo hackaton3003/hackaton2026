@@ -25,7 +25,7 @@ def test_distress_threshold_from_settings(env, tmp_path, monkeypatch, demo_dir):
     assert n == 3  # the three threat-* fixtures
 
 
-def test_budget_newest_first_rest_pending(env, monkeypatch, demo_dir):
+def test_budget_newest_first_rest_pending(env, monkeypatch, small_demo):
     t = [0.0]
 
     def analyze(mail, ctx, **kw):
@@ -36,7 +36,7 @@ def test_budget_newest_first_rest_pending(env, monkeypatch, demo_dir):
     monkeypatch.setattr(main, "analyze", analyze)
     main.run(clock=lambda: t[0])
     out = env["out"]
-    stems = sorted((p.stem for p in (demo_dir / "eml").glob("*.eml")), reverse=True)
+    stems = sorted((p.stem for p in (small_demo / "eml").glob("*.eml")), reverse=True)
     assert env["calls"] == stems[:4]  # 0,100,200,300 + 150 margin < 480; 400 + 150 is over
     states = dict(rows(out, "SELECT gmail_id, analysis_state FROM mail"))
     assert len(states) == len(stems)  # pending mails are still written (visible in the app)
