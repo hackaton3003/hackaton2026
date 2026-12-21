@@ -1,4 +1,5 @@
-import { AlertTriangle, Loader2, Play, Plus, X } from "lucide-react";
+import { AlertTriangle, Loader2, Play, Plus, Send, X } from "lucide-react";
+import QRCode from "qrcode";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errText } from "@/api";
 import { Badge } from "@/components/ui/badge";
@@ -380,6 +381,16 @@ function RunStatusCard() {
           <dd className="tabular-nums">{status.pending_count}</dd>
           <dt className="text-muted-foreground">{he.rules.unhandled}</dt>
           <dd className="tabular-nums">{status.unhandled_important}</dd>
+          {status.last_push && (
+            <>
+              <dt className="text-muted-foreground">{he.rules.lastPush}</dt>
+              <dd className="flex flex-wrap items-center gap-2">
+                {status.last_push.ok ? <Badge variant="ok">{he.rules.lastPushOk}</Badge> : <Badge variant="threat">{he.rules.lastPushFailed}</Badge>}
+                <bdi className="text-muted-foreground">{formatDateTime(status.last_push.at)}</bdi>
+                {!status.last_push.ok && status.last_push.error && <span dir="auto">{status.last_push.error}</span>}
+              </dd>
+            </>
+          )}
           <dt className="text-muted-foreground">{he.rules.runsTotal}</dt>
           <dd className="tabular-nums">{status.runs_total}</dd>
           <dt className="text-muted-foreground">{he.rules.dataDir}</dt>
@@ -392,6 +403,69 @@ function RunStatusCard() {
         )}
       </CardContent>
     </Card>
+  );
+}
+
+const TOPIC_RE = /^[a-z0-9_-]{16,64}$/;
+
+/** PUSH-3: the ntfy topic (editable, so an existing phone subscription can be reused), its QR
+ *  code made locally (no remote service), and a test push. */
+function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Settings) => void }) {
+  const { refresh } = useAppStatus();
+  const saved = settings.ntfy_topic ?? "";
+  const [qr, setQr] = useState<string | null>(null);
+  const [msg, setMsg] = useState<Msg>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (!TOPIC_RE.test(saved)) return setQr(null);
+    QRCode.toDataURL(`https://ntfy.sh/${saved}`, { margin: 2, width: 176, color: { dark: "#0a0e13", light: "#ffffff" } })
+      .then((u) => live && setQr(u))
+      .catch(() => live && setQr(null));
+    return () => {
+      live = false;
+    };
+  }, [saved]);
+
+  async function test() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.pushTest();
+      setMsg(r.ok ? { ok: true, text: he.rules.pushTestOk } : { ok: false, text: `${he.rules.pushTestFailed}: ${r.error ?? ""}` });
+    } catch (e) {
+      setMsg({ ok: false, text: `${he.rules.pushTestFailed}: ${errText(e)}` });
+    } finally {
+      setBusy(false);
+      void refresh();
+    }
+  }
+
+  return (
+    <div className="grid gap-4 md:grid-cols-[1fr_auto]">
+      <SettingsCard
+        title={he.rules.push}
+        description={he.rules.pushHint}
+        settings={settings}
+        onSaved={onSaved}
+        validate={(d) => (TOPIC_RE.test((d.ntfy_topic ?? "").trim()) ? null : { key: "ntfy_topic", text: he.rules.pushTopicInvalid })}
+        keys={[{ key: "ntfy_topic", label: he.rules.pushTopic, text: true }]}
+      >
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="button" variant="secondary" onClick={() => void test()} disabled={busy || !TOPIC_RE.test(saved)}>
+            {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Send aria-hidden />}
+            {he.rules.pushTest}
+          </Button>
+          <StatusLine msg={msg} />
+        </div>
+      </SettingsCard>
+      {qr && (
+        <figure className="flex flex-col items-center gap-2 rounded-lg border border-border bg-card p-4">
+          <img src={qr} width={176} height={176} alt={he.rules.pushQrAlt} className="rounded" />
+          <figcaption className="max-w-44 text-center text-xs text-muted-foreground">{he.rules.pushQr}</figcaption>
+        </figure>
+      )}
+    </div>
   );
 }
 
@@ -422,6 +496,7 @@ export function RulesScreen() {
                 { key: "patrol_jitter_min", label: he.rules.patrolJitter, min: 0, max: (d) => Math.max(0, (Number(d.patrol_interval_min) || 10) - 1) },
               ]}
             />
+            <PushCard settings={s} onSaved={settings.setData} />
             <SettingsCard title={he.rules.sound} description={he.rules.soundHint} settings={s} onSaved={settings.setData} keys={[{ key: "sound_interval_min", label: he.rules.soundInterval, min: 1, max: 120 }]} />
             <SettingsCard
               title={he.rules.analysis}
