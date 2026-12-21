@@ -86,9 +86,24 @@ def merged_state(prev: dict | None, history_id: str | None, last_internal_date: 
     }
 
 
+class SourceError(ValueError):
+    """MAIL_SOURCE has a value other than gmail or fixtures."""
+
+
+def source_name(env: Mapping[str, str]) -> str:
+    """IN-8: unset means gmail; otherwise exactly `gmail` or `fixtures`. Anything else (a typo, an empty value)
+    fails the run instead of silently picking a mailbox."""
+    value = env.get("MAIL_SOURCE")
+    if value is None:
+        return "gmail"
+    if value not in ("gmail", "fixtures"):
+        raise SourceError("MAIL_SOURCE must be gmail or fixtures")
+    return value
+
+
 def make_source(env: Mapping[str, str], state: dict | None) -> MailSource:
-    """fixtures -> FixtureSource (no Gmail import at all); anything else -> GmailSource."""
-    if env.get("MAIL_SOURCE") == "fixtures":
+    """fixtures -> FixtureSource (no Gmail import at all); gmail or unset -> GmailSource; else SourceError."""
+    if source_name(env) == "fixtures":
         from fetch.fixtures import FixtureSource
 
         return FixtureSource(Path(env.get("FIXTURES_DIR", str(FIXTURES_DIR))), state)

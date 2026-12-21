@@ -25,11 +25,21 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from analyze.config import load_operator_context, load_settings
 from analyze.llm import AnalysisFailed, BudgetExhausted, OllamaUnavailable, analyze
 from extract.attachments import collect
-from fetch.source import STATE_FILE, GmailReauthError, MailSource, load_state, make_source
+from fetch.source import STATE_FILE, GmailReauthError, MailSource, SourceError, load_state, make_source
 from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, week_start_of
 from forensics.model import Attribution, MailForAnalysis
 from rules.match import load_areas, load_keywords, match_areas, match_keywords
-from runout.writer import create_db, iso, write_done, write_files, write_mail, write_run_info, write_state
+from runout.writer import (
+    create_db,
+    iso,
+    reset_run_dir,
+    valid_id,
+    write_done,
+    write_files,
+    write_mail,
+    write_run_info,
+    write_state,
+)
 from sty.features import compute_style
 
 OUT = Path(os.environ.get("OUT_DIR", "/out"))
@@ -81,6 +91,7 @@ def run(clock=time.monotonic) -> int:
     result, code, message, model = "ok", None, None, None
     first_run, pending_count, state = False, 0, None
     try:
+        reset_run_dir(OUT)
         conn = create_db(OUT)  # inside the try: a failure here is still an INTERNAL run with DONE (CONTRACT §2)
         settings = load_settings(CONFIG)
         model = settings.model
@@ -97,6 +108,8 @@ def run(clock=time.monotonic) -> int:
             result, code, message = "error", "OLLAMA_DOWN", "Ollama unreachable; mails left pending_analysis"
     except GmailReauthError:
         result, code, message = "error", "GMAIL_REAUTH", "Gmail authorization expired: re-authorize Gmail"
+    except SourceError:  # IN-8: never guess the mailbox
+        result, code, message = "error", "INTERNAL", "MAIL_SOURCE must be gmail or fixtures"
     except RunTimeout:
         result, code, message = "error", "TIMEOUT", "run stopped by the host timeout"
     except Exception as e:  # noqa: BLE001 - every failure still ends with run_info + DONE
@@ -140,6 +153,9 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
     out = Outcome()
     slowest = MIN_ANALYSIS_S
     for fm in fetched:  # newest first (IN-7)
+        if not valid_id(fm.gmail_id):  # never a path, a row or state; the id itself isn't logged
+            log("mail id is not [A-Za-z0-9_-]{1,64}, skipped")
+            continue
         if clock() - t0 > WRITE_DEADLINE_S:
             out.pending_ids.append(fm.gmail_id)
             continue

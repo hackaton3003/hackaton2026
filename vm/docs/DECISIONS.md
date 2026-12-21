@@ -44,7 +44,11 @@ Add new entries at the end of their section; don't rewrite history. Mark a repla
 - **D29. `RunTimeout(BaseException)`** is raised from the SIGTERM handler. Test: `test_run_timeout_is_not_swallowed`.
 - **D30. Logs** = `mailvm: <what> id=<gmail_id> (<ExceptionType>)`, never messages or frames; `error_message` for INTERNAL is the type name only. Test: `test_run_failure_log_has_no_mail_text`.
 - **D31. Triggers in code:** threat ≥ 5, urgency ≥ 7, one per keyword, distress ≥ `settings.distress_threshold` (default 6). `triggers()`. Style flags (IMP-1b) are added by the app (track D), not here.
-- **D32. File ids** must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$` with no `..`; files are written to a tmp file and then `os.replace`d. `safe_id()`, `_write()`.
+- **D32. File ids** must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$` with no `..`; files are written to a tmp file and then `os.replace`d. `safe_id()`, `_write()`. *Id rule superseded by D54.*
+
+- **D52. `MAIL_SOURCE`** must be unset (→ gmail), `gmail` or `fixtures`, exactly. Anything else (empty, a typo, other case or trailing space) raises `SourceError` → error run `INTERNAL` "MAIL_SOURCE must be gmail or fixtures", `source='gmail'` in run_info (the CHECK allows only the two), no Gmail client built. *Why:* IN-8, never guess the mailbox. `fetch/source.py:source_name`. Tests: `test_invalid_mail_source_fails_the_run`, `test_make_source_rejects_unknown_values`.
+- **D53. Leftovers:** `run()` first removes `DONE`, `state.json` and `run.sqlite*` from the run dir (`reset_run_dir`), inside the try, so a failure there is still an `INTERNAL` run with DONE. *Why:* a stale DONE lets the app ingest a half-written run; a stale state.json would be promoted by an error run. `run.sqlite` has `PRAGMA foreign_keys=ON`. Tests: `test_leftovers_in_the_run_dir_are_removed_first`, `test_leftover_state_is_not_promoted_by_an_error_run`, `test_foreign_keys_on`.
+- **D54. Mail ids (supersedes D32's id rule):** `^[A-Za-z0-9_-]{1,64}$` (Gmail ids are hex, fixture stems fit). `process()` skips any other id before a path, row or state entry is built, and logs it without the id. `writer.valid_id`, `safe_id`. Tests: `test_invalid_mail_id_never_becomes_a_path`, `test_valid_ids`.
 
 ## Ownership
 - **D33.** `forensics/model.py` dataclasses are shared with flow 2 (`analyze/`). Ask before changing any field. `rules/` and `analyze/` belong to flow 2, and `sty/` to track D.

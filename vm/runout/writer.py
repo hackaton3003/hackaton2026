@@ -23,18 +23,31 @@ if TYPE_CHECKING:
 
 THREAT_MIN = 5  # IMP-1, fixed
 URGENCY_MIN = 7  # IMP-1, fixed
-_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # Gmail ids are hex; fixture ids are file stems (PR #5 review)
+
+
+def reset_run_dir(out: Path) -> None:
+    """Remove what an earlier attempt in this run dir left behind, before anything is written: a stale DONE
+    would let the app ingest a half-written run, a stale state.json would be promoted by an error run, and a
+    leftover run.sqlite (or its journal) would make the DDL fail or mix two runs' rows (CONTRACT §2)."""
+    for p in [out / "DONE", out / "state.json", *out.glob("run.sqlite*")]:
+        p.unlink(missing_ok=True)
 
 
 def create_db(out: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(out / "run.sqlite")
+    conn.execute("PRAGMA foreign_keys=ON")  # every row must point at its mail/person (CONTRACT §4 REFERENCES)
     conn.executescript(DDL)
     return conn
 
 
+def valid_id(gmail_id: object) -> bool:
+    return isinstance(gmail_id, str) and _SAFE_ID.match(gmail_id) is not None
+
+
 def safe_id(gmail_id: str) -> str:
-    """Gmail ids are hex; fixture ids are file stems. Anything else must not become a path."""
-    if not _SAFE_ID.match(gmail_id) or ".." in gmail_id:
+    """Only `^[A-Za-z0-9_-]{1,64}$` may become a path (eml/<id>.eml, attachments/<id>/)."""
+    if not valid_id(gmail_id):
         raise ValueError("unsafe mail id")
     return gmail_id
 

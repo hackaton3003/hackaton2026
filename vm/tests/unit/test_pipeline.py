@@ -507,3 +507,73 @@ def test_bad_tz_warns(monkeypatch, capsys):
     monkeypatch.setenv("TZ", "Asia/Jerusalem")
     main.operator_tz()
     assert capsys.readouterr().err == ""
+
+
+# ---------------------------------------------------------------- PR #5 review fixes
+
+
+@pytest.mark.parametrize("value", ["Fixtures", "", "imap", "gmail "])
+def test_invalid_mail_source_fails_the_run(env, monkeypatch, value):
+    """IN-8: only unset, gmail or fixtures; anything else is an error run with DONE, never a guessed mailbox."""
+    def boom(*a, **k):
+        raise AssertionError("Gmail client built for an invalid MAIL_SOURCE")
+
+    monkeypatch.setattr(fetch.gmail, "build_gmail", boom)
+    monkeypatch.setenv("MAIL_SOURCE", value)
+    assert main.run() == 0
+    out = env["out"]
+    assert rows(out, "SELECT result, error_code, error_message, source FROM run_info") == [
+        ("error", "INTERNAL", "MAIL_SOURCE must be gmail or fixtures", "gmail")]
+    assert rows(out, "SELECT count(*) FROM mail") == [(0,)] and env["calls"] == []
+    assert not (out / "state.json").exists()
+    assert_done_last(out)
+
+
+def test_leftovers_in_the_run_dir_are_removed_first(env):
+    """CONTRACT §2: a stale DONE, state.json or run.sqlite (+ journal) from an earlier attempt never survives."""
+    out = env["out"]
+    (out / "DONE").touch()
+    (out / "state.json").write_text('{"stale": true}')
+    (out / "run.sqlite").write_bytes(b"half-written")
+    (out / "run.sqlite-journal").write_bytes(b"junk")
+    assert main.run() == 0
+    assert rows(out, "SELECT result FROM run_info") == [("ok",)]
+    assert "stale" not in json.loads((out / "state.json").read_text())
+    assert_done_last(out)
+
+
+def test_leftover_state_is_not_promoted_by_an_error_run(env, monkeypatch):
+    (env["out"] / "state.json").write_text('{"stale": true}')
+    monkeypatch.setenv("MAIL_SOURCE", "nope")
+    main.run()
+    assert not (env["out"] / "state.json").exists()
+
+
+def test_foreign_keys_on(tmp_path):
+    conn = main.create_db(tmp_path)
+    assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO keyword_hit (mail_gmail_id, keyword) VALUES ('nope', 'x')")
+
+
+@pytest.mark.parametrize("bad", ["bad.id", "x" * 65, "a b"])
+def test_invalid_mail_id_never_becomes_a_path(env, tmp_path, monkeypatch, capsys, bad):
+    """PR #5 review: ids must be ^[A-Za-z0-9_-]{1,64}$ before any path is built; the id isn't logged."""
+    fx = tmp_path / "fx"
+    (fx / "eml").mkdir(parents=True)
+    raw = (POISON.replace(b"EVACUATE", b"visit"))
+    (fx / "eml" / f"{bad}.eml").write_bytes(raw)
+    (fx / "eml" / "100-fine.eml").write_bytes(raw)
+    monkeypatch.setenv("FIXTURES_DIR", str(fx))
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT gmail_id FROM mail") == [("100-fine",)]
+    assert sorted(p.name for p in (out / "eml").iterdir()) == ["100-fine.eml"]
+    assert bad not in json.dumps(json.loads((out / "state.json").read_text()))
+    err = capsys.readouterr().err
+    assert "skipped" in err and bad not in err
+
+
+@pytest.mark.parametrize("ok", ["18c2f0a9b1e4d7c3", "000-routine-he", "A_b-9", "x" * 64])
+def test_valid_ids(ok):
+    assert main.valid_id(ok)

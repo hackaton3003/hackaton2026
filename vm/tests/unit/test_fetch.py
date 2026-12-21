@@ -402,3 +402,11 @@ def test_seen_ids_capped(monkeypatch):
     monkeypatch.setattr(src, "MAX_SEEN_IDS", 3)
     st = src.merged_state({"seen_ids": ["a", "b", "c"]}, "1", 0, ["d", "e"], ["c"])
     assert st["seen_ids"] == ["b", "d", "e"] and st["pending_ids"] == ["c"]
+
+
+@pytest.mark.parametrize("value", ["", "Gmail", "fixture", "fixtures\n"])
+def test_make_source_rejects_unknown_values(value):
+    from fetch.source import SourceError
+
+    with pytest.raises(SourceError):
+        make_source({"MAIL_SOURCE": value}, None)
