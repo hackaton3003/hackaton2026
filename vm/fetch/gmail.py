@@ -1,0 +1,209 @@
+"""Gmail source (PRD IN-1..7, IN-9; gmail-api skill).
+
+The ONLY modifying call in the code base is mark_read(): messages.modify removing the UNREAD label, made by the
+pipeline after that mail's analysis is stored (IN-2). Never trash, delete, send, draft, insert, import or labels.
+"""
+
+from __future__ import annotations
+
+import base64
+import random
+import time
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from fetch.source import FetchedMail, GmailReauthError, merged_state
+
+SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
+MAX_FETCH = 100  # raw gets per run; the rest is carried over in pending_ids (IN-7)
+FETCH_BUDGET_S = 180.0  # leave the rest of the 8-minute budget for analysis
+UNITS_PER_MIN = 5000  # Gmail allows 6000 per user per minute
+COST = {"getProfile": 1, "history.list": 2, "messages.list": 5, "messages.get": 60, "messages.modify": 5}
+RETRIES = 4
+
+
+def build_gmail(token_path: Path) -> Any:
+    """Gmail client from the read-only token; refreshed creds stay in memory only."""
+    from google.auth.exceptions import RefreshError
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    try:
+        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+        if not creds.valid:
+            creds.refresh(Request())
+    except RefreshError as e:
+        raise GmailReauthError("refresh failed (invalid_grant)") from e
+    except (OSError, ValueError) as e:
+        raise GmailReauthError(f"token unusable: {type(e).__name__}") from e
+    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def http_status(e: BaseException) -> int | None:
+    resp = getattr(e, "resp", None)
+    status = getattr(resp, "status", None) or getattr(e, "status_code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_reauth(e: BaseException) -> bool:
+    if http_status(e) == 401:
+        return True
+    return type(e).__name__ == "RefreshError" or "invalid_grant" in str(e)
+
+
+class GmailSource:
+    name = "gmail"
+
+    def __init__(self, service: Any, state: dict | None, *, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
+                 max_fetch: int = MAX_FETCH, fetch_budget_s: float = FETCH_BUDGET_S) -> None:
+        self.svc = service
+        self.state = state
+        self.sleep = sleep
+        self.clock = clock
+        self.wall = wall
+        self.max_fetch = max_fetch
+        self.fetch_budget_s = fetch_budget_s
+        self.first_run = False
+        self.history_id: str | None = None
+        self.last_internal_date = int((state or {}).get("last_internal_date", 0))
+        self._max_internal = self.last_internal_date
+        self.unfetched: list[str] = []  # ids over the fetch cap/budget: carried over without rows
+        self._spent: deque[tuple[float, int]] = deque()
+
+    # ------------------------------------------------------------ API plumbing
+
+    def _call(self, op: str, request: Any) -> Any:
+        """execute() with the per-minute unit limiter, retry on 429/5xx, GMAIL_REAUTH on 401/invalid_grant."""
+        cost = COST.get(op, 5)
+        for attempt in range(RETRIES + 1):
+            self._throttle(cost)
+            try:
+                return request.execute()
+            except Exception as e:  # noqa: BLE001 - classified below
+                if _is_reauth(e):
+                    raise GmailReauthError(str(e)[:200]) from e
+                status = http_status(e)
+                if status in (429, 500, 502, 503, 504) and attempt < RETRIES:
+                    self.sleep(min(30.0, 2**attempt) + random.uniform(0, 1))  # noqa: S311 - jitter
+                    continue
+                raise
+
+    def _throttle(self, cost: int) -> None:
+        now = self.clock()
+        while self._spent and now - self._spent[0][0] >= 60:
+            self._spent.popleft()
+        used = sum(c for _, c in self._spent)
+        if self._spent and used + cost > UNITS_PER_MIN:
+            self.sleep(max(0.0, 60 - (now - self._spent[0][0])))
+            self._spent.clear()
+        self._spent.append((self.clock(), cost))
+
+    def _users(self) -> Any:
+        return self.svc.users()
+
+    # ------------------------------------------------------------ sync
+
+    def _profile_history_id(self) -> str:
+        return str(self._call("getProfile", self._users().getProfile(userId="me"))["historyId"])
+
+    def _history_ids(self, start: str) -> list[str]:
+        """Message ids added to INBOX since start (oldest first). Raises the 404 HttpError for the fallback."""
+        ids: list[str] = []
+        token = None
+        while True:
+            kwargs: dict[str, Any] = {"userId": "me", "startHistoryId": start, "historyTypes": ["messageAdded"],
+                                      "labelId": "INBOX"}
+            if token:
+                kwargs["pageToken"] = token
+            resp = self._call("history.list", self._users().history().list(**kwargs))
+            for h in resp.get("history", []):
+                for added in h.get("messagesAdded", []):
+                    m = added.get("message", {})
+                    labels = m.get("labelIds")
+                    if m.get("id") and (labels is None or "INBOX" in labels):
+                        ids.append(str(m["id"]))
+            if resp.get("historyId"):
+                self.history_id = str(resp["historyId"])
+            token = resp.get("nextPageToken")
+            if not token:
+                return list(dict.fromkeys(ids))
+
+    def _list_since(self, after_ms: int) -> list[str]:
+        """404 fallback: inbox mail newer than the last processed mail's time (newest first)."""
+        ids: list[str] = []
+        token = None
+        q = f"in:inbox after:{max(0, after_ms // 1000 - 1)}"
+        while len(ids) < 10 * self.max_fetch:
+            kwargs: dict[str, Any] = {"userId": "me", "q": q, "maxResults": 100}
+            if token:
+                kwargs["pageToken"] = token
+            resp = self._call("messages.list", self._users().messages().list(**kwargs))
+            ids.extend(str(m["id"]) for m in resp.get("messages", []) if m.get("id"))
+            token = resp.get("nextPageToken")
+            if not token:
+                break
+        return list(dict.fromkeys(ids))
+
+    def fetch(self) -> list[FetchedMail]:
+        state = self.state
+        if not state or not state.get("history_id"):
+            # IN-4: the first run records where "now" is and fetches nothing.
+            # last_internal_date = now, so a later 404 fallback never backfills older mail.
+            self.first_run = True
+            self.history_id = self._profile_history_id()
+            self.last_internal_date = max(self.last_internal_date, int(self.wall() * 1000))
+            return []
+        seen = set(state.get("seen_ids", []))
+        pending = [i for i in state.get("pending_ids", []) if i not in seen]
+        self.history_id = str(state["history_id"])
+        try:
+            new = list(reversed(self._history_ids(self.history_id)))  # newest first
+        except GmailReauthError:
+            raise
+        except Exception as e:
+            if http_status(e) != 404:
+                raise
+            # History too old: take "now" first so nothing arriving during the listing is lost.
+            self.history_id = self._profile_history_id()
+            new = self._list_since(self.last_internal_date) if self.last_internal_date > 0 else []
+        ids = [i for i in dict.fromkeys(new + pending) if i not in seen]
+        return self._get_raw(ids)
+
+    def _get_raw(self, ids: list[str]) -> list[FetchedMail]:
+        out: list[FetchedMail] = []
+        start = self.clock()
+        for n, mid in enumerate(ids):
+            if n >= self.max_fetch or self.clock() - start > self.fetch_budget_s:
+                self.unfetched = ids[n:]
+                break
+            try:
+                msg = self._call("messages.get", self._users().messages().get(userId="me", id=mid, format="raw"))
+            except GmailReauthError:
+                raise
+            except Exception as e:
+                if http_status(e) == 404:  # deleted since it arrived: nothing to keep
+                    continue
+                raise
+            raw = base64.urlsafe_b64decode(msg["raw"] + "=" * (-len(msg["raw"]) % 4))
+            internal = int(msg.get("internalDate", 0)) or None
+            out.append(FetchedMail(gmail_id=mid, raw=raw, internal_date=internal))
+            self._max_internal = max(self._max_internal, internal or 0)
+        out.sort(key=lambda m: m.internal_date or 0, reverse=True)  # IN-7: newest first
+        return out
+
+    # ------------------------------------------------------------ the one modifying call (IN-2)
+
+    def mark_read(self, gmail_id: str) -> None:
+        body = {"removeLabelIds": ["UNREAD"]}
+        self._call("messages.modify", self._users().messages().modify(userId="me", id=gmail_id, body=body))
+
+    def next_state(self, analyzed_ids: list[str], pending_ids: list[str]) -> dict:
+        last = max(self.last_internal_date, self._max_internal)
+        return merged_state(self.state, self.history_id, last, analyzed_ids, list(pending_ids) + self.unfetched)
