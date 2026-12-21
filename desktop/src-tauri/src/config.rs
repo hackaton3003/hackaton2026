@@ -244,6 +244,9 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<BTreeMap<String,
 pub async fn set_settings(state: State<'_, AppState>, map: HashMap<String, String>) -> Result<Vec<String>, String> {
     let conn = state.conn()?;
     let changed = save_settings(&conn, &map)?;
+    if changed.iter().any(|k| k.starts_with("inc_")) {
+        crate::incident::recompute_all(&conn); // INC-1: the thresholds are settings
+    }
     if changed.iter().any(|k| k == "sound_interval_min") {
         if let Some(m) = crate::db::setting_i64(&conn, "sound_interval_min") {
             state.warnings.set_interval_min(m);

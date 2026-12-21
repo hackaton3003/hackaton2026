@@ -408,6 +408,7 @@ pub async fn list_areas(state: State<'_, AppState>) -> Result<Vec<Area>, String>
 pub async fn set_areas(state: State<'_, AppState>, list: Vec<Area>) -> Result<Vec<Area>, String> {
     let conn = state.conn()?;
     let saved = save_areas_db(&conn, &list)?;
+    crate::incident::recompute_all(&conn); // INC-1: areas can be added, removed or re-keyworded
     // The DB is committed: the vault follows it even if a config file write fails
     // (VAULT-4: its own errors are logged, never returned).
     let files = write_config_files(&conn, &paths::config_dir());
