@@ -34,7 +34,7 @@ Every check runs on a dev PC unless it says *demo PC*. Unit tests mock Gmail and
   - keyword hits match 100%, including niqqud and tatweel (IMP-2);
   - `DONE` is written last.
 - [ ] Unit tests for the **first run (IN-4)**, **the 404 fallback**, **newest-first with carry-over (IN-7)**, `GMAIL_REAUTH` (IN-9) and **fixture mode builds no Gmail client** (IN-8).
-- [ ] **IN-2:** `grep -rnE "\.(trash|delete|batchDelete|send|insert|import_)\(|drafts\(|labels\(\)" vm/` finds nothing. The only `.modify(` call is the UNREAD removal, and it comes after the analysis is stored.
+- [ ] **IN-2:** `grep -rnE --include='*.py' "\.(trash|delete|batchDelete|send|insert|import_)\(|drafts\(|labels\(\)" vm/ | grep -v "sys\.path\.insert("` finds nothing (Python code only; `sys.path.insert(` in tests is not a Gmail call). The only `.modify(` call is the UNREAD removal, and it comes after the analysis is stored.
 - [ ] Prompt builder tests:
   - the nonce fence and the operator-context block;
   - all marker families are stripped from the `inject-fence` fixture;
