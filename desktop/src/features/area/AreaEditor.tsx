@@ -2,7 +2,7 @@
 // (set_areas writes the tables and config/areas.json together), like B's keyword editor, so
 // nothing can be saved until the current list has loaded.
 import { AlertTriangle, Check, Loader2, Lock, Pencil, Plus, Trash2, X } from "lucide-react";
-import { useId, useState, type KeyboardEvent } from "react";
+import { useId, useState, type KeyboardEvent, type ReactNode } from "react";
 import { errText } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -45,7 +45,7 @@ function StatusLine({ msg, busy }: { msg: Msg; busy?: boolean }) {
   );
 }
 
-function DupHint({ id, text }: { id: string; text: string | null }) {
+function DupHint({ id, text }: { id: string; text: ReactNode }) {
   return text ? (
     <p id={id} className="text-xs text-urgency">
       {text}
@@ -53,10 +53,16 @@ function DupHint({ id, text }: { id: string; text: string | null }) {
   ) : null;
 }
 
-/** "Already exists", or which other area already has it. */
-function dupText(inThisArea: boolean, owner: Area | undefined): string | null {
-  if (owner) return t.belongsTo(owner.name);
-  return inThisArea ? t.exists : null;
+/** "Already exists" (here, or as another area's name), or which other area has it as an alias. */
+function dupText(text: string, inThisArea: boolean, owner: Area | undefined): ReactNode {
+  if (owner && !same(owner.name, text)) {
+    return (
+      <>
+        {t.belongsTo} <bdi>{owner.name}</bdi>
+      </>
+    );
+  }
+  return owner || inThisArea ? t.exists : null;
 }
 
 function AreaRow({ area, others, busy, onSave, afterRemove }: {
@@ -129,7 +135,7 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
                 <X aria-hidden />
               </Button>
             </div>
-            <DupHint id={`${uid}-dn`} text={dupText(false, nameOwner)} />
+            <DupHint id={`${uid}-dn`} text={dupText(nm, false, nameOwner)} />
           </form>
         ) : (
           <>
@@ -220,7 +226,7 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
               {he.common.cancel}
             </Button>
           </div>
-          <DupHint id={`${uid}-da`} text={al ? dupText(dupAlias, aliasOwner) : null} />
+          <DupHint id={`${uid}-da`} text={al ? dupText(al, dupAlias, aliasOwner) : null} />
         </form>
       )}
       {err && (
@@ -299,7 +305,7 @@ export function AreaEditor() {
               {t.addArea}
             </Button>
           </div>
-          <DupHint id={`${uid}-dup`} text={dupText(false, newOwner)} />
+          <DupHint id={`${uid}-dup`} text={dupText(n, false, newOwner)} />
         </form>
         <StatusLine msg={msg} busy={busy} />
         {loading && !data && <LoadingState label={he.common.loading} className="p-2" />}

@@ -47,7 +47,6 @@ function AreaItem({ a, selected, onOpen }: { a: AreaLevel; selected: boolean; on
         type="button"
         onClick={onOpen}
         aria-current={selected ? "true" : undefined}
-        aria-describedby={`area-${a.id}-d`}
         className={cn(
           "flex w-full cursor-pointer items-stretch gap-3 rounded-lg border border-border p-3 text-start transition-colors duration-150 hover:bg-muted",
           selected && "border-primary bg-muted",
@@ -61,12 +60,11 @@ function AreaItem({ a, selected, onOpen }: { a: AreaLevel; selected: boolean; on
             </span>
             {!none && <LevelBadge level={a.level} />}
           </span>
-          <span id={`area-${a.id}-d`} className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
+          <span className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
             {none ? (
               <span>{t.noRecent(a.window_h)}</span>
             ) : (
               <>
-                <span className="sr-only">{`${t.level(a.level)} · ${t.band[b]}, `}</span>
                 <span className="inline-flex items-center gap-1">
                   <Mail className="size-3.5" aria-hidden />
                   {t.mails(a.mail_count)}
@@ -179,7 +177,7 @@ export function AreaView() {
   }, [data, selected, area]);
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-[minmax(340px,440px)_1fr]">
+    <div className="grid h-full min-h-0 grid-cols-[minmax(min(340px,40%),440px)_1fr]">
       <section aria-labelledby="areas-title" className="flex min-h-0 flex-col gap-3 overflow-y-auto border-e border-border p-4">
         <div>
           <h1 id="areas-title" className="text-lg font-bold">

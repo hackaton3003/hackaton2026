@@ -101,56 +101,76 @@ fn match_drop(c: char) -> bool {
             | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
 
-/// Python's `str.casefold()` beyond `to_lowercase()`: the full case foldings that differ
-/// (others are already handled by NFKC, e.g. ligatures).
+mod pyunicode;
+
+/// Python's `str.casefold()`: `lower()` plus the full case foldings that differ from it
+/// (generated from Python, see pyunicode.rs).
 fn casefold(c: char, out: &mut String) {
-    match c {
-        'ß' | 'ẞ' => out.push_str("ss"),
-        'ς' => out.push('σ'),
-        'ſ' => out.push('s'),
-        'ϐ' => out.push('β'),
-        'ϑ' => out.push('θ'),
-        'ϕ' => out.push('φ'),
-        'ϖ' => out.push('π'),
-        'ϰ' => out.push('κ'),
-        'ϱ' => out.push('ρ'),
-        'ϵ' => out.push('ε'),
-        'ẛ' => out.push('ṡ'),
-        'ŉ' => out.push_str("ʼn"),
-        'İ' => out.push_str("i\u{0307}"),
-        _ => out.extend(c.to_lowercase()),
+    match pyunicode::CASEFOLD_EXTRA.binary_search_by_key(&c, |(k, _)| *k) {
+        Ok(i) => out.push_str(pyunicode::CASEFOLD_EXTRA[i].1),
+        Err(_) => out.extend(c.to_lowercase()),
     }
 }
 
-/// The text AREA-2 / IMP-2 compares, the same as the VM's `rules.match.normalize()`: NFKC,
-/// marks and format characters dropped, whitespace runs collapsed, casefold. Used to reject
-/// aliases with fewer than 2 letters (a lone letter, or only marks that become "", would
-/// match nearly every mail) and to find aliases that two areas share.
+fn py_space(c: char) -> bool {
+    pyunicode::PY_SPACE.binary_search(&c).is_ok()
+}
+
+/// The text AREA-2 / IMP-2 compares, the same as the VM's `rules.match.normalize()`: NFKC
+/// (Arabic presentation marks dropped first), marks and format characters dropped, each run of
+/// whitespace (as Python's `\s`) made one space, casefold. Checked against vectors generated
+/// from the VM's code (match_vectors.json). Used to reject aliases with fewer than 2 letters and
+/// to find aliases that two areas share.
 pub fn match_form(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let nfkc: String = s.chars().filter(|c| !pre_nfkc_drop(*c)).nfkc().filter(|c| !match_drop(*c)).collect();
-    let collapsed = nfkc.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = String::with_capacity(collapsed.len());
-    for c in collapsed.chars() {
-        casefold(c, &mut out);
+    let mut out = String::with_capacity(s.len());
+    let mut in_space = false;
+    for c in s.chars().filter(|c| !pre_nfkc_drop(*c)).nfkc().filter(|c| !match_drop(*c)) {
+        if py_space(c) {
+            if !in_space {
+                out.push(' ');
+            }
+            in_space = true;
+        } else {
+            in_space = false;
+            casefold(c, &mut out);
+        }
     }
     out
 }
 
 pub const MIN_ALIAS_LETTERS: usize = 2;
 
+/// An error that names what it is about, so the operator can find it in the list.
+fn about(msg: &str, alias: &str, area: &str) -> String {
+    if same_text(alias, area) {
+        format!("{msg}: {area}")
+    } else {
+        format!("{msg}: {alias} ({area})")
+    }
+}
+
+fn same_text(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Validate and normalise the editor's list. The name is always one of the aliases (as in the
 /// CONTRACT §3 example), so a mail that names the area by its name matches (AREA-2).
-pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
+///
+/// `saved` is the list as stored now. The alias rules added after the first areas were saved
+/// (at least 2 letters, one area per alias) apply only to aliases that are new or changed:
+/// rows saved earlier never block a save. Errors name the alias and area they are about.
+pub fn clean_areas(list: &[Area], saved: &[Area]) -> Result<Vec<Area>, String> {
     if list.len() > MAX_AREAS {
         return Err(err::TOO_MANY_AREAS.into());
     }
-    let mut out = Vec::with_capacity(list.len());
+    let known: HashSet<(&str, &str)> = saved.iter().flat_map(|a| a.aliases.iter().map(move |x| (a.id.as_str(), x.as_str()))).collect();
+    let mut out: Vec<Area> = Vec::with_capacity(list.len());
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
-    // match form -> index of the area that has it: one alias text belongs to one area only,
-    // or a mail naming it would count in both (AREA-3, INC-1).
-    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // match form -> (index of the area that has it, whether it is new): one alias text belongs
+    // to one area only, or a mail naming it would count in both (AREA-3, INC-1).
+    let mut owner: std::collections::HashMap<String, (usize, bool)> = std::collections::HashMap::new();
     for a in list {
         let id = a.id.trim().to_string();
         if !id.is_empty() {
@@ -166,10 +186,10 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
             return Err(err::EMPTY_NAME.into());
         }
         if name.chars().count() > MAX_NAME {
-            return Err(err::LONG_NAME.into());
+            return Err(about(err::LONG_NAME, &name, &name));
         }
         if !names.insert(name.to_lowercase()) {
-            return Err(err::DUP_NAME.into());
+            return Err(about(err::DUP_NAME, &name, &name));
         }
         let me = out.len();
         let mut aliases = Vec::new();
@@ -179,26 +199,30 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
                 continue;
             }
             if al.chars().count() > MAX_ALIAS {
-                return Err(err::LONG_ALIAS.into());
+                return Err(about(err::LONG_ALIAS, &al, &name));
             }
+            let is_new = !known.contains(&(id.as_str(), al.as_str()));
             let key = match_form(&al);
-            if key.trim().is_empty() {
-                return Err(err::EMPTY_ALIAS.into());
+            if is_new && key.trim().is_empty() {
+                return Err(about(err::EMPTY_ALIAS, &al, &name));
             }
-            if key.chars().filter(|c| c.is_alphabetic()).count() < MIN_ALIAS_LETTERS {
-                return Err(err::SHORT_ALIAS.into());
+            if is_new && key.chars().filter(|c| c.is_alphabetic()).count() < MIN_ALIAS_LETTERS {
+                return Err(about(err::SHORT_ALIAS, &al, &name));
             }
             match owner.get(&key) {
-                Some(&o) if o != me => return Err(err::SHARED_ALIAS.into()),
-                Some(_) => {} // same text twice in one area: keep the first
+                Some(&(o, _)) if o == me => {} // same text twice in one area: keep the first
+                Some(&(o, other_new)) if is_new || other_new => {
+                    return Err(about(err::SHARED_ALIAS, &al, &out.get(o).map_or(name.clone(), |x: &Area| x.name.clone())));
+                }
+                Some(_) => aliases.push(al), // both saved earlier: left as they were
                 None => {
-                    owner.insert(key, me);
+                    owner.insert(key, (me, is_new));
                     aliases.push(al);
                 }
             }
         }
         if aliases.len() > MAX_ALIASES {
-            return Err(err::TOO_MANY_ALIASES.into());
+            return Err(about(err::TOO_MANY_ALIASES, &name, &name));
         }
         out.push(Area { id, name, aliases });
     }
@@ -237,6 +261,31 @@ fn max_used_id(c: &Connection) -> rusqlite::Result<u64> {
     Ok(max)
 }
 
+/// Ingest (CONTRACT §6 step 1, B's code calls this): store a VM area hit only if its area
+/// exists now, its number is not above the `area_last_id` mark, and its alias is one of the
+/// area's current aliases. Hits on other ids can't
+/// come from a match against the areas.json the app wrote, so a hostile run could otherwise
+/// plant them for areas created later. Returns whether the hit was stored.
+pub fn insert_hit(tx: &Connection, mail: &str, area_id: &str, alias: &str) -> rusqlite::Result<bool> {
+    let mark = crate::db::get_setting(tx, LAST_ID_KEY)?.and_then(|v| v.parse::<u64>().ok());
+    let in_range = match (id_num(area_id), mark) {
+        (Some(n), Some(m)) => n <= m,
+        (Some(_), None) => true, // areas saved before the mark existed: existence decides
+        (None, _) => false,
+    };
+    if !in_range {
+        return Ok(false);
+    }
+    let n = tx.execute(
+        // The alias must be one the area has now: the VM reports the alias it matched from the
+        // areas.json the app wrote, so anything else (or any other text) is not a real match.
+        "INSERT OR IGNORE INTO area_hit(mail_gmail_id, area_id, alias)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM area_alias WHERE area_id = ?2 AND alias = ?3)",
+        params![mail, area_id, alias],
+    )?;
+    Ok(n > 0)
+}
+
 /// What `save_areas_db` did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Saved {
@@ -248,7 +297,11 @@ pub struct Saved {
 /// Replace the area list in one transaction. Existing ids keep their identity (so profiles,
 /// area hits and incidents keep pointing at them); new entries get fresh ids.
 pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> {
-    let list = clean_areas(list)?;
+    let saved = query_areas(conn).map_err(|err| {
+        log::error!("areas: {err}");
+        err::DB.to_string()
+    })?;
+    let list = clean_areas(list, &saved)?;
     let db = |err: rusqlite::Error| {
         log::error!("areas: {err}");
         err::DB.to_string()
@@ -387,20 +440,48 @@ pub struct AreaMail {
 
 pub const AREA_MAILS_LIMIT: usize = 200;
 
+/// AREA-3 time base (PO, PRD §12.2): when the mail reached the central inbox (Gmail
+/// `internal_date`), never the sender-controlled `Date:` header. In fixture mode, where
+/// `internal_date` is NULL, the send time is used, clamped to no later than now. "Now" is taken
+/// as the earlier of the current time and the mail's ingest time: clamping to the current time
+/// alone would make a future-dated mail look brand new on every evaluation, so it would never
+/// leave the window. `None` if no time is usable.
+pub fn received_at(
+    internal_ms: Option<i64>,
+    sent_raw: &str,
+    ingested_raw: &str,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let now = now.fixed_offset();
+    let cap = chrono::DateTime::parse_from_rfc3339(ingested_raw).map_or(now, |i| i.min(now));
+    match internal_ms {
+        // internal_date comes through the run, which is untrusted: never later than the ingest.
+        Some(ms) => chrono::DateTime::from_timestamp_millis(ms).map(|d| d.fixed_offset().min(cap)),
+        None => chrono::DateTime::parse_from_rfc3339(sent_raw).ok().map(|d| d.min(cap)),
+    }
+}
+
+/// Newest first by receive time; mails with no usable time last; then id.
+fn received_order(at: Option<chrono::DateTime<chrono::FixedOffset>>, id: &str) -> (bool, std::cmp::Reverse<i64>, String) {
+    (at.is_none(), std::cmp::Reverse(at.map_or(0, |d| d.timestamp_micros())), id.to_string())
+}
+
 struct Member {
     gmail_id: String,
     person_email: String,
     person_name: Option<String>,
     subject: String,
     summary_he: Option<String>,
+    /// The `Date:` header as stored: display only.
     sent_raw: String,
+    /// `received_at`: the window and the order.
     at: Option<chrono::DateTime<chrono::FixedOffset>>,
     threat: Option<i64>,
     /// (area id, source) per CONTRACT §6 area rule; hits on areas that no longer exist are ignored.
     areas: Vec<(String, &'static str)>,
 }
 
-fn members(c: &Connection) -> rusqlite::Result<Vec<Member>> {
+fn members(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<Member>> {
     let mut hits: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut st = c.prepare("SELECT h.mail_gmail_id, h.area_id FROM area_hit h JOIN area a ON a.id = h.area_id")?;
     for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -409,12 +490,13 @@ fn members(c: &Connection) -> rusqlite::Result<Vec<Member>> {
     }
     let mut st = c.prepare(
         "SELECT m.gmail_id, m.person_email, p.name, m.subject, a.summary_he, m.original_sent_at, m.internal_date, a.threat,
-                (SELECT x.id FROM area x WHERE x.id = p.current_area_id)
+                (SELECT x.id FROM area x WHERE x.id = p.current_area_id), m.ingested_at
          FROM mail m JOIN person p ON p.email = m.person_email LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id",
     )?;
     let rows = st.query_map([], |r| {
         let sent_raw: String = r.get(5)?;
-        let at = crate::sty::mail_instant(&sent_raw, r.get(6)?);
+        let ingested: String = r.get(9)?;
+        let at = received_at(r.get(6)?, &sent_raw, &ingested, now);
         let profile_area: Option<String> = r.get(8)?;
         Ok((
             Member {
@@ -442,8 +524,7 @@ fn members(c: &Connection) -> rusqlite::Result<Vec<Member>> {
             out.push(m);
         }
     }
-    // Newest first, the reverse of STY's order (undated mails first, as in the vault).
-    out.sort_by_cached_key(|m| std::cmp::Reverse(crate::sty::chrono_key(m.at, &m.sent_raw, &m.gmail_id)));
+    out.sort_by_cached_key(|m| received_order(m.at, &m.gmail_id));
     Ok(out)
 }
 
@@ -456,7 +537,7 @@ fn window_h(c: &Connection) -> i64 {
 pub fn query_levels(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<AreaLevel>> {
     let wh = window_h(c);
     let since = now - chrono::Duration::hours(wh);
-    let mails = members(c)?;
+    let mails = members(c, now)?;
     let mut levels: Vec<AreaLevel> = query_areas(c)?
         .into_iter()
         .map(|a| {
@@ -478,7 +559,7 @@ pub fn query_levels(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rus
 /// "profile" and whether it counts toward the current level.
 pub fn query_area_mails(c: &Connection, area_id: &str, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<AreaMail>> {
     let since = now - chrono::Duration::hours(window_h(c));
-    Ok(members(c)?
+    Ok(members(c, now)?
         .into_iter()
         .filter_map(|m| {
             let source = m.areas.iter().find(|(id, _)| id == area_id)?.1;

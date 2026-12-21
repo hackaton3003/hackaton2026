@@ -140,6 +140,8 @@ struct MailRow {
     person: String,
     sent_raw: String,
     sent: Option<DateTime<FixedOffset>>,
+    /// AREA-3 time base (area::received_at): area levels use this, never `sent`.
+    received: Option<DateTime<FixedOffset>>,
     threat: Option<i64>,
     distress: Option<i64>,
     distress_reason: Option<String>,
@@ -194,7 +196,7 @@ fn unique(base: String, used: &mut HashSet<String>) -> String {
     unreachable!()
 }
 
-fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<MailRow>)> {
+fn load(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<MailRow>)> {
     let mut used = HashSet::new();
     let mut st = conn.prepare("SELECT email, name, current_area_id, notes_he FROM person ORDER BY email")?;
     let people: Vec<Person> = st
@@ -229,7 +231,7 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
     let mut st = conn.prepare(
         "SELECT m.gmail_id, m.person_email, m.original_sent_at, a.threat, a.distress, a.distress_reason_he,
                 EXISTS(SELECT 1 FROM important_trigger t WHERE t.mail_gmail_id = m.gmail_id AND t.type = 'distress'),
-                f.signals_json, m.internal_date
+                f.signals_json, m.internal_date, m.ingested_at
          FROM mail m LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id
          LEFT JOIN style_flag f ON f.mail_gmail_id = m.gmail_id",
     )?;
@@ -241,6 +243,7 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
                 id: r.get(0)?,
                 person: r.get(1)?,
                 sent: sty::mail_instant(&sent_raw, r.get(8)?),
+                received: crate::area::received_at(r.get(8)?, &sent_raw, &r.get::<_, String>(9)?, now),
                 sent_raw,
                 threat: r.get(3)?,
                 distress: r.get(4)?,
@@ -278,7 +281,7 @@ fn local_stamp(m: &MailRow, fmt: &str) -> String {
 
 /// Render the whole vault in memory: relative path -> content.
 fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap<PathBuf, String>, Stats)> {
-    let (people, areas, mails) = load(conn)?;
+    let (people, areas, mails) = load(conn, now)?;
     let window_h: i64 = sty::setting(conn, "area_window_h", 24i64).clamp(1, 24 * 365);
     let since = now - Duration::hours(window_h);
     let area_by_id: HashMap<&str, &Area> = areas.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -410,7 +413,7 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
             if !(from_mail || from_profile) {
                 continue;
             }
-            if m.sent.is_some_and(|d| d >= since) {
+            if m.received.is_some_and(|d| d >= since) {
                 count += 1;
                 level = level.max(m.threat.unwrap_or(0));
             }
@@ -499,6 +502,19 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
 }
 
+/// A real directory (not a link) owned by the user running the app that neither group nor
+/// others can write: only we (or root) can change its entries.
+fn private_dir(m: &fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    m.file_type().is_dir() && m.permissions().mode() & 0o022 == 0 && Some(m.uid()) == effective_uid()
+}
+
+/// Our effective uid: Linux gives /proc/self the process's euid (std has no geteuid).
+fn effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
 fn remove_any(p: &Path) {
     match fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_dir() => {
@@ -534,11 +550,25 @@ thread_local! {
 
 /// Clean up after a crash. A `.old-*` dir holds entries that were moved aside: any whose
 /// name is missing from the vault is put back first (the swap died between the two renames).
+///
+/// The restore renames by path (std has no renameat). That is safe because it only runs when
+/// both the vault dir and the `.old-*` dir are real dirs owned by the user running the app and
+/// not writable by group or others: then only that same user could swap a path between the
+/// check and the rename. Otherwise leftovers are only deleted (`remove_dir_all` doesn't follow
+/// symlinks) and the next rebuild writes fresh entries.
 fn recover_leftovers(target: &Path) {
     let Ok(rd) = fs::read_dir(target) else { return };
+    let owner = fs::symlink_metadata(target).ok().filter(private_dir).map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.uid()
+    });
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
-        if n.starts_with(OLD_PREFIX) && is_real_dir(&e.path()) {
+        let restorable = owner.is_some_and(|uid| {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(e.path()).is_ok_and(|m| private_dir(&m) && m.uid() == uid)
+        });
+        if n.starts_with(OLD_PREFIX) && restorable {
             for name in ENTRIES {
                 let (aside, dst) = (e.path().join(name), target.join(name));
                 if fs::symlink_metadata(&aside).is_ok() && fs::symlink_metadata(&dst).is_err() {
