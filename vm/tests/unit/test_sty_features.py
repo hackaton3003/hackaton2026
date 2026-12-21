@@ -261,7 +261,8 @@ def test_dash_signature_only_without_space():
 
 def test_formal_signature_blocks():
     assert style("done.\nBest regards,\nDr. Maya Cohen")["has_signoff"] == 1.0
-    assert style("done.\nBest regards,\nMaya Cohen\nOperations Manager\nAcme Ltd.\nmaya@acme.example\n+972-50-123-4567")["has_signoff"] == 1.0
+    block = "done.\nBest regards,\nMaya Cohen\nOperations Manager\nAcme Ltd.\nmaya@acme.example\n+972-50-123-4567"
+    assert style(block)["has_signoff"] == 1.0
     assert style("הדוח מוכן.\nבברכה,\nד\"ר נועה לוי\nמנהלת תפעול\nטל: 050-1234567")["has_signoff"] == 1.0
     out = style("the report is ready now.\nBest regards,\nDr. Maya Cohen\nmaya@acme.example")
     assert out["avg_sentence_len"] == 5.0
@@ -304,7 +305,8 @@ def test_bidi_controls_ignored():
 
 
 def test_signoff_in_last_lines_only():
-    assert style("thanks for the help yesterday.\nthe report is attached and ready.\nmore later today.\nok")["has_signoff"] == 0.0
+    text = "thanks for the help yesterday.\nthe report is attached and ready.\nmore later today.\nok"
+    assert style(text)["has_signoff"] == 0.0
     assert style("the report is ready.\nThanks,\nDan")["has_signoff"] == 1.0
     assert style("הדוח מוכן.\nתודה")["has_signoff"] == 1.0
 

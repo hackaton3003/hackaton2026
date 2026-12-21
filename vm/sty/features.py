@@ -49,7 +49,9 @@ _MARKS_RE = re.compile(_MARKS)
 _WORD_RE = re.compile(r"[^\W_]+")
 _LETTER_RE = re.compile(r"[^\W\d_]")
 _HE_RE = re.compile("[\u05D0-\u05EA\u05EF-\u05F2\uFB1D-\uFB4F]")
-_AR_RE = re.compile("[\u0620-\u064A\u066E-\u06D3\u06D5\u06EE-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+_AR_RE = re.compile(
+    "[\u0620-\u064A\u066E-\u06D3\u06D5\u06EE-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]"
+)
 _LATIN_RE = re.compile("[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]")
 _UPPER_RE = re.compile("[A-Z\u00C0-\u00D6\u00D8-\u00DE]")
 _SENT_SPLIT_RE = re.compile(r"[.!?\u061F\n]+")
@@ -69,7 +71,8 @@ _GREETINGS = (
     # English
     "hi", "hello", "hey", "dear", "good morning", "good afternoon", "good evening", "greetings", "hiya",
     # Arabic (harakat already stripped)
-    "السلام عليكم", "سلام", "مرحبا", "مرحبًا", "أهلا", "اهلا", "صباح الخير", "مساء الخير", "عزيزي", "عزيزتي", "تحية طيبة",
+    "السلام عليكم", "سلام", "مرحبا", "مرحبًا", "أهلا", "اهلا",
+    "صباح الخير", "مساء الخير", "عزيزي", "عزيزتي", "تحية طيبة",
 )
 # Closing phrases that may be followed by a name on the same line ("בברכה, נועה").
 _SIGNOFFS_STRONG = (
@@ -107,7 +110,9 @@ _BULLET_RE = re.compile(r"^\s*(?:[-\u2013\u2014~*\u2022]|\d+[.)])")
 _SENT_END_RE = re.compile(r"[.!?\u061F:;]")
 _NAME_MAX_WORDS = 4
 # Signature block lines after the closing: name, title, company, email, phone.
-_ABBREV_RE = re.compile(r"(?<![^\W\d_])(?:dr|mr|mrs|ms|prof|eng|adv|ltd|inc|co|corp|jr|sr|st|ph\.d|m\.d|b\.sc|m\.sc)\.", re.IGNORECASE)
+_ABBREV_RE = re.compile(
+    r"(?<![^\W\d_])(?:dr|mr|mrs|ms|prof|eng|adv|ltd|inc|co|corp|jr|sr|st|ph\.d|m\.d|b\.sc|m\.sc)\.", re.IGNORECASE
+)
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 # A phone line: a phone label, or at least 9 digits ("Total: 1500.00" and "10.30 - 12.00" aren't).
 _PHONE_RE = re.compile(
