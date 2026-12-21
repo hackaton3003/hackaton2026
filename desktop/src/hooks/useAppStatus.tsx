@@ -40,6 +40,8 @@ export function AppStatusProvider({ children }: { children: ReactNode }) {
         void refresh();
       }),
       events.onPushResult(() => void refresh()),
+      // SCHED-5: the host's scheduler.json changed (run started or ended, request taken).
+      events.onSchedulerChanged(() => void refresh()),
     ];
     // Run status also shows time-based info; refresh it now and then.
     const t = window.setInterval(() => void refresh(), 30_000);

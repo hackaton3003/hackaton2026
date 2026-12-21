@@ -2,7 +2,7 @@
 // Owned by track B. Feature strings live in features/<x>/strings.he.ts and are re-exported here.
 
 export const he = {
-  appName: "Mail Sentinel",
+  appName: "Talos",
   nav: {
     inbox: "דואר נכנס",
     important: "חשובים",
@@ -166,6 +166,28 @@ export const he = {
     runsTotal: "ריצות שנקלטו",
     dataDir: "תיקיית נתונים",
     push: "התראה לטלפון",
+    patrol: "סיור (בדיקת מיילים)",
+    patrolHint: "כל כמה דקות נבדקים מיילים חדשים. סטייה אקראית מזיזה כל ריצה מוקדם או מאוחר יותר; למשל מרווח 10 וסטייה 5 = ריצה כל 5 עד 15 דקות. השינוי חל מהריצה הבאה.",
+    patrolInterval: "מרווח (דקות, 2–240)",
+    patrolJitter: "סטייה אקראית (דקות, פחות מהמרווח)",
+    patrolIntervalInvalid: "המרווח חייב להיות מספר שלם בין 2 ל-240.",
+    patrolJitterInvalid: (max: number) => `הסטייה חייבת להיות מספר שלם בין 0 ל-${max} (פחות מהמרווח).`,
+    runNow: "הרצה עכשיו",
+    runNowRequested: "הבקשה נשלחה. הריצה תתחיל בתוך כמה שניות.",
+    runNowBusyRunning: "ריצה פעילה כעת. אפשר לבקש ריצה נוספת כשתסתיים.",
+    runNowBusyPending: "בקשת הרצה ממתינה ותתחיל בקרוב. אפשר לבקש שוב אחרי שתסתיים.",
+    runNowBusy: "לא ניתן לבקש הרצה כרגע: ריצה פעילה או בקשה ממתינה.",
+    runNowFailed: "בקשת ההרצה נכשלה",
+    schedState: "מצב סיור",
+    schedRunning: "ריצה פעילה מאז",
+    schedRunningNoTime: "ריצה פעילה",
+    schedIdle: "ממתין לריצה הבאה",
+    schedOverdue: "הסיור באיחור – בדקו את שירות המערכת",
+    schedRequest: "בקשת הרצה",
+    schedRequestWaiting: "ממתינה",
+    schedRequestNone: "אין",
+    nextRun: "הריצה הבאה",
+    nextRunUnknown: "עדיין לא נקבעה",
   },
   runError: {
     title: "הריצה האחרונה נכשלה",
@@ -173,12 +195,14 @@ export const he = {
     OLLAMA_DOWN: "מודל הניתוח לא זמין.",
     TIMEOUT: "הריצה חרגה מזמן המקסימום.",
     INVALID_RUN: "תיקיית הריצה לא תקינה ולא נקלטה.",
+    SKIPPED_MAILS: "חלק מהמיילים בריצה לא תקינים ולא נקלטו (הפרטים ביומן הריצה).",
     INTERNAL: "שגיאה פנימית בריצה.",
     unknown: (code: string) => `שגיאה בריצה (${code}).`,
   } as Record<string, string | ((c: string) => string)>,
   errors: {
     load: "הטעינה נכשלה",
     save: "השמירה נכשלה",
+    invalidValue: "ערך לא תקין",
   },
 } as const;
 

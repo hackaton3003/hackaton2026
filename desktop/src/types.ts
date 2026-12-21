@@ -112,6 +112,15 @@ export interface RunStatus {
   runs_total: number;
   last_push: PushResult | null;
   data_dir: string;
+  scheduler: SchedulerStatus;
+}
+
+/** SCHED-5 (CONTRACT §3.1), from $DATA/state/scheduler.json. Times are ISO with offset. */
+export interface SchedulerStatus {
+  running: boolean;
+  last_started_at: string | null;
+  next_run_at: string | null;
+  request_pending: boolean;
 }
 
 export type Settings = Record<string, string>;

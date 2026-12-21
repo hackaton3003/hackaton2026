@@ -14,6 +14,7 @@ import type {
   PushResultEvent,
   RunErrorEvent,
   RunStatus,
+  SchedulerStatus,
   Settings,
 } from "./types";
 
@@ -31,6 +32,8 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   setSettings: (map: Settings) => invoke<string[]>("set_settings", { map }),
   runStatus: () => invoke<RunStatus>("run_status"),
+  /** SCHED-3/4: rejects with "busy" while a run is active or a request waits. */
+  requestRun: () => invoke<void>("request_run"),
   pushTest: () => invoke<PushResult>("push_test"),
   // D's command, used by B's profile form.
   listAreas: () => invoke<Area[]>("list_areas"),
@@ -43,6 +46,9 @@ export const events = {
     listen<RunErrorEvent>("run://error", (ev) => cb(ev.payload)),
   onPushResult: (cb: (e: PushResultEvent) => void): Promise<UnlistenFn> =>
     listen<PushResultEvent>("push://result", (ev) => cb(ev.payload)),
+  /** B-internal: scheduler.json or run-request.json changed (mtime). */
+  onSchedulerChanged: (cb: (e: SchedulerStatus) => void): Promise<UnlistenFn> =>
+    listen<SchedulerStatus>("scheduler://changed", (ev) => cb(ev.payload)),
 };
 
 export function errText(e: unknown): string {
