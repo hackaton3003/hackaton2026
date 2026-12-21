@@ -835,7 +835,7 @@ fn write_tx(conn: &mut Connection, d: RunData, skipped_rows: &[String]) -> rusql
     }
     {
         let sp = tx.savepoint()?;
-        match crate::incident::on_ingested(&sp) {
+        match crate::incident::on_ingested(&sp, &written) {
             Ok(()) => sp.commit()?,
             Err(err) => log::error!("incident::on_ingested failed: {err}"),
         }

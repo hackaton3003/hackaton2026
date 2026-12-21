@@ -92,6 +92,7 @@ function IncidentCard({ incident: inc, onOpenMail }: { incident: Incident; onOpe
           )}
         </span>
       </header>
+      {inc.hidden_mails > 0 && <p className="text-xs text-muted-foreground">{incidentHe.hiddenMails(inc.hidden_mails)}</p>}
       <ul className="flex flex-col gap-2">
         {inc.mails.map((m) => (
           <li key={m.gmail_id} className="flex flex-col gap-0.5 border-t border-border/60 pt-2 first:border-t-0 first:pt-0">
