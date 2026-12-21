@@ -20,8 +20,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 patrol() { local cmd=$1; shift; python3 -I "$HERE/lib/patrol.py" "$cmd" --data "$DATA" "$@"; }
 
 # --- 1. lock (IN-3: runs never overlap) -------------------------------------------------------------------
-mkdir -p "$(dirname "$LOCK_FILE")"
-exec 9>"$LOCK_FILE"
+open_lock
 if ! flock -n 9; then
   log "a run is active (lock held): nothing to do"
   exit 0
@@ -56,7 +55,12 @@ if [[ $source_mode == fixtures ]]; then
   [[ -d $DATA/fixtures/eml && ! -L $DATA/fixtures ]] \
     || die "MAIL_SOURCE=fixtures but $DATA/fixtures/eml is missing: sudo host/setup-host.sh --fixtures DIR"
   mounts+=(-v "$DATA/fixtures:/fixtures:ro")
-elif [[ $source_mode == gmail ]]; then
+fi
+if [[ $source_mode != gmail ]]; then
+  # No Gmail: the VM needs no egress but Ollama, so the Google and DNS sets of an earlier Gmail run are emptied.
+  nft_flush_sets google4 dns4 || die "could not empty the egress sets (fail closed)"
+else
+  nft_flush_sets || die "could not empty pull4 (fail closed)"
   # The token is mounted read-only, only in Gmail mode, and only if it's a regular file. Without it the VM
   # still runs and records the error (GMAIL_REAUTH), so the operator sees it in the app.
   token="$DATA/secrets/gmail-token.json"
@@ -96,9 +100,13 @@ trap end_run EXIT
 trap 'exit 143' TERM INT
 log "run $run_id starts ($reason; source $source_mode)"
 
-install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$out"
-vm_rc=0
+# A fresh dir, never an earlier run's (a clock moved back could repeat a run_id; the VM would wipe that run).
+mkdir -m 0750 "$out" || die "run dir $out already exists"
+chown "$SVC_USER:$SVC_USER" "$out"
+# The VM's output goes to the journal, capped at 64 KiB; the rest is drained so nerdctl never gets SIGPIPE.
+cap_output() { { head -c 65536; cat >/dev/null; } >&2; }
 # fd 9 (the lock) is closed for nerdctl so no leftover process can keep holding it. -k: SIGKILL 20 s after TERM.
+set +e
 timeout -k 20 540 nerdctl run --rm --pull never --name "$name" \
   --runtime io.containerd.kata.v2 \
   --network "$NET" --add-host "ollama:$OLLAMA_IP" "${pins[@]}" \
@@ -107,7 +115,11 @@ timeout -k 20 540 nerdctl run --rm --pull never --name "$name" \
   --user "$svc_uid:$svc_gid" --cap-drop ALL --security-opt no-new-privileges \
   "${mounts[@]}" -v "$out:/out:rw" \
   "${env_args[@]}" \
-  "$VM_IMAGE" 9>&- || vm_rc=$?
+  "$VM_IMAGE" 9>&- 2>&1 | cap_output
+vm_rc=${PIPESTATUS[0]}
+set -e
+# After a timeout kill the VM may still run under the containerd shim: remove it before reading /out.
+nerdctl rm -f "$name" >/dev/null 2>&1 || true
 
 case $vm_rc in
   0) log "run $run_id: VM exited" ;;

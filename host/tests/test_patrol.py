@@ -384,3 +384,67 @@ def test_sched_is_stdlib_only():
     assert os.path.basename(sched.__file__) == "patrol.py"
     for mod in ("httpx", "pydantic", "requests"):
         assert f"import {mod}" not in src
+
+
+# --- review fixes ------------------------------------------------------------------------------------------------
+
+
+def test_request_in_the_same_second_as_the_start_still_counts():
+    # The run starts at 12:00:00.2; "run now" at 12:00:00.7 during it must still give one run afterwards.
+    start = NOW + timedelta(microseconds=200_000)
+    d = sched.decide(start, {}, None, None)
+    s = sched.finish(start + timedelta(minutes=3), d.state)
+    req = {"requested_at": sched.fmt_time(NOW + timedelta(microseconds=700_000))}
+    assert sched.request_pending(req, s, start + timedelta(minutes=5)) is not None
+
+
+def test_request_consumed_by_a_start_in_the_same_second_is_not_pending_again():
+    req_t = NOW + timedelta(microseconds=500_000)
+    start = NOW + timedelta(microseconds=900_000)
+    d = sched.decide(start, {}, None, {"requested_at": sched.fmt_time(req_t)})
+    assert sched.request_pending({"requested_at": req_t.isoformat()}, d.state, start) is None
+
+
+@pytest.mark.parametrize("v", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00", "1999-12-31T23:59:59Z"])
+def test_parse_time_rejects_absurd_years(v):
+    assert sched.parse_time(v) is None
+    assert sched.decide(NOW, {}, None, {"requested_at": v}).run  # the first start still works, no crash
+
+
+GOOD_STATE = {"history_id": "123", "last_internal_date": 1766300000000, "seen_ids": ["18c1a2b3", "fx-01_a"],
+              "pending_ids": []}
+
+
+def test_valid_state_accepts_the_vm_shape():
+    assert sched.valid_state(GOOD_STATE)
+    assert sched.valid_state({**GOOD_STATE, "history_id": None})
+    assert sched.valid_state({**GOOD_STATE, "history_id": 42})
+    assert sched.valid_state({})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {**GOOD_STATE, "extra": 1},
+        {**GOOD_STATE, "history_id": "12a"},
+        {**GOOD_STATE, "history_id": True},
+        {**GOOD_STATE, "last_internal_date": -1},
+        {**GOOD_STATE, "last_internal_date": "1"},
+        {**GOOD_STATE, "seen_ids": "abc"},
+        {**GOOD_STATE, "seen_ids": ["../etc"]},
+        {**GOOD_STATE, "seen_ids": ["a" * 65]},
+        {**GOOD_STATE, "seen_ids": ["a"] * 5001},
+        {**GOOD_STATE, "pending_ids": [1]},
+    ],
+)
+def test_valid_state_rejects_anything_else(bad):
+    assert not sched.valid_state(bad)
+
+
+def test_promote_refuses_a_bad_shape(data):
+    p = sched.Paths(data)
+    out = data / "runs" / "r4"
+    out.mkdir()
+    (out / "state.json").write_text('{"seen_ids": ["x/../y"]}', encoding="utf-8")
+    (out / "DONE").touch()
+    assert sched.cmd_promote(p, out) == 1 and not p.state.exists()

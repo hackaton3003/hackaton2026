@@ -3,6 +3,8 @@
 [Unit]
 Description=Mail Sentinel run request watch
 
+# systemd's default trigger limit (200 starts in 2 s) puts this unit in the failed state if the file is rewritten in a
+# tight loop; "run now" then needs `systemctl reset-failed mailvm-request.path`. The app writes once per press.
 [Path]
 PathChanged=@DATA@/config/run-request.json
 Unit=mailvm.service

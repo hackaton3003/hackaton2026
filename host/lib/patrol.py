@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -35,6 +36,10 @@ FUTURE_SKEW = timedelta(minutes=5)  # a time further ahead than this is a broken
 MAX_JSON_BYTES = 64 * 1024  # settings, scheduler, request
 MAX_STATE_BYTES = 8 * 1024 * 1024  # state.json (seen_ids ≤ 5000, D19)
 EXIT_SKIP = 10
+YEARS = (2000, 2100)  # outside this a timestamp is broken (and year 1 overflows on astimezone())
+MAIL_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")  # CONTRACT §4 / D54
+MAX_SEEN_IDS = 5000  # D19
+MAX_PENDING_IDS = 50000
 
 RandSeconds = Callable[[int, int], int]  # uniform integer in [lo, hi], both inclusive
 
@@ -71,12 +76,18 @@ def parse_time(v: object, local_tz=None) -> datetime | None:
         t = datetime.fromisoformat(v.strip())
     except ValueError:
         return None
+    if not YEARS[0] <= t.year <= YEARS[1]:
+        return None
     return t if t.tzinfo is not None else t.replace(tzinfo=local_tz or datetime.now().astimezone().tzinfo)
 
 
 def fmt_time(t: datetime) -> str:
-    """Host-local ISO-8601 with offset, second resolution (the CONTRACT §3.1 examples)."""
-    return t.astimezone().replace(microsecond=0).isoformat()
+    """Host-local ISO-8601 with offset, to the microsecond.
+
+    Not cut to whole seconds: requested_at and last_started_at are compared, and a request made in the same second
+    as a run's start would otherwise be dropped (or one the start consumed would look pending again).
+    """
+    return t.astimezone().isoformat(timespec="microseconds")
 
 
 def _sane_past(t: datetime | None, now: datetime) -> datetime | None:
@@ -269,6 +280,31 @@ def cmd_request(p: Paths) -> int:
     return 0
 
 
+def valid_state(state: dict) -> bool:
+    """True if state is the VM's state.json shape (fetch/source.py next_state), with nothing else in it.
+
+    The VM is untrusted from the host's side: this keeps a compromised run from planting arbitrary data that the
+    next run would parse.
+    """
+    if not set(state) <= {"history_id", "last_internal_date", "seen_ids", "pending_ids"}:
+        return False
+    h = state.get("history_id")
+    if h is not None and not (
+        (isinstance(h, str) and h.isdigit() and len(h) <= 32) or (_int(h) is not None and h >= 0)
+    ):
+        return False
+    d = state.get("last_internal_date", 0)
+    if _int(d) is None or d < 0:
+        return False
+    for key, cap in (("seen_ids", MAX_SEEN_IDS), ("pending_ids", MAX_PENDING_IDS)):
+        ids = state.get(key, [])
+        if not isinstance(ids, list) or len(ids) > cap:
+            return False
+        if not all(isinstance(i, str) and MAIL_ID.fullmatch(i) for i in ids):
+            return False
+    return True
+
+
 def cmd_promote(p: Paths, out: Path) -> int:
     """Promote <out>/state.json (written by the VM only for result 'ok') after DONE. Never follows a symlink."""
     done = out / "DONE"
@@ -279,8 +315,8 @@ def cmd_promote(p: Paths, out: Path) -> int:
         print("no state.json (error run): state not promoted")
         return 0
     state = read_json(out / "state.json", MAX_STATE_BYTES)
-    if state is None:
-        print("state.json is not a regular JSON object file: not promoted", file=sys.stderr)
+    if state is None or not valid_state(state):
+        print("state.json is not a regular file with the expected shape: not promoted", file=sys.stderr)
         return 1
     write_json_atomic(p.state, state)
     print("state promoted")

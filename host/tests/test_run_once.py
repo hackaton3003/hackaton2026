@@ -28,6 +28,7 @@ STUBS = {
         done
         [[ -n ${STUB_VM_STATE:-} ]] && printf '%s' "$STUB_VM_STATE" > "$out/state.json"
         [[ -n ${STUB_VM_NO_DONE:-} ]] || : > "$out/DONE"
+        [[ -z ${STUB_VM_NOISE:-} ]] || head -c 200000 /dev/zero | tr '\0' x
         exit "${STUB_VM_RC:-0}"
     """,
     # nft list chain: a loaded allowlist unless STUB_NO_TABLE; everything else succeeds.
@@ -43,14 +44,7 @@ STUBS = {
     "id": r"""
         case "$1" in -u|-g) echo "$(command -p id "$1")" ;; *) command -p id "$@" ;; esac
     """,
-    "install": r"""
-        args=(); skip=0
-        for a in "$@"; do
-          if (( skip )); then skip=0; continue; fi
-          case "$a" in -o|-g|-m) skip=1 ;; *) args+=("$a") ;; esac
-        done
-        command -p install "${args[@]}"
-    """,
+    "chown": r"""exit 0""",
     "getent": r"""
         case "$2" in
           oauth2.googleapis.com) echo "142.250.1.1 STREAM $2" ;;
@@ -212,3 +206,45 @@ def test_run_now_script_writes_one_request(env):
         assert r.returncode == 0, r.stderr
     req = json.loads((env["data"] / "config" / "run-request.json").read_text())
     assert datetime.fromisoformat(req["requested_at"]).tzinfo is not None
+
+
+def test_fixture_run_empties_the_google_and_dns_sets(env):
+    # nft -f - reads the transaction on stdin; record it.
+    stub = env["tmp"] / "bin" / "nft"
+    stub.write_text(stub.read_text().replace(
+        'echo "$*" >> "$STUB_LOG/nft"', 'echo "$*" >> "$STUB_LOG/nft"; [[ $1 == -f ]] && cat >> "$STUB_LOG/nft-tx"'))
+    assert run_once(env, MAIL_SOURCE="fixtures").returncode == 0
+    tx = (env["log"] / "nft-tx").read_text()
+    for s in ("pull4", "google4", "dns4"):
+        assert f"flush set inet mailsentinel {s}" in tx
+
+
+def test_gmail_run_empties_pull4(env):
+    stub = env["tmp"] / "bin" / "nft"
+    stub.write_text(stub.read_text().replace(
+        'echo "$*" >> "$STUB_LOG/nft"', 'echo "$*" >> "$STUB_LOG/nft"; [[ $1 == -f ]] && cat >> "$STUB_LOG/nft-tx"'))
+    assert run_once(env).returncode == 0
+    tx = (env["log"] / "nft-tx").read_text()
+    assert "flush set inet mailsentinel pull4" in tx
+
+
+def test_existing_run_dir_is_never_reused(env):
+    # A clock moved back can repeat a run_id; the earlier run must survive. Fake `date -u` to a fixed id.
+    stub = env["tmp"] / "bin" / "date"
+    stub.write_text('#!/usr/bin/env bash\n[[ $1 == -u ]] && { echo 20261221T100000Z; exit 0; }\n'
+                    'exec /usr/bin/date "$@"\n')
+    stub.chmod(0o755)
+    old = env["data"] / "runs" / "20261221T100000Z"
+    old.mkdir()
+    (old / "DONE").touch()
+    r = run_once(env, MAIL_SOURCE="fixtures")
+    assert r.returncode != 0 and "already exists" in r.stderr
+    assert nerdctl_runs(env) == [] and (old / "DONE").exists()
+    assert scheduler(env)["running"] is False  # the start was committed, and finished by the EXIT trap
+
+
+def test_vm_output_is_capped_in_the_journal(env):
+    r = run_once(env, MAIL_SOURCE="fixtures", STUB_VM_NOISE="1")
+    assert r.returncode == 0, r.stderr[-500:]
+    assert r.stderr.count("x") <= 65536 + 200
+    assert scheduler(env)["running"] is False

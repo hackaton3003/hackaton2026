@@ -10,6 +10,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 # Optional: MAIL_SOURCE=fixtures for the offline demo backup (IN-8).
+Environment=DATA=@DATA@
 EnvironmentFile=-/etc/default/mail-sentinel
 ExecStart=@INSTALL_DIR@/run-once.sh
 # run-once.sh kills the VM after 540 s (+20 s); this is only a backstop.

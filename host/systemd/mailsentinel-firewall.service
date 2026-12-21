@@ -4,6 +4,8 @@
 Description=Mail Sentinel mailnet egress allowlist (nftables)
 DefaultDependencies=no
 After=local-fs.target nftables.service
+# Ubuntu's nftables.service starts with `flush ruleset`: restarting it must reload this table too.
+PartOf=nftables.service
 Before=network-pre.target containerd.service mailvm.service
 Wants=network-pre.target
 
@@ -13,4 +15,4 @@ RemainAfterExit=yes
 ExecStart=@INSTALL_DIR@/firewall-up.sh
 
 [Install]
-WantedBy=multi-user.target containerd.service
+WantedBy=multi-user.target containerd.service nftables.service

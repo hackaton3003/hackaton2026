@@ -125,8 +125,15 @@ if [[ -n $FIXTURES ]]; then
   mkd "$SVC_USER" 0750 "$DATA/fixtures"
   mkd "$SVC_USER" 0750 "$DATA/fixtures/eml"
   find "$DATA/fixtures/eml" -mindepth 1 -maxdepth 1 -delete
-  find "$FIXTURES/eml" -maxdepth 1 -type f -name '*.eml' \
-    -exec install -o "$SVC_USER" -g "$SVC_USER" -m 0640 -t "$DATA/fixtures/eml" {} +
+  # Each file is read with the operator's rights (runuser cat), never root's: a name swapped for a symlink to a
+  # root-only file between the listing and the copy yields nothing the operator couldn't read anyway.
+  while IFS= read -r -d '' f; do
+    base=${f##*/}
+    [[ $base =~ ^[A-Za-z0-9._-]{1,120}\.eml$ ]] || { log "skipped fixture with an odd name"; continue; }
+    dest="$DATA/fixtures/eml/$base"
+    runuser -u "$OPERATOR" -- head -c 26214400 -- "$f" > "$dest.tmp"   # 25 MB cap per mail
+    chown "$SVC_USER:$SVC_USER" "$dest.tmp"; chmod 0640 "$dest.tmp"; mv -f "$dest.tmp" "$dest"
+  done < <(find "$FIXTURES/eml" -maxdepth 1 -type f -name '*.eml' -print0)
   log "fixtures copied to $DATA/fixtures ($(find "$DATA/fixtures/eml" -type f | wc -l) mails)"
 fi
 
@@ -140,6 +147,10 @@ for unit in mailvm.service mailvm.timer mailvm-request.path mailsentinel-firewal
   chmod 0644 "/etc/systemd/system/$unit.tmp"
   mv -f "/etc/systemd/system/$unit.tmp" "/etc/systemd/system/$unit"
 done
+install -d -o root -g root -m 0755 /etc/systemd/system/containerd.service.d
+sed "s|@INSTALL_DIR@|$INSTALL_DIR|g" "$HERE/systemd/containerd-mailsentinel.conf" \
+  > /etc/systemd/system/containerd.service.d/mailsentinel.conf
+chmod 0644 /etc/systemd/system/containerd.service.d/mailsentinel.conf
 systemctl daemon-reload
 systemctl enable mailsentinel-firewall.service >/dev/null 2>&1
 systemctl start mailsentinel-firewall.service   # reloads the table (empty sets); run-once.sh refreshes them per run

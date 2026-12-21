@@ -15,8 +15,24 @@ VM_IMAGE=mailvm:latest
 # bundled static discovery document, so www.googleapis.com is not needed).
 GOOGLE_HOSTS=(oauth2.googleapis.com gmail.googleapis.com)
 NFT_TABLE="inet mailsentinel"
-LOCK_FILE=${LOCK_FILE:-/run/lock/mailsentinel-run.lock}   # run-once.sh holds it for a whole run; setup-host.sh waits for it
+# The run lock: run-once.sh holds it for a whole run, setup-host.sh waits for it. It lives in a root-only dir, never
+# in the world-writable /run/lock, where any local user could pre-create and hold it and stop every run. The override
+# exists for the tests; only root's environment (the unit, or sudo's reset env) can set it.
+LOCK_DIR=/run/mail-sentinel
+LOCK_FILE=${LOCK_FILE:-$LOCK_DIR/run.lock}
 INSTALL_DIR=/usr/local/lib/mail-sentinel    # root-owned copy of host/ that the systemd units run
+
+# Open the run lock on fd 9 (the caller then runs flock on fd 9). The default dir is created root-only and checked.
+open_lock() {
+  if [[ $LOCK_FILE == "$LOCK_DIR/run.lock" ]]; then
+    [[ ! -L $LOCK_DIR ]] || die "$LOCK_DIR is a symlink"
+    install -d -o root -g root -m 0700 "$LOCK_DIR"
+    [[ -O $LOCK_DIR && ! -L $LOCK_DIR ]] || die "$LOCK_DIR is not root's"
+  else
+    mkdir -p "$(dirname "$LOCK_FILE")"
+  fi
+  exec 9>"$LOCK_FILE"
+}
 
 log() { printf '%s %s\n' "$(date -Is)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -74,6 +90,14 @@ EOF
 
 # Load (or reload) the table. Idempotent; sets start empty, so call nft_refresh_sets afterwards.
 nft_apply_rules() { nft_ruleset | nft -f -; }
+
+# Empty the egress sets a run doesn't need: pull4 always (a killed --pull leaves Ollama's IP in it), and google4 +
+# dns4 for a fixture run, which needs no network but Ollama.
+nft_flush_sets() {
+  local tx="flush set $NFT_TABLE pull4"$'\n' s
+  for s in "$@"; do tx+="flush set $NFT_TABLE $s"$'\n'; done
+  printf '%s' "$tx" | nft -f -
+}
 
 nft_table_present() { nft list table $NFT_TABLE >/dev/null 2>&1; }
 
