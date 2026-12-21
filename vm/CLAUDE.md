@@ -8,6 +8,7 @@ Track A has two sessions: **flow 1** = pipeline (fetch, forensics, extract, runo
 
 ## Read next
 - `vm/docs/STATUS.md`: branch stacks of both flows, PRs, reviews, open items (dated; update it each session). **Read first.**
+- `vm/docs/STATUS-flow2.md`: flow 2 (rules, analyze, host/) status, reviews and open items. Read it for host work.
 - `vm/docs/PIPELINE.md`: data flow, time budgets, mail outcomes, run results
 - `vm/docs/DECISIONS.md`: choices the PRD doesn't spell out (attribution, limits, Gmail, failures, keywords, prompt, LLM errors, host firewall)
 
@@ -37,6 +38,7 @@ code is `track-a-analyze` @ 670c44d (adds `deadline`, `BudgetExhausted`, new err
 ## Commands (run from `vm/`)
 - Tests: `python3 -m pytest -q` (system python3 with the user-site deps; under 10 s). `vm/.venv` lacks `httpx`: don't use it.
 - Lint: `ruff check .` (line length 120, rules E F W I B UP S).
+- Host (from the repo root): `python3 -m pytest host/tests -q` (patrol decisions + run-once.sh with stubs, ~5 s), `ruff check host/`.
 - Gate 1 IN-2 grep: `grep -rnE "\.(trash|delete|batchDelete|send|insert|import_)\(|drafts\(|labels\(\)" vm/ --exclude-dir=.venv`, which must find nothing.
 - Fixtures: the tests use `fixtures/demo` if present, else generate one (`tests/unit/conftest.py`). Ollama is mocked with `httpx.MockTransport`.
 - Keep `tests/unit` under 10 s: the post-edit hook runs it after every Python edit.
