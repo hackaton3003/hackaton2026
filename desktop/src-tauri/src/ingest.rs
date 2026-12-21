@@ -733,8 +733,9 @@ fn write_tx(conn: &mut Connection, d: RunData, skipped_rows: &[String]) -> rusql
                  original_sent_at = excluded.original_sent_at, date_source = excluded.date_source,
                  week_start = excluded.week_start, internal_date = excluded.internal_date, subject = excluded.subject,
                  raw_path = excluded.raw_path, headers_text = excluded.headers_text, body_text = excluded.body_text,
-                 analysis_state = excluded.analysis_state, style_features = excluded.style_features,
-                 ingested_at = excluded.ingested_at",
+                 analysis_state = excluded.analysis_state, style_features = excluded.style_features
+             -- ingested_at is not updated: it keeps the FIRST ingest time, which AREA-3's
+             -- fixture-mode clamp relies on. A later pending -> analyzed upsert (IN-7) keeps it.",
             params![
                 m.gmail_id,
                 d.info.run_id,

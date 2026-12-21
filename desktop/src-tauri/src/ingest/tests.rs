@@ -165,12 +165,18 @@ fn pending_mail_is_upserted_when_analyzed_later() {
     assert_eq!((o1.new, o1.new_important), (1, 0));
     assert_eq!(crate::config::query_run_status(&app).unwrap().pending_count, 1);
 
+    // Mark the first ingest time so the next run can't match it by chance (same second).
+    app.execute("UPDATE mail SET ingested_at = '2000-01-01T00:00:00Z' WHERE gmail_id='p1'", []).unwrap();
+
     let rb = RunBuilder::new(tmp.path(), "20261221T081000Z", "ok", None);
     rb.mail("p1", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00").analysis("p1", 9, 0, 0);
     let d2 = rb.done();
     let o2 = ingest_run_dir(&mut app, &d2).unwrap().unwrap();
     assert_eq!((o2.new, o2.new_important, o2.new_analyzed), (0, 1, 1));
     assert_eq!(count(&app, "SELECT count(*) FROM mail"), 1);
+    // AREA-3: the re-ingest keeps the first ingest time (marked below before the second run).
+    let at: String = app.query_row("SELECT ingested_at FROM mail WHERE gmail_id='p1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(at, "2000-01-01T00:00:00Z");
     let (state, run): (String, String) = app
         .query_row("SELECT analysis_state, run_id FROM mail WHERE gmail_id='p1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
