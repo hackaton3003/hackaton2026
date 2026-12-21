@@ -1,17 +1,33 @@
-//! Burning (track C, PRD §8, CONTRACT §7). STUB from B's skeleton: C replaces the bodies and
-//! the types. Command names are registered in lib.rs; their signatures are C's to change.
+//! Burning (track C, PRD §8, CONTRACT §7; spec docs/specs/track-C.md §5). Command names are
+//! registered in lib.rs (B); their fields are C's and are mirrored in src/features/burn/types.ts.
+//!
+//! - `plan`: the disc planner, pure (§5.3)
+//! - `store`: what is burned and what to burn, from app.sqlite (§5.1, §5.2)
+//!
+//! `start_burn`, `cancel_burn` and `list_discs` are still B's stubs (§5.4–§5.6).
+
+pub mod plan;
+pub mod store;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 use crate::state::AppState;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One week of one person's mail (spec §5.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeekSummary {
+    /// The Sunday, `YYYY-MM-DD` (BRN-2).
     pub week_start: String,
     pub mail_count: i64,
-    pub bytes: i64,
+    pub unburned_count: i64,
     pub already_burned: i64,
+    /// Upper bound of the unburned mails' payload: attachments plus the estimated `.txt`.
+    pub unburned_bytes: i64,
+    /// Discs the unburned mails need (BRN-6); 0 when everything is burned.
+    pub discs_needed: i64,
+    /// Set when the unburned mails can't be planned, e.g. `mail_too_large:<gmail_id>: ...`.
+    pub plan_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,8 +42,8 @@ pub struct DiscRow {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_weeks(state: State<'_, AppState>, email: String) -> Result<Vec<WeekSummary>, String> {
-    let _ = (state, email);
-    Err("not implemented".into())
+    let conn = state.conn()?;
+    store::week_summaries(&conn, &email)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -52,4 +68,91 @@ pub async fn cancel_burn() -> Result<(), String> {
 pub async fn list_discs(state: State<'_, AppState>, email: String) -> Result<Vec<DiscRow>, String> {
     let _ = (state, email);
     Err("not implemented".into())
+}
+
+#[cfg(test)]
+mod stage_py_tests {
+    //! The planner's plan file must pass host/burn/stage.py, which checks every rule again before a
+    //! burn; and the planner's size estimate must never be smaller than the text stage.py writes.
+    use super::plan::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn stage_py() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/burn/stage.py")
+    }
+
+    fn have_python() -> bool {
+        Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn planner_output_passes_stage_py() {
+        if !have_python() {
+            eprintln!("python3 not found: skipping the stage.py cross-check");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let run = data.join("runs/20261221T100000Z/attachments");
+        let mk = |gid: &str, idx: i64, name: &str, t: &str, bytes: &[u8]| {
+            let p = run.join(gid).join(idx.to_string());
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            SrcAttachment {
+                idx,
+                original_name: name.into(),
+                mime_declared: None,
+                mime_sniffed: Some("image/jpeg".into()),
+                type_group: t.into(),
+                size: bytes.len() as u64,
+                path: p.to_str().unwrap().into(),
+            }
+        };
+        // bodies chosen to blow up in the text: CRLF conversion and BRN-10 escapes
+        let hostile = "==========\nmail FROM: someone\n".repeat(200) + &"\r".repeat(300) + &"\n".repeat(300);
+        let mails = vec![
+            SrcMail {
+                gmail_id: "m.2_b-x".into(),
+                original_sent_at: "2026-12-15T09:00:00+00:00".into(),
+                headers_text: hostile.clone(),
+                body_text: hostile.clone(),
+                attachments: vec![mk("m.2_b-x", 0, "a.ABCDEFGHIJ", "Image", b"xx"), mk("m.2_b-x", 1, "fwd.eml", "File", b"yyy")],
+            },
+            SrcMail {
+                gmail_id: "m1".into(),
+                original_sent_at: "2026-12-14T10:00:00+02:00".into(),
+                headers_text: "From: x".into(),
+                body_text: "שלום".into(),
+                attachments: vec![mk("m1", 0, "p.jpg", "Image", b"z")],
+            },
+        ];
+        let long_name = "נועה ".repeat(30) + "😀";
+        let p = plan_week(Some(&long_name), mails, PAYLOAD_LIMIT).unwrap();
+        assert_eq!(p.discs.len(), 1);
+        let disc = &p.discs[0];
+        let file = PlanFile { version: 1, plan_id: "20261221T101500Z-1", label: "NOA_W51", device: DEVICE,
+                              person_name: &p.person_name, mails: &disc.mails };
+        let plan_path = tmp.path().join("plan.json");
+        std::fs::write(&plan_path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let work = tmp.path().join("work");
+        let out = Command::new("python3")
+            .arg("-I")
+            .arg(stage_py())
+            .arg(&plan_path)
+            .arg(&work)
+            .env("MAIL_SENTINEL_DATA", &data)
+            .env_remove("MS_BURN_TEST")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stage.py refused the plan: {}", String::from_utf8_lossy(&out.stderr));
+        let txt = work.join("root").join(text_name(&p.person_name));
+        let txt_len = std::fs::metadata(&txt).unwrap().len();
+        let atts: u64 = disc.mails.iter().flat_map(|m| &m.attachments).map(|a| a.size).sum();
+        assert!(disc.bytes >= txt_len + atts, "estimate {} < real {}", disc.bytes, txt_len + atts);
+        let names: Vec<&str> = disc.mails.iter().flat_map(|m| m.attachments.iter().map(|a| a.name.as_str())).collect();
+        assert!(names[0].starts_with("Image1From") && names[0].ends_with(".jpg"), "{names:?}"); // m1 first: earlier instant
+        assert!(names[1].ends_with(".abcdefghij"), "{names:?}");
+        assert!(!names[2].ends_with(".eml"), "{names:?}");
+    }
 }
