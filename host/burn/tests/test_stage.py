@@ -135,6 +135,20 @@ class DiscTextTest(unittest.TestCase):
                 "mail FR\u041eM: x"]            # a Cyrillic O in FROM
         self.assertEqual(stage.escape_content(same), same)
 
+    def test_brn10_every_other_cf_and_cc_character_is_ignored_too(self):
+        sep = "=========="
+        lines = [
+            f"\ufff9{sep}", f"{sep}\ufffa", f"\ufffb{sep}", f"\x1c{sep}", f"\x00{sep}", f"{sep}\x1f", f"\x7f{sep}",
+            "=\x00=\x1c=\ufff9=======",           # sprinkled inside
+            "mail FROM\x00:", "m\x1cail FROM: x", "\ufff9mail FROM: x", "mail\tFROM: x", "mail\x0bFROM: x",
+            "mail \x00 FROM: x",                    # control between the spaces
+        ]
+        self.assertEqual(stage.escape_content(lines), [" " + ln for ln in lines])
+        # ignoring them never turns a non-block into a block: a control is not whitespace, so "mail" + NUL +
+        # "FROM" is "mailFROM" (no match), and nine = signs plus a NUL are still nine
+        same = ["mail\x00FROM: x", "=========\x00", "= =========", "mail FROM x:"]
+        self.assertEqual(stage.escape_content(same), same)
+
     def test_brn10_line_separators_are_line_breaks(self):
         for sepchar in ("\u2028", "\u2029", "\u0085", "\r", "\n", "\r\n"):
             self.assertEqual(stage.crlf(f"a{sepchar}b"), ["a", "b"], repr(sepchar))
@@ -190,6 +204,7 @@ class SanitizeTest(unittest.TestCase):
         self.assertEqual(stage.sanitize('a/b\\c:d*e?f"g<h>i|j'), "abcdefghij")
         self.assertEqual(stage.sanitize("x\x00y\x1fz\x7f"), "xyz")
         self.assertEqual(stage.sanitize("\u202eevil\u200f"), "evil")  # bidi overrides are format chars
+        self.assertEqual(stage.sanitize("a\u2028b\u2029c"), "abc")  # Zl and Zp
         self.assertEqual(stage.sanitize("  .נועה כהן.. "), "נועה כהן")
         self.assertEqual(stage.sanitize("..."), "")
 

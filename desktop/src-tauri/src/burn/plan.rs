@@ -163,7 +163,7 @@ fn is_private_or_nonchar(c: char) -> bool {
 pub fn sanitize(name: &str) -> String {
     let kept: String = name
         .chars()
-        .filter(|&c| !"/\\:*?\"<>|;".contains(c) && !c.is_control() && !is_format(c) && !is_private_or_nonchar(c))
+        .filter(|&c| !"/\\:*?\"<>|;\u{2028}\u{2029}".contains(c) && !c.is_control() && !is_format(c) && !is_private_or_nonchar(c))
         .collect();
     kept.trim_matches([' ', '.']).to_string()
 }
@@ -530,6 +530,7 @@ mod tests {
         assert_eq!(sanitize("  .נועה כהן.. "), "נועה כהן");
         assert_eq!(sanitize("a\u{e000}b\u{fffe}c"), "abc");
         assert_eq!(sanitize("..."), "");
+        assert_eq!(sanitize("a\u{2028}b\u{2029}c\u{85}d"), "abcd"); // Zl, Zp (and NEL, a control)
     }
 
     #[test]
