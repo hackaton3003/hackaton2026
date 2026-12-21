@@ -32,16 +32,17 @@ def expected(demo_dir) -> dict[str, dict]:
 
 
 SMALL_IDS = 24  # the skill's own cases, 000-023: every mail kind, without the 68 extra STY/INJ/area mails
+SMALL_SKIP = {"013", "016", "023"}  # attachment mails: each spawns extraction workers (~0.1 s), D115
 
 
 @pytest.fixture(scope="session")
 def small_demo(demo_dir, tmp_path_factory) -> Path:
-    """config/ and the eml files 000-023 of the demo box: for pipeline tests that don't need every fixture
-    (each full run over 92 mails costs ~0.7 s; Gate 1 still runs them all)."""
+    """config/ and the eml files 000-023 of the demo box but the attachment mails: for pipeline tests that don't
+    need every fixture (each full run over 92 mails costs ~0.7 s; Gate 1 still runs them all)."""
     out = tmp_path_factory.mktemp("small_demo")
     shutil.copytree(demo_dir / "config", out / "config")
     (out / "eml").mkdir()
     for f in sorted((demo_dir / "eml").glob("*.eml")):
-        if f.stem[:3].isdigit() and int(f.stem[:3]) < SMALL_IDS:
+        if f.stem[:3].isdigit() and int(f.stem[:3]) < SMALL_IDS and f.stem[:3] not in SMALL_SKIP:
             shutil.copy2(f, out / "eml" / f.name)
     return out

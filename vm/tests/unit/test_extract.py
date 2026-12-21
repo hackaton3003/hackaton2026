@@ -91,6 +91,14 @@ def test_crash_is_error(monkeypatch, tmp_path):
     assert ex.run_worker("text", b"x") == ("error", "")
 
 
+def test_worker_json_that_isnt_an_object_is_error(monkeypatch, tmp_path):
+    """Security LOW (D116): run_worker never raises, whatever JSON a compromised worker prints."""
+    bad = tmp_path / "bad.py"
+    bad.write_text("print('[]')\n")
+    monkeypatch.setattr(ex, "WORKER", bad)
+    assert ex.run_worker("text", b"x") == ("error", "")
+
+
 def test_worker_cannot_write_files(monkeypatch, tmp_path):
     w = tmp_path / "w.py"
     target = tmp_path / "out.txt"
