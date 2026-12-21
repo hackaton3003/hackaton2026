@@ -13,6 +13,7 @@ export const incidentHe = {
   open: "פתיחה",
   openMail: "פתיחת המייל",
   noSummary: "אין סיכום",
+  hiddenMails: (n: number) => (n === 1 ? "ועוד מייל אחד ישן יותר" : `ועוד ${n} מיילים ישנים יותר`),
   loadFailed: "לא ניתן לטעון את האירועים",
   explain: "כמה אנשים דיווחו על סכנה באותו אזור בתוך זמן קצר.",
 } as const;

@@ -15,6 +15,9 @@ export interface IncidentMail {
   received_at: string;
   threat: number;
   summary_he: string | null;
+  /** The mail has an `important` row (the Important view lists it). */
+  important: boolean;
+  /** Its `important` row is handled (IMP-6); false for a mail that is not important. */
   handled: boolean;
 }
 
@@ -27,8 +30,10 @@ export interface Incident {
   max_threat: number;
   person_count: number;
   people: IncidentPerson[];
-  /** Oldest first. */
+  /** Oldest first; at most the newest 50. */
   mails: IncidentMail[];
-  /** Every member mail is handled (IMP-6). */
+  /** How many older member mails are not in `mails`. */
+  hidden_mails: number;
+  /** Every important member mail is handled (IMP-6). */
   all_handled: boolean;
 }
