@@ -1,7 +1,21 @@
 # Track A status (flow 1 pipeline + flow 2 rules/analyze/host)
 
-**As of 2026-12-21 13:55.** Update this file at the end of each session; replace it, don't append.
+**As of 2026-12-21 ~14:20.** Update this file at the end of each session; replace it, don't append.
 Worktrees: flow 1 = `~/Desktop/hackathon/hackaton2026` (`track-a-runout`), flow 2 = `~/Desktop/hackathon/hackaton2026-flow2` (`track-a-host-setup`).
+
+## PRs (flow 1, pushed ~14:20; stacked, merge in order)
+| PR | Branch @ tip | Base |
+|---|---|---|
+| #9 forensics | `track-a-forensics` @ 5644c6e | main |
+| #10 extract | `track-a-extract` @ 789c79d | forensics |
+| #11 fetch | `track-a-fetch` @ e08160f | extract |
+| #12 runout | `track-a-runout` (rebuilt: fetch + merge of flow 2's `track-a-analyze` @ 300f718 + runout commits; old tips in `backup/track-a-*-pre-push`) | fetch |
+#12 shows flow 2's rules/analyze commits until their PRs merge first.
+
+## New since main 92b063e (PO decisions 2b6fadf, bfea248), not built yet
+- **INJ-1..4 (PRD §12.7):** `vm/rules/injection.py` `detect_injection()` (flow 2) and a fifth trigger `injection` (keyword = family id, score NULL) in `runout/writer.triggers()`; add `'injection'` to the `mail_trigger` CHECK in `runout/schema.py` **and** CONTRACT §4 in the same PR (flow 1).
+- **SCHED-7:** reachability check in `run-once.sh` before any VM, `last_attempt_at`, `last_check` (flow 2).
+- **SCHED-8:** in-VM timeouts: Gmail/OAuth requests ≤ 20 s with a 5 s connect timeout, each Ollama call ≤ 120 s (90 s today); a network failure ends the run with `GMAIL_UNREACHABLE` (fetch, flow 1) or `OLLAMA_DOWN`.
 
 ## Coordinator request (2026-12-21 ~13:30, blocks A's Gate 1)
 PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **Split:** flow 1 does fixes 1–6 (done, below); flow 2 does fix 7 (`llm.py` caps + clamp before validation) and SCHED (part 2d `track-a-host-run`).
