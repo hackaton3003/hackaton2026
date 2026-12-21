@@ -67,6 +67,9 @@ def test_body_texts_bounded_on_many_parts():
     "<div/>" * 166_000,  # D122: a non-void <x/> now opens an element
     "<style>" + "/*a*/" * 200_000 + "</style>",
     "<style>/*" + "x" * 999_000,
+    "<style>" + '"' * 999_000,  # D123: CSS string scan
+    "<style>" + '"a\n' * 330_000,
+    '<style>"' + "\\" * 999_000,
 ])
 def test_hostile_style_blocks_are_linear(html):
     """D119: no hostile 1 MB shape is super-linear (the style pass, the rule split, the zero/space patterns).

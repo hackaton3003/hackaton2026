@@ -513,12 +513,21 @@ def test_style_parsing_follows_the_browser(html, hidden):
     assert _hidden_selectors(html)[0] == hidden
 
 
-def test_self_closing_non_void_element_stays_open():
-    """D122: a browser ignores the slash on <div/>, so a hidden one hides what follows; void <br/> and <img/>
-    are unchanged."""
-    from forensics.htmltext import hidden_text, html_to_text
+def test_self_closing_tags_split_both_passes_alike():
+    """D123: <style/> and <script/> open raw text in both passes; other <x/> stay no-ops, so <svg/> and <head/>
+    never swallow the rest of the mail (code review of D122). `<div style=display:none/>` is the AN-8 list's."""
+    from forensics.htmltext import html_texts
 
-    assert html_to_text('<div style="display:none"/>SECRET') == ""
-    assert hidden_text('<div style="display:none"/>SECRET') == "SECRET"
-    assert html_to_text("<style/>.a{x}") == ""
-    assert html_to_text("<p>a<br/>b</p>c<img/>d") == "a\nb\ncd"
+    assert html_texts("<style/>.x{display:none}</style><p class=x>IGNORE</p>") == ("", "IGNORE")
+    assert html_texts("<p>Hi</p><svg/><p>I will hurt you tomorrow</p>") == ("Hi\n\nI will hurt you tomorrow", "")
+    assert html_texts("<html><head/><body><p>I will hurt you</p></body></html>") == ("I will hurt you", "")
+    assert html_texts("<script/><style>.x{display:none}</style></script><p class=x>VIS</p>") == ("VIS", "")
+    assert html_texts("<p>a<br/>b</p>c<img/>d") == ("a\nb\ncd", "")
+
+
+@pytest.mark.parametrize("css", ['.q{font-family:"/*"}', ".q{content:'a\\'/*'}", '.q{content:"<!--"}'])
+def test_comment_markers_inside_css_strings_are_text(css):
+    """D123: a `/*` inside a CSS string starts no comment, so a later hiding rule still counts."""
+    from forensics.htmltext import _hidden_selectors
+
+    assert _hidden_selectors(f"<style>{css}.x{{display:none}}</style>")[0] == {"x"}

@@ -45,6 +45,10 @@ _WHITE_COLOR = re.compile(rf"(?:^|;)\s*color\s*:\s*{_WHITE}", re.I)
 _BG = re.compile(r"background(?:-color)?\s*:\s*([^;]+)", re.I)
 _WHITE_ONLY = re.compile(rf"^\s*{_WHITE}\s*(?:!important\s*)?$", re.I)
 _STYLE_TAG = re.compile(r"<style", re.I)
+_RAW_SLASH = {"script", "style"}  # `<x/>` that both passes treat as a start tag with raw text after it
+# CSS strings are kept whole (a `/*` inside one is no comment); comments (an unclosed one runs to the block's
+# end) and CDO/CDC become a space. Every alternative always matches once started, so the scan is linear.
+_CSS_TOKEN = re.compile(r""""(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|/\*.*?(?:\*/|\Z)|<!--|-->""", re.S)
 _BRACES = re.compile(r"([{}])")
 MAX_SELECTOR = 500
 MAX_RULE_BODY = 2000
@@ -84,9 +88,9 @@ class _StyleText(HTMLParser):
             self.block = []
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() == "style":
+        if tag.lower() in _RAW_SLASH:  # as _Text does: <script/> text is never CSS
             self.handle_starttag(tag, attrs)
-            self.set_cdata_mode("style")
+            self.set_cdata_mode(tag.lower())
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "style":
@@ -105,19 +109,8 @@ class _StyleText(HTMLParser):
 
 
 def _strip_css_comments(css: str) -> str:
-    """Drop /* ... */ (an unclosed one runs to the block's end, as in CSS) and the CDO/CDC tokens. Linear."""
-    out: list[str] = []
-    i = 0
-    while (j := css.find("/*", i)) >= 0:
-        out.append(css[i:j])
-        out.append(" ")
-        k = css.find("*/", j + 2)
-        if k < 0:
-            i = len(css)
-            break
-        i = k + 2
-    out.append(css[i:])
-    return "".join(out).replace("<!--", " ").replace("-->", " ")
+    """Drop /* ... */ comments and the CDO/CDC tokens, keeping CSS strings as they are (D123). Linear."""
+    return _CSS_TOKEN.sub(lambda m: m.group() if m.group()[0] in "\"'" else " ", css)
 
 
 def _style_text(html: str) -> str:
@@ -235,12 +228,12 @@ class _Text(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
-        if tag not in _VOID:
-            # A browser ignores the slash on a non-void element: `<div style="display:none"/>` stays open and
-            # hides what follows, and `<style/>`/`<script/>` make the rest raw text (security review of D120; D122).
+        if tag in _RAW_SLASH:
+            # `<style/>`/`<script/>`: a browser ignores the slash and reads raw text up to the end tag; both passes
+            # (_StyleText too) do the same, so they split the mail alike. Other `<x/>` stay no-ops here: honouring
+            # the slash on svg/math (foreign content) and implying </head> need more than this (D123).
             self.handle_starttag(tag, attrs)
-            if tag in ("script", "style"):
-                self.set_cdata_mode(tag)
+            self.set_cdata_mode(tag)
             return
         if tag in _BLOCK and not self.n_suppress:
             self.out.append("\n")
