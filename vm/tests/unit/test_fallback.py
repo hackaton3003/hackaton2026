@@ -70,3 +70,8 @@ def test_a_bytes_codec_charset_doesnt_stop_later_parts():
                  ("text/plain; charset=punycode", "7bit", b"x" * 1000), ("text/plain", "7bit", b"BOMB threat here")])
     v = fallback_texts(raw).visible
     assert "hello first" in v and "BOMB threat here" in v
+
+
+def test_base64_tail_is_kept():
+    raw = _mail([("text/plain", "base64", base64.encodebytes(b"bomb at the gate"))])
+    assert fallback_texts(raw).visible == "bomb at the gate"

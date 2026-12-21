@@ -8,8 +8,8 @@ with EPERM:
 - opening anything (open, openat, openat2, creat, open_by_handle_at): no token, no /proc/<ppid>/mem, no /out;
 - network (socket, socketpair, connect, bind, listen, accept, sendto, sendmsg, sendmmsg);
 - new programs, processes and threads (execve, execveat, clone, clone3, fork, vfork; RLIMIT_NPROC 0 as well);
-- other processes (ptrace, process_vm_readv/writev, kill, tkill, tgkill, rt_(tg)sigqueueinfo, pidfd_*,
-  prlimit64, setpriority, ioprio_set, sched_set*, migrate/move_pages, process_madvise/mrelease, kcmp);
+- other processes (fcntl F_SETOWN/F_SETSIG/F_SETOWN_EX, ptrace, process_vm_readv/writev, kill, tkill, tgkill,
+  rt_(tg)sigqueueinfo, pidfd_*, prlimit64, setpriority, ioprio_set, sched_set*, migrate/move_pages, process_madvise/mrelease, kcmp);
 - path changes (unlink, rename, link, symlink, mkdir, rmdir, mknod, truncate, chmod, chown, utime*, xattr
   writes and their *at forms), the new mount API (open_tree, fsopen...), memfd_create/memfd_secret;
 - io_uring (it would bypass the filter), namespaces, bpf, perf, keyrings, userfaultfd.
@@ -69,7 +69,13 @@ DENY_X86_64 = {
     "setxattr": 188, "lsetxattr": 189, "fsetxattr": 190, "removexattr": 197, "lremovexattr": 198,
     "fremovexattr": 199, "open_tree": 428, "move_mount": 429, "fsopen": 430, "fsconfig": 431, "fsmount": 432,
     "fspick": 433, "mount_setattr": 442, "memfd_create": 319, "memfd_secret": 447,
+    "setxattrat": 463, "removexattrat": 466, "file_setattr": 469,
 }
+# fcntl commands that make the kernel signal another process when the pipe is read (re-check M1): F_SETOWN,
+# F_SETSIG, F_SETOWN_EX. Other fcntl commands (F_GETFL, F_SETFD...) stay allowed.
+NR_FCNTL = 72
+DENY_FCNTL_CMDS = (8, 10, 15)
+_OFF_ARG1 = 24  # struct seccomp_data: args[1], low 32 bits (little endian)
 
 
 class _SockFilter(ctypes.Structure):
@@ -90,7 +96,12 @@ def program(deny: dict[str, int] = DENY_X86_64) -> list[tuple[int, int, int, int
         (_LD_W_ABS, 0, 0, _OFF_NR),
     ]
     checks = [X32_SYSCALL_BIT, *nrs]
-    deny_at = len(head) + len(checks) + 1  # after the checks and the allow
+    # layout: head, checks, fcntl test (1), allow, fcntl block (load arg1, one jeq per cmd, allow), deny
+    n_cmds = len(DENY_FCNTL_CMDS)
+    fcntl_at = len(head) + len(checks)
+    allow_at = fcntl_at + 1
+    block_at = allow_at + 1
+    deny_at = block_at + 1 + n_cmds + 1
     body = []
     for i, nr in enumerate(checks):
         at = len(head) + i
@@ -98,7 +109,14 @@ def program(deny: dict[str, int] = DENY_X86_64) -> list[tuple[int, int, int, int
         if jt > 255:
             raise ValueError("deny list too long for one BPF jump")
         body.append((_JGE_K if nr == X32_SYSCALL_BIT else _JEQ_K, jt, 0, nr))
-    return [*head, *body, (_RET_K, 0, 0, SECCOMP_RET_ALLOW), (_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM)]
+    body.append((_JEQ_K, block_at - (fcntl_at + 1), 0, NR_FCNTL))
+    body.append((_RET_K, 0, 0, SECCOMP_RET_ALLOW))
+    body.append((_LD_W_ABS, 0, 0, _OFF_ARG1))
+    for i, cmd in enumerate(DENY_FCNTL_CMDS):
+        at = block_at + 1 + i
+        body.append((_JEQ_K, deny_at - (at + 1), 0, cmd))
+    body.append((_RET_K, 0, 0, SECCOMP_RET_ALLOW))
+    return [*head, *body, (_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM)]
 
 
 def lock_down() -> None:

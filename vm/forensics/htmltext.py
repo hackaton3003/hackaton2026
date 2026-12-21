@@ -5,7 +5,8 @@ zero font-size/opacity/height/width, off-screen positioning, white text not on a
 ids that a <style> block hides. Keeps line breaks at block elements. Never fetches anything.
 
 Hostile-input bounds: input capped at MAX_HTML chars, every tag/text step O(1) amortized (suppression and
-dark-background are counters; end-tag and implied-close searches look at most SEARCH deep). The open-element stack
+dark-background are counters; implied-close searches look at most SEARCH deep, and an end tag deeper than that
+is found through a per-tag open count, the scan paid for by the elements it pops). The open-element stack
 has no cap below what MAX_HTML chars can open (a tag takes at least 3 chars), so every element is classified and
 matched to its end tag: no depth trick shows hidden text or hides visible text (PR #12 item 5, D75).
 """
@@ -85,13 +86,15 @@ class _Text(HTMLParser):
         self.n_suppress = 0
         self.n_dark = 0
         self.n_skip = 0  # open script/style/head/... elements: not "hidden text" for INJ-1
+        self.open_count: dict[str, int] = {}  # open elements per tag: an end tag deeper than SEARCH still matches
         self.hidden: list[str] = []  # text a reader can't see (hidden by style/attribute), capped at MAX_HIDDEN
         self.n_hidden = 0
         self.hidden_classes = hidden_classes
         self.hidden_ids = hidden_ids
 
     def _pop_to(self, i: int) -> None:
-        for _, s, d, k in self.stack[i:]:
+        for t, s, d, k in self.stack[i:]:
+            self.open_count[t] -= 1
             self.n_suppress -= s
             self.n_dark -= d
             self.n_skip -= k
@@ -146,6 +149,7 @@ class _Text(HTMLParser):
         hidden, dark = self._classify(tag, attrs)
         skip = tag in _SKIP
         self.stack.append((tag, hidden, dark, skip))
+        self.open_count[tag] = self.open_count.get(tag, 0) + 1
         self.n_suppress += hidden
         self.n_dark += dark
         self.n_skip += skip
@@ -157,6 +161,10 @@ class _Text(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
         i = self._find({tag})
+        if i is None and self.open_count.get(tag):
+            # open deeper than SEARCH (e.g. under 70 unclosed <span>s), as a browser closes it: scan down to it.
+            # Everything above it is popped, so the scan is paid for by the elements it removes (linear overall).
+            i = next(j for j in range(len(self.stack) - 1, -1, -1) if self.stack[j][0] == tag)
         if i is not None:
             self._pop_to(i)
         if tag in _BLOCK and not self.n_suppress:

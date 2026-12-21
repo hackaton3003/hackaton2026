@@ -329,7 +329,7 @@ def test_defer_false_marks_not_read_instead_of_raising(monkeypatch):
 # ---------------------------------------------------------------- sandbox (PR #12 item 3, security L7)
 
 _PROBE = """
-import json, os, resource, socket, sys
+import fcntl, json, os, resource, socket, sys
 sys.path[:0] = [sys.argv[1]]
 from extract.sandbox import lock_down
 sys.stdin.buffer.read()
@@ -353,6 +353,7 @@ probe("renice_parent", lambda: os.setpriority(os.PRIO_PROCESS, os.getppid(), 19)
 probe("utime", lambda: os.utime(sys.argv[3]))
 probe("setxattr", lambda: os.setxattr(sys.argv[3], "user.x", b"1"))
 probe("memfd", lambda: os.memfd_create("x"))
+probe("signal_parent_on_read", lambda: fcntl.fcntl(1, fcntl.F_SETOWN, os.getppid()))
 sys.stdout.write(json.dumps(res))
 """
 

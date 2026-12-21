@@ -44,8 +44,10 @@ def _decode(data: bytes, cte: bytes, charset: bytes | None) -> str:
     cte = cte.lower()
     try:
         if cte == b"base64":
-            clean = _B64_JUNK.sub(b"", data)
-            data = binascii.a2b_base64(clean[: len(clean) // 4 * 4])
+            clean = _B64_JUNK.sub(b"", data)  # padding "=" is dropped too, then put back
+            if len(clean) % 4 == 1:
+                clean = clean[:-1]  # one stray char can't be a quantum
+            data = binascii.a2b_base64(clean + b"=" * (-len(clean) % 4))
         elif cte == b"quoted-printable":
             data = quopri.decodestring(data)
     except (binascii.Error, ValueError):

@@ -27,10 +27,11 @@ the stack has merge commits; PR #12 is the only open track A PR).
 | SCHED-7 | host side, on `track-a-host-run` 25b761f | D109 (that branch) |
 
 Reviews of this round: `/code-review high` (9) + `mail-security-reviewer` (1 H, 4 M, 5 L) on 41452ef..324471a,
-fixed in 9f87388 (D75–D79).
+fixed in 9f87388 (D75–D79); the security re-check of 9f87388 (2 M, 5 L) fixed in D80. Both re-check MEDIUMs
+(fcntl signal to the parent, INJ missing a field's tail) are closed.
 
 ## Checks (system `/usr/bin/python3`, from `vm/`)
-- `tests/unit`: 553 passed, 3 skipped, ~8 s on the old 24-mail box and ~9 s on the 92-mail box
+- `tests/unit`: 561 passed, 3 skipped, ~8 s on the old 24-mail box and ~9 s on the 92-mail box
   (`DEMO_DIR=<dir from fixtures/generate_demo.py>`); `tests/eval`: 30 passed, ~6 s. ruff clean. IN-2 grep clean.
 - `host/tests` (flow2 worktree, from the repo root): 103 passed, ~8 s; `bash -n host/run-once.sh` ok.
 - Note: the local `fixtures/demo` is the old 24-mail box. Regenerate it with
@@ -40,7 +41,7 @@ fixed in 9f87388 (D75–D79).
 - `track-a-host-setup` / `track-a-host-run` (setup-host, firewall, run-once, SCHED, SCHED-7) are not pushed and
   have no PR yet. Their open review items are in `vm/docs/STATUS-flow2.md` on that branch.
 - Sandbox is a deny list (D77); an allow list needs each parser's syscalls measured on the demo PC.
-- INJ scans the first 200k chars of each field (D76 residual). Sniff: one 5 s worker run per mail; a libmagic-slow
+- Sniff: one 5 s worker run per mail; a libmagic-slow
   attachment makes its siblings use the signature table.
 - Earlier, unchanged: transient Ollama failures → `failed` for good (MED, needs the PO); re-analysis after an error
   run; L6 carried-over ids have no attempt cap; L8 apt packages not version-pinned.

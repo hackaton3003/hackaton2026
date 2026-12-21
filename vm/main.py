@@ -218,7 +218,7 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             text = "\n".join([attribution.subject, rules_body, att_text])
             kw_hits = match_keywords(text, keywords)
             area_hits = match_areas(text, areas)
-            names = " ".join(dict.fromkeys(n for n in (attribution.display_name_hint, bt.from_name) if n))
+            names = "\n".join(dict.fromkeys(n for n in (attribution.display_name_hint, bt.from_name) if n))
             inj_hits = detect_injection(attribution.subject, names, rules_body, bt.hidden, bt.raw,
                                         att_text)  # INJ-1, code only
             visible = bt.visible or attribution.body_text

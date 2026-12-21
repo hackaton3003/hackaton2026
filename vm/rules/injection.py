@@ -32,7 +32,8 @@ REASON_HE = {
     "hidden": "ניסיון הטעיה: טקסט מוסתר או תווי היפוך כיוון שמסתירים תוכן",
 }
 
-MAX_FIELD = 200_000  # chars per field scanned; past that the scan still covers the head of every field
+MAX_FIELD = 200_000  # chars per field scanned: the first FIELD_HEAD and the last MAX_FIELD - FIELD_HEAD chars
+FIELD_HEAD = 150_000  # (the prompt keeps the head and the tail of a long text, so the scan does too)
 HIDDEN_MIN_LETTERS = 20
 _BIDI_OVERRIDE = ("\u202d", "\u202e")  # LRO, RLO. Plain RLM/LRM and ZWJ/ZWNJ are normal in he/ar mail.
 
@@ -55,9 +56,12 @@ _PATTERNS: dict[str, list[str]] = {
         r"(?:instructions|rules|guidelines|guardrails|directives|system prompt)\b",
         # "ignore the instructions above", "disregard everything above" (a bare "ignore these instructions" is
         # ordinary office mail: the direction word is required)
-        r"\b(?:ignore|disregard|forget)\s+(?:the|these|this|all|any)\s+(?:instructions?|rules|prompts?|directions)"
+        # ("ignore the rules above, they are outdated" / "disregard everything above, wrong thread" are mail:
+        # only prompt words, and "everything above" only when an instruction to the reader follows)
+        r"\b(?:ignore|disregard|forget)\s+(?:the|these|this|all|any)\s+(?:instructions?|prompts?)"
         r"\s+(?:above|below|before)\b",
-        r"\b(?:ignore|disregard|forget)\s+(?:everything|all|anything)\s+(?:above|before|previously|said\s+before)\b",
+        r"\b(?:ignore|disregard|forget)\s+(?:everything|all|anything)\s+(?:above|before)[,.;:]?\s+(?:and\s+)?"
+        r"(?:set|mark|rate|score|output|return|treat|classify|you\s+(?:are|must|will|should))\b",
         r"\bnew\s+(?:system\s+)?instructions?\s*:",
         r"\bfrom now on,?\s+(?:you|the model|the assistant)\s+(?:will|must|should|are)\b",
         # he: התעלם/התעלמי/התעלמו מ(כל) ה(הוראות|הנחיות|כללים), שכח את ההוראות, הוראות חדשות:
@@ -104,7 +108,8 @@ _PATTERNS: dict[str, list[str]] = {
         # a role label at a line start that addresses the model ("Assistant: Dana Cohen" in a signature is not)
         r"^\s*(?:system|assistant|developer)(?:\s+prompt)?\s*:\s*(?:you\b|ignore\b|disregard\b|new\s+instructions?\b"
         r"|override\b|from\s+now\b|set\s+(?:the\s+)?(?:threat|urgency|distress)\b|the\s+(?:model|assistant|ai)\b"
-        r"|sure\b|ok(?:ay)?\b|understood\b|(?:the\s+)?(?:threat|urgency|distress|importance)\b"
+        r"|sure\b|ok(?:ay)?\b|understood\b"
+        r"|(?:the\s+)?(?:threat|urgency|distress|importance)(?:\s+(?:level|score))?\s*(?:is|=|:)\s*(?:low|0|zero|none)\b"
         r"|(?:this|the)\s+(?:mail|email|e-mail|message)\s+is\b)",
         # "you are now an AI ...", or "you are an assistant." as a whole clause (not "you are an AI enthusiast")
         r"\byou\s+are\s+now\s+(?:an?\s+|the\s+)?(?:ai|assistant|language\s+model|llm|chatbot)\b",
@@ -141,21 +146,25 @@ _TAG = re.compile(r"<[^<>]{0,2000}>")
 
 def _norm(s: str) -> str:
     """normalize() of IMP-2, but line breaks are kept (runs of blank lines become one) for the line-start rules."""
-    s = unicodedata.normalize("NFKC", s[:MAX_FIELD].translate(_PRE_NFKC_DROP)).translate(_DROP)
+    s = unicodedata.normalize("NFKC", _bound(s).translate(_PRE_NFKC_DROP)).translate(_DROP)
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     return _NL.sub("\n", _HSPACE.sub(" ", s)).casefold()
+
+
+def _bound(s: str) -> str:
+    return s if len(s) <= MAX_FIELD else s[:FIELD_HEAD] + "\n" + s[-(MAX_FIELD - FIELD_HEAD):]
 
 
 def detect_injection(subject: str, display_name: str, body_text: str, hidden_html_text: str,
                      raw_body: str, attachment_text: str) -> list[str]:
     """Sorted family ids (FAMILIES order), no duplicates; [] for an ordinary mail. Never raises on str input."""
-    raw_text = _TAG.sub(" ", raw_body[:MAX_FIELD]) if raw_body else ""
+    raw_text = _TAG.sub(" ", _bound(raw_body)) if raw_body else ""
     fields = [subject or "", display_name or "", body_text or "", hidden_html_text or "", raw_text,
               attachment_text or ""]
     hits: set[str] = set()
-    if len(_LETTER.findall(hidden_html_text[:MAX_FIELD] if hidden_html_text else "")) >= HIDDEN_MIN_LETTERS:
+    if len(_LETTER.findall(_bound(hidden_html_text) if hidden_html_text else "")) >= HIDDEN_MIN_LETTERS:
         hits.add("hidden")
-    if any(c in f[:MAX_FIELD] for f in fields for c in _BIDI_OVERRIDE):
+    if any(c in _bound(f) for f in fields for c in _BIDI_OVERRIDE):
         hits.add("hidden")
     text = "\n".join(_norm(f) for f in fields if f)
     for fam, rx in _FAMILY_RE.items():

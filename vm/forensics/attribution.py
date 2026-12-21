@@ -180,9 +180,15 @@ def headers_text(raw: bytes) -> str:
 # ---------------------------------------------------------------- body helpers
 
 
+_SLOW_ENCODED_WORD = re.compile(rb"=\?(?:x-)?(?:punycode|idna)\?", re.I)
+
+
 def parse_message(raw: bytes) -> tuple[Message, bool]:
     """(message, fully parsed). A MIME structure too deep for the stdlib parser (RecursionError) falls back to
-    headers only, with the raw body as one text payload, so the mail is still stored and matched."""
+    headers only, with the raw body as one text payload, so the mail is still stored and matched. Encoded-words
+    in punycode/idna (quadratic to decode) are read as utf-8 instead. The stored raw eml is not changed."""
+    if _SLOW_ENCODED_WORD.search(raw):
+        raw = _SLOW_ENCODED_WORD.sub(b"=?utf-8?", raw)
     try:
         return message_from_bytes(raw, policy=policy.default), True
     except RecursionError:

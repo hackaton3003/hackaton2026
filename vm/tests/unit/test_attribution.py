@@ -436,3 +436,21 @@ def test_punycode_charset_is_not_decoded_with_punycode():
     body_texts(raw)
     attribute(raw)
     assert time.monotonic() - t < 2
+
+
+def test_end_tag_deeper_than_the_search_window_still_closes_its_element():
+    """Re-check LOW: 70 unclosed spans inside a hidden div; </div> closes it as a browser does."""
+    from forensics.htmltext import html_texts
+
+    v, _ = html_texts("<div style='display:none'>x" + "<span>" * 70 + "</div><p>bomb at gate</p>")
+    assert "bomb at gate" in v
+
+
+def test_punycode_encoded_word_in_a_header_is_fast():
+    import time
+
+    raw = (b"From: =?punycode?q?" + b"a" * 200_000 + b"?= <a@b.example>\r\nSubject: s\r\n\r\nbody\r\n")
+    t = time.monotonic()
+    attribute(raw)
+    body_texts(raw)
+    assert time.monotonic() - t < 2
