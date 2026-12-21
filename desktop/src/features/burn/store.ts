@@ -26,6 +26,8 @@ export interface BurnState {
   phase: BurnPhase | null;
   percent: number;
   result: BurnDoneEvent | null;
+  /** The start was "verify again" (the disc is already written). */
+  verify_only: boolean;
   /** The start came from the progress panel (Retry, verify again): it stays on the panel, not the form. */
   retrying: boolean;
   /** Counts finished burns, so lists reload once per burn. */
@@ -34,7 +36,7 @@ export interface BurnState {
 
 const IDLE: Omit<BurnState, "finished"> = {
   status: "idle", email: null, week_start: null, label: "", confirm_reburn: false, reburn_n: 0, error: null,
-  started: null, phase: null, percent: 0, result: null, retrying: false,
+  started: null, phase: null, percent: 0, result: null, retrying: false, verify_only: false,
 };
 
 let state: BurnState = { ...IDLE, finished: 0 };
@@ -81,7 +83,7 @@ export const burnStore = {
     const gen = ++generation;
     const current = () => gen === generation && state.email === email && state.week_start === week_start;
     // Verifying again: staging, ISO and burn are behind us, so they show as done from the start.
-    set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn, retrying, ...(verifyOnly ? { phase: "verify" as const } : {}) });
+    set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn, retrying, verify_only: verifyOnly, ...(verifyOnly ? { phase: "verify" as const } : {}) });
     try {
       const s = await burnApi.startBurn(email, week_start, label, confirm_reburn, verifyOnly);
       if (current()) set({ started: s, status: state.status === "starting" ? "running" : state.status });
@@ -91,6 +93,14 @@ export const burnStore = {
       const n = reburnCount(err);
       if (n !== null && !confirm_reburn) set({ status: "confirm", reburn_n: n });
       else set({ status: "refused", error: err });
+    }
+  },
+  /** `start_burn` has not answered for a long time: give up waiting and go back to the form. Anything the
+   * backend still does is reported by its events, which a new start() then takes again. */
+  abandon() {
+    if (state.status === "starting") {
+      generation++;
+      set({ ...IDLE });
     }
   },
   /** Back to idle: the operator closed the result, or said no to the re-burn question. */
