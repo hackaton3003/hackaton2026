@@ -35,12 +35,15 @@ const PHASES: [&str; 4] = ["staging", "iso", "burn", "verify"];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProgressEvent {
+    /// The plan this event belongs to (CONTRACT §7): `BurnStarted.plan_id`.
+    pub plan_id: String,
     pub phase: String,
     pub percent: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DoneEvent {
+    pub plan_id: String,
     pub ok: bool,
     pub disc_id: Option<i64>,
     pub error: Option<String>,
@@ -114,9 +117,13 @@ pub fn spawn(script: &Path, plan: &Path, data: &Path) -> std::io::Result<Child> 
 
 /// Reads the child's stdout to the end, relaying progress, and returns how it ended. Only a
 /// `RESULT ok <sha>` followed by exit status 0 is a success; a missing RESULT is `no_result`.
-/// `on_exit` runs right after the child is reaped, before the caller does anything slow: from then on
-/// its process group id may be reused, so nobody may signal it any more.
-pub fn pump(mut child: Child, mut on_progress: impl FnMut(&str, u8), on_exit: impl FnOnce()) -> Outcome {
+/// `reap` collects the exit status. From the moment a child is reaped its process group id may be
+/// reused, so whoever reaps must also stop `cancel` from signalling it, in one step (see `reap_clearing`).
+pub fn pump(
+    mut child: Child,
+    mut on_progress: impl FnMut(&str, u8),
+    reap: impl FnOnce(&mut Child) -> std::io::Result<std::process::ExitStatus>,
+) -> Outcome {
     if let Some(err) = child.stderr.take() {
         // Tool output (xorriso, growisofs) goes to the log only; it can hold file names.
         std::thread::spawn(move || {
@@ -142,12 +149,30 @@ pub fn pump(mut child: Child, mut on_progress: impl FnMut(&str, u8), on_exit: im
             buf.clear();
         }
     }
-    let status = child.wait();
-    on_exit();
+    let status = reap(&mut child);
     match (result, status) {
         (Some(Outcome::Ok(sha)), Ok(s)) if s.success() => Outcome::Ok(sha),
         (Some(Outcome::Bad(reason)), _) => Outcome::Bad(reason),
         _ => Outcome::Bad("no_result".into()),
+    }
+}
+
+/// Waits for the child with `try_wait`, and does the reaping and the dropping of the group id under the
+/// same lock that `Burner::cancel` signals under: a cancel either signals a group that still exists, or
+/// finds no group id at all.
+fn reap_clearing(inner: &Mutex<Inner>, child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        {
+            let mut guard = lock(inner);
+            let status = child.try_wait();
+            if !matches!(status, Ok(None)) {
+                if let Some(r) = guard.running.as_mut() {
+                    r.pgid = None; // still "running" (start answers busy) while the result is recorded
+                }
+                return status.map(|s| s.expect("checked: not None"));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -290,6 +315,17 @@ impl Burner {
         Self::default()
     }
 
+    /// App start: removes the plans and work dirs of earlier runs. Nothing runs or waits for a retry yet,
+    /// but this is checked, so a late call can't delete a live burn's files.
+    pub fn clean_at_start(&self, data: &Path) {
+        let inner = lock(&self.inner);
+        if inner.running.is_none() && inner.pending.is_none() {
+            if let Ok(dir) = burn_dir(data) {
+                clean_stale(&dir, None);
+            }
+        }
+    }
+
     /// The operator asked for one disc of this person's week (spec §5.4). Returns as soon as `burn.sh`
     /// runs; progress and the result come as events.
     pub fn start(
@@ -407,18 +443,19 @@ impl Burner {
         let (env, shared) = (env.clone(), Arc::clone(&self.inner));
         let (email, week_start, label) = (email.to_string(), week_start.to_string(), label.to_string());
         let started_for_pending = started.clone();
+        let plan_id = started.plan_id.clone();
         std::thread::spawn(move || {
             let emit = Arc::clone(&env.emit);
             let outcome = pump(
                 child,
-                |phase, pct| emit(Event::Progress(ProgressEvent { phase: phase.to_string(), percent: pct })),
-                // still "running" (a new start_burn gets busy) while the result is recorded, but no
-                // longer signalable
-                || {
-                    if let Some(r) = lock(&shared).running.as_mut() {
-                        r.pgid = None;
-                    }
+                |phase, pct| {
+                    emit(Event::Progress(ProgressEvent {
+                        plan_id: plan_id.clone(),
+                        phase: phase.to_string(),
+                        percent: pct,
+                    }));
                 },
+                |c| reap_clearing(&shared, c),
             );
             let reinsert = outcome == Outcome::Bad("reinsert_disc".into());
             // Record first (BRN-8), then free the burner, then tell the UI: a retry that the UI starts
@@ -464,7 +501,12 @@ impl Burner {
                     remove_plan(&plan);
                 }
             }
-            emit(Event::Done(DoneEvent { ok: matches!(outcome, Outcome::Ok(_)) && error.is_none(), disc_id, error }));
+            emit(Event::Done(DoneEvent {
+                plan_id,
+                ok: matches!(outcome, Outcome::Ok(_)) && error.is_none(),
+                disc_id,
+                error,
+            }));
         });
         Ok(started)
     }
@@ -521,7 +563,7 @@ mod tests {
         let s = script(tmp.path(), body);
         let child = spawn(&s, Path::new("/nonexistent/plan.json"), tmp.path()).unwrap();
         let mut seen = vec![];
-        let out = pump(child, |p, n| seen.push((p.to_string(), n)), || {});
+        let out = pump(child, |p, n| seen.push((p.to_string(), n)), |c| c.wait());
         (out, seen)
     }
 
@@ -551,7 +593,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("env.txt");
         let s = script(tmp.path(), &format!("env > '{}'\necho 'RESULT bad x'", out.display()));
-        pump(spawn(&s, Path::new("/p.json"), tmp.path()).unwrap(), |_, _| {}, || {});
+        pump(spawn(&s, Path::new("/p.json"), tmp.path()).unwrap(), |_, _| {}, |c| c.wait());
         let env = std::fs::read_to_string(out).unwrap();
         let keys: HashSet<&str> = env.lines().filter_map(|l| l.split('=').next()).collect();
         // bash adds PWD, SHLVL and _ itself; nothing of the app's environment gets through
@@ -568,7 +610,7 @@ mod tests {
         let s = script(tmp.path(), "trap 'echo \"RESULT bad cancelled\"; exit 1' TERM\nsleep 30 &\nwait");
         let child = spawn(&s, Path::new("/p.json"), tmp.path()).unwrap();
         let pgid = child.id();
-        let t = std::thread::spawn(move || pump(child, |_, _| {}, || {}));
+        let t = std::thread::spawn(move || pump(child, |_, _| {}, |c| c.wait()));
         std::thread::sleep(Duration::from_millis(300));
         let started = Instant::now();
         assert!(kill_group(pgid));
@@ -630,6 +672,26 @@ mod tests {
 
     fn ok_script() -> String {
         format!("echo PROGRESS staging 0; echo PROGRESS burn 50; echo 'RESULT ok {}'", sha('e'))
+    }
+
+    #[test]
+    fn events_carry_the_plan_id_of_their_burn() {
+        let r = rig(&ok_script());
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap();
+        let mut progress = 0;
+        loop {
+            match r.events.recv_timeout(Duration::from_secs(20)).expect("no done event") {
+                Event::Progress(p) => {
+                    assert_eq!(p.plan_id, s.plan_id);
+                    progress += 1;
+                }
+                Event::Done(d) => {
+                    assert_eq!(d.plan_id, s.plan_id);
+                    break;
+                }
+            }
+        }
+        assert!(progress >= 1, "the stand-in script reports progress");
     }
 
     #[test]
@@ -878,5 +940,36 @@ mod tests {
         assert!(b.cancel().is_ok(), "no signal is sent to a stale group id");
         let e = b.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap_err();
         assert!(e.starts_with("busy"), "still busy while recording");
+    }
+
+    #[test]
+    fn reaping_drops_the_group_id_in_the_same_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = script(tmp.path(), "echo 'RESULT bad x'; exit 1");
+        let inner = Arc::new(Mutex::new(Inner::default()));
+        let child = spawn(&s, Path::new("/p.json"), tmp.path()).unwrap();
+        lock(&inner).running = Some(Running { pgid: Some(child.id()) });
+        let shared = Arc::clone(&inner);
+        let out = pump(child, |_, _| {}, move |c| reap_clearing(&shared, c));
+        assert_eq!(out, Outcome::Bad("x".into()));
+        let g = lock(&inner);
+        assert!(g.running.is_some(), "still running (busy) until the caller records the result");
+        assert_eq!(g.running.as_ref().unwrap().pgid, None, "but nothing can be signalled any more");
+    }
+
+    #[test]
+    fn app_start_removes_old_plans_unless_a_burn_is_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = burn_dir(tmp.path()).unwrap();
+        let old = dir.join("20261221T101500Z-1.json");
+        std::fs::write(&old, "{}").unwrap();
+        std::fs::create_dir(dir.join("20261221T101500Z-1.d")).unwrap();
+        let b = Burner::new();
+        lock(&b.inner).running = Some(Running { pgid: None });
+        b.clean_at_start(tmp.path());
+        assert!(old.exists(), "a live burn's files stay");
+        lock(&b.inner).running = None;
+        b.clean_at_start(tmp.path());
+        assert!(!old.exists() && !dir.join("20261221T101500Z-1.d").exists());
     }
 }

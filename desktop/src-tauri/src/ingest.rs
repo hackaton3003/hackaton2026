@@ -807,10 +807,8 @@ fn write_tx(conn: &mut Connection, d: RunData, skipped_rows: &[String]) -> rusql
         tx.execute("INSERT OR IGNORE INTO keyword_hit(mail_gmail_id, keyword) VALUES (?1, ?2)", params![mail, kw])?;
     }
     for (mail, area, alias) in d.area_hits.iter().filter(|(m, _, _)| written.contains(m)) {
-        tx.execute(
-            "INSERT OR IGNORE INTO area_hit(mail_gmail_id, area_id, alias) VALUES (?1, ?2, ?3)",
-            params![mail, area, alias],
-        )?;
+        // D: only hits on areas that exist now (a run can't plant hits for later areas).
+        crate::area::insert_hit(&tx, mail, area, alias)?;
     }
     for t in d.triggers.iter().filter(|t| written.contains(&t.mail)) {
         tx.execute(
