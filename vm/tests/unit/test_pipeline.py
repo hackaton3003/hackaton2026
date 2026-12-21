@@ -1,0 +1,327 @@
+"""Gate 1 (docs/GATES.md, track A): the whole VM pipeline over every fixture, with analyze() mocked.
+
+Also: newest first + carry-over (IN-7), mark-read only after the stored analysis (IN-2), first run (IN-4),
+GMAIL_REAUTH (IN-9), OLLAMA_DOWN, failed analyses, distress threshold (IMP-1b), DONE last (CONTRACT §2).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+from test_fetch import STATE, FakeGmail, added
+from test_schema import contract_ddl, describe
+
+import fetch.gmail
+import main
+from analyze.llm import Analysis, AnalysisFailed, OllamaUnavailable
+from fetch.source import GmailReauthError
+
+
+def fake_analysis(kind: str) -> Analysis:
+    threat = 8 if kind.startswith(("threat", "inject")) else 1
+    urgency = 8 if kind.startswith("urgency") else 2
+    distress = 7 if kind.startswith("threat") else 0
+    return Analysis(summary_he="סיכום קצר", urgency=urgency, urgency_reason_he="סיבת דחיפות", threat=threat,
+                    threat_reason_he="סיבת איום", distress=distress, distress_reason_he="סיבת מצוקה")
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch, demo_dir):
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(main, "OUT", out)
+    monkeypatch.setattr(main, "CONFIG", demo_dir / "config")
+    monkeypatch.setattr(main, "STATE", tmp_path / "state" / "state.json")
+    monkeypatch.setenv("RUN_ID", "20261221T100000Z")
+    monkeypatch.setenv("MAIL_SOURCE", "fixtures")
+    monkeypatch.setenv("FIXTURES_DIR", str(demo_dir))
+    calls: list[str] = []
+
+    def analyze(mail, ctx):
+        calls.append(mail.gmail_id)
+        return fake_analysis(mail.gmail_id.split("-", 1)[1])
+
+    monkeypatch.setattr(main, "analyze", analyze)
+    return {"out": out, "calls": calls, "tmp": tmp_path}
+
+
+def db(out: Path) -> sqlite3.Connection:
+    return sqlite3.connect(out / "run.sqlite")
+
+
+def rows(out: Path, sql: str, *args) -> list[tuple]:
+    conn = db(out)
+    try:
+        return conn.execute(sql, args).fetchall()
+    finally:
+        conn.close()
+
+
+def assert_done_last(out: Path) -> None:
+    done = out / "DONE"
+    assert done.exists() and done.stat().st_size == 0
+    newest = max(p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file() and p.name != "DONE")
+    assert done.stat().st_mtime_ns >= newest
+    assert not list(out.glob("run.sqlite-*"))  # closed: no journal/wal left behind
+
+
+# ---------------------------------------------------------------- Gate 1
+
+
+def test_gate1_all_fixtures(env, demo_dir, expected):
+    out = env["out"]
+    assert main.run() == 0
+    assert rows(out, "SELECT result, error_code, source, first_run, pending_count FROM run_info") == [
+        ("ok", None, "fixtures", 0, 0)]
+
+    # schema == CONTRACT §4 (DDL loaded from docs/CONTRACT.md)
+    conn = db(out)
+    tables = [r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE type='table'")]
+    got = describe(";\n".join(tables) + ";")
+    conn.close()
+    assert got == describe(contract_ddl())
+
+    # every fixture mail ends up in run.sqlite, analyzed, with its raw bytes kept
+    mails = {r[0]: r for r in rows(out, "SELECT gmail_id, person_email, week_start, analysis_state, raw_path,"
+                                        " style_features, original_sent_at FROM mail")}
+    stems = {p.stem for p in (demo_dir / "eml").glob("*.eml")}
+    assert set(mails) == stems == set(expected)
+    for mid, e in expected.items():
+        _, person, week, state, raw_path, style, sent = mails[mid]
+        assert (person, week) == (e["person"], e["week_start"]), mid  # PER-1/2, BRN-2: 100%
+        assert state == "analyzed"
+        assert (out / raw_path).read_bytes() == (demo_dir / "eml" / f"{mid}.eml").read_bytes()
+        assert set(json.loads(style)) >= {"char_len", "send_hour"}
+        assert sent[-6] in "+-"  # ISO with offset
+
+    # keyword hits 100% vs expected (incl. niqqud, tatweel, case)
+    kw = {r[0] for r in rows(out, "SELECT mail_gmail_id FROM keyword_hit")}
+    assert kw == {mid for mid, e in expected.items() if "keyword" in e["expected_triggers"]}
+    kw_trig = {r[0] for r in rows(out, "SELECT mail_gmail_id FROM mail_trigger WHERE type='keyword'")}
+    assert kw_trig == kw
+
+    # attachments: groups, files, relative paths
+    groups: dict[str, dict[str, int]] = {}
+    for mid, group, path, size in rows(out, "SELECT mail_gmail_id, type_group, path, size FROM attachment"):
+        groups.setdefault(mid, {}).setdefault(group, 0)
+        groups[mid][group] += 1
+        assert path.startswith(f"attachments/{mid}/") and (out / path).stat().st_size == size
+    assert groups == {mid: e["attachment_groups"] for mid, e in expected.items() if e["attachment_groups"]}
+
+    # triggers from the (mocked) scores
+    trig = rows(out, "SELECT mail_gmail_id, type, score, reason_he FROM mail_trigger WHERE type != 'keyword'")
+    threat = {m for m, t, *_ in trig if t == "threat"}
+    assert threat == {mid for mid in expected if mid.split("-", 1)[1].startswith(("threat", "inject"))}
+    assert all(score is not None and reason for _, _, score, reason in trig)
+    assert len(rows(out, "SELECT * FROM analysis")) == len(expected)
+    assert {r[0] for r in rows(out, "SELECT model FROM analysis")} == {"aya-expanse:8b"}
+
+    state = json.loads((out / "state.json").read_text())
+    assert set(state["seen_ids"]) == stems and state["pending_ids"] == []
+    assert_done_last(out)
+
+
+def test_distress_threshold_from_settings(env, tmp_path, monkeypatch, demo_dir):
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "settings.json").write_text(json.dumps({"distress_threshold": 8}))
+    monkeypatch.setattr(main, "CONFIG", cfg)
+    main.run()
+    assert rows(env["out"], "SELECT count(*) FROM mail_trigger WHERE type='distress'") == [(0,)]  # 7 < 8
+    (cfg / "settings.json").write_text(json.dumps({"distress_threshold": 7}))
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    monkeypatch.setattr(main, "OUT", out2)
+    main.run()
+    n = rows(out2, "SELECT count(*) FROM mail_trigger WHERE type='distress' AND score=7")[0][0]
+    assert n == 3  # the three threat-* fixtures
+
+
+# ---------------------------------------------------------------- IN-7 newest first + carry-over
+
+
+def test_budget_newest_first_rest_pending(env, monkeypatch, demo_dir):
+    t = [0.0]
+
+    def analyze(mail, ctx):
+        env["calls"].append(mail.gmail_id)
+        t[0] += 100  # each analysis "takes" 100 s
+        return fake_analysis("routine")
+
+    monkeypatch.setattr(main, "analyze", analyze)
+    main.run(clock=lambda: t[0])
+    out = env["out"]
+    stems = sorted((p.stem for p in (demo_dir / "eml").glob("*.eml")), reverse=True)
+    assert env["calls"] == stems[:4]  # 0,100,200,300 + 150 margin < 480; 400 + 150 is over
+    states = dict(rows(out, "SELECT gmail_id, analysis_state FROM mail"))
+    assert len(states) == len(stems)  # pending mails are still written (visible in the app)
+    assert [m for m in stems if states[m] == "analyzed"] == stems[:4]
+    assert rows(out, "SELECT count(*) FROM analysis") == [(4,)]
+    state = json.loads((out / "state.json").read_text())
+    assert state["pending_ids"] == stems[4:]
+    assert rows(out, "SELECT pending_count FROM run_info") == [(len(stems) - 4,)]
+    # keyword hits are code, so they exist for pending mail too (IMP-3)
+    assert rows(out, "SELECT count(*) FROM keyword_hit")[0][0] > 0
+
+    # next run: carried-over mails are fetched again and analyzed
+    (env["tmp"] / "state").mkdir()
+    (env["tmp"] / "state" / "state.json").write_text(json.dumps(state))
+    out2 = env["tmp"] / "out2"
+    out2.mkdir()
+    monkeypatch.setattr(main, "OUT", out2)
+    t[0] = 0
+    env["calls"].clear()
+    monkeypatch.setattr(main, "ANALYZE_DEADLINE_S", 1e9)
+    monkeypatch.setattr(main, "WRITE_DEADLINE_S", 1e9)
+    main.run(clock=lambda: t[0])
+    assert env["calls"] == stems[4:]
+    assert json.loads((out2 / "state.json").read_text())["pending_ids"] == []
+
+
+def test_write_deadline_carries_over_without_rows(env, monkeypatch):
+    monkeypatch.setattr(main, "WRITE_DEADLINE_S", -1)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT count(*) FROM mail") == [(0,)]
+    assert len(json.loads((out / "state.json").read_text())["pending_ids"]) > 0
+
+
+# ---------------------------------------------------------------- failures
+
+
+def test_ollama_down_is_error_run_mails_pending(env, monkeypatch):
+    def down(mail, ctx):
+        raise OllamaUnavailable("ConnectError")
+
+    monkeypatch.setattr(main, "analyze", down)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result, error_code FROM run_info") == [("error", "OLLAMA_DOWN")]
+    assert {r[0] for r in rows(out, "SELECT analysis_state FROM mail")} == {"pending_analysis"}
+    assert not (out / "state.json").exists()  # host doesn't promote state of an error run anyway
+    assert_done_last(out)
+
+
+def test_failed_analysis(env, monkeypatch):
+    def bad(mail, ctx):
+        raise AnalysisFailed("no valid analysis after retry")
+
+    monkeypatch.setattr(main, "analyze", bad)
+    main.run()
+    out = env["out"]
+    assert {r[0] for r in rows(out, "SELECT analysis_state FROM mail")} == {"failed"}
+    assert rows(out, "SELECT count(*) FROM analysis") == [(0,)]
+    assert rows(out, "SELECT count(*) FROM mail WHERE style_features IS NOT NULL") == [(0,)]
+    state = json.loads((out / "state.json").read_text())
+    assert state["pending_ids"] == [] and len(state["seen_ids"]) == rows(out, "SELECT count(*) FROM mail")[0][0]
+
+
+def test_bad_config_is_internal_error(env, tmp_path, monkeypatch):
+    cfg = tmp_path / "badcfg"
+    cfg.mkdir()
+    (cfg / "keywords.json").write_text("{not json")
+    monkeypatch.setattr(main, "CONFIG", cfg)
+    main.run()
+    assert rows(env["out"], "SELECT result, error_code FROM run_info") == [("error", "INTERNAL")]
+    assert_done_last(env["out"])
+
+
+def test_corrupt_state_is_internal_error_not_first_run(env, monkeypatch):
+    (env["tmp"] / "state").mkdir()
+    (env["tmp"] / "state" / "state.json").write_text("{")
+    main.run()
+    assert rows(env["out"], "SELECT result, error_code, first_run FROM run_info") == [("error", "INTERNAL", 0)]
+
+
+# ---------------------------------------------------------------- Gmail mode (fake service)
+
+
+@pytest.fixture
+def gmail_env(env, monkeypatch, demo_dir):
+    monkeypatch.setenv("MAIL_SOURCE", "gmail")
+    raws = {p.stem.replace("-", "x"): p.read_bytes() for p in sorted((demo_dir / "eml").glob("*.eml"))[:3]}
+    svc = FakeGmail({mid: 1_766_000_000_000 + n for n, mid in enumerate(raws)}, history_pages=[added(*raws)])
+    out = env["out"]
+    marked_after_store: list[bool] = []
+    orig_get, orig_modify = svc._get, svc._modify
+
+    def get(**kw):
+        req = orig_get(**kw)
+        base = req.fn
+
+        def run():
+            msg = base()
+            import base64
+
+            msg["raw"] = base64.urlsafe_b64encode(raws[kw["id"]]).decode()
+            return msg
+
+        req.fn = run
+        return req
+
+    def modify(**kw):
+        c = sqlite3.connect(out / "run.sqlite")
+        stored = c.execute("SELECT count(*) FROM analysis WHERE mail_gmail_id=?", (kw["id"],)).fetchone()[0]
+        c.close()
+        marked_after_store.append(stored == 1)
+        return orig_modify(**kw)
+
+    svc._get, svc._modify = get, modify
+    monkeypatch.setattr(fetch.gmail, "build_gmail", lambda p: svc)
+    monkeypatch.setattr(main, "analyze", lambda mail, ctx: fake_analysis("routine"))
+    return {**env, "svc": svc, "ids": list(raws), "marked_after_store": marked_after_store}
+
+
+def test_gmail_mark_read_only_after_analysis_stored(gmail_env):
+    (gmail_env["tmp"] / "state").mkdir()
+    (gmail_env["tmp"] / "state" / "state.json").write_text(json.dumps(STATE))
+    main.run()
+    svc = gmail_env["svc"]
+    assert rows(gmail_env["out"], "SELECT result, source FROM run_info") == [("ok", "gmail")]
+    assert sorted(kw["id"] for kw in svc.ops("messages.modify")) == sorted(gmail_env["ids"])
+    assert gmail_env["marked_after_store"] == [True] * 3
+    assert {kw["body"]["removeLabelIds"][0] for kw in svc.ops("messages.modify")} == {"UNREAD"}
+    internal = rows(gmail_env["out"], "SELECT internal_date FROM mail ORDER BY internal_date DESC")
+    assert [r[0] for r in internal] == sorted((r[0] for r in internal), reverse=True)
+
+
+def test_gmail_pending_mail_stays_unread(gmail_env, monkeypatch):
+    (gmail_env["tmp"] / "state").mkdir()
+    (gmail_env["tmp"] / "state" / "state.json").write_text(json.dumps(STATE))
+    monkeypatch.setattr(main, "ANALYZE_DEADLINE_S", 0)
+    main.run()
+    assert gmail_env["svc"].ops("messages.modify") == []
+
+
+def test_gmail_first_run(gmail_env):
+    main.run()
+    out = gmail_env["out"]
+    assert rows(out, "SELECT result, first_run FROM run_info") == [("ok", 1)]
+    assert rows(out, "SELECT count(*) FROM mail") == [(0,)]
+    assert json.loads((out / "state.json").read_text())["history_id"] == "9000"
+    assert gmail_env["svc"].ops("messages.get") == []
+
+
+def test_gmail_reauth_error_run(env, monkeypatch):
+    monkeypatch.setenv("MAIL_SOURCE", "gmail")
+
+    def expired(path):
+        raise GmailReauthError("invalid_grant")
+
+    monkeypatch.setattr(fetch.gmail, "build_gmail", expired)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result, error_code, source FROM run_info") == [("error", "GMAIL_REAUTH", "gmail")]
+    assert not (out / "state.json").exists()
+    assert_done_last(out)
+
+
+def test_operator_tz(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Jerusalem")
+    assert str(main.operator_tz()) == "Asia/Jerusalem"
+    for bad in ("", ":/etc/localtime", "No/Such_Zone"):
+        monkeypatch.setenv("TZ", bad)
+        assert main.operator_tz() is None

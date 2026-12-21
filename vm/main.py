@@ -2,42 +2,177 @@
 
 Env: MAIL_SOURCE (gmail|fixtures), RUN_ID, OLLAMA_URL, TZ. Mounts per the kata-nerdctl skill:
 /config, /state and the OAuth token read-only, /out rw (the only writable path), /fixtures ro in fixture mode.
-Every run ends with run_info + DONE, also on error, so the app can show it.
+
+Per mail, newest first: forensics -> attachments -> keyword/area rules (code) -> analysis while the ~8-minute
+budget lasts -> files + rows (one commit) -> only then remove UNREAD (IN-2). Mails over the budget stay
+pending_analysis and are carried over (IN-7). Every run ends with run_info, then state.json (ok runs only),
+then DONE last, also on error, so the app can show it (CONTRACT §2).
 """
 
 from __future__ import annotations
 
+import json
 import os
+import signal
+import sqlite3
 import sys
-from datetime import UTC, datetime
+import time
+import traceback
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from runout.writer import create_db, write_done
+from analyze.config import load_operator_context, load_settings
+from analyze.llm import AnalysisFailed, OllamaUnavailable, analyze
+from extract.attachments import collect
+from fetch.source import STATE_FILE, GmailReauthError, MailSource, load_state, make_source
+from forensics.attribution import attribute
+from forensics.model import MailForAnalysis
+from rules.match import load_areas, load_keywords, match_areas, match_keywords
+from runout.writer import create_db, iso, write_done, write_files, write_mail, write_run_info, write_state
+from sty.features import compute_style
 
 OUT = Path(os.environ.get("OUT_DIR", "/out"))
+CONFIG = Path(os.environ.get("CONFIG_DIR", "/config"))
+STATE = Path(os.environ.get("STATE_FILE", str(STATE_FILE)))
+ANALYZE_DEADLINE_S = 480.0  # IN-7: ~8 minutes, then the rest stays pending
+WRITE_DEADLINE_S = 510.0  # past this, mails are carried over without rows (host kills at 540 s)
+MIN_ANALYSIS_S = 60.0  # don't start an analysis that can't finish before the deadline
 
 
-def now_local() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+class RunTimeout(Exception):
+    """SIGTERM from the host's timeout."""
 
 
-def run() -> int:
-    run_id = os.environ.get("RUN_ID") or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    source = "fixtures" if os.environ.get("MAIL_SOURCE") == "fixtures" else "gmail"
-    started = now_local()
-    conn = create_db(OUT)
+def operator_tz() -> tzinfo | None:
+    """The host's zone, passed as TZ. ZoneInfo works even if the image has no system zoneinfo (tzdata wheel)."""
+    name = os.environ.get("TZ", "").lstrip(":")
+    if not name or name.startswith("/"):
+        return None
     try:
-        # Skeleton: the pipeline (fetch -> forensics -> extract -> analyze -> runout) lands in PRs 1b-1e/2a-2b.
-        conn.execute(
-            "INSERT INTO run_info (run_id, source, started_at, finished_at, result, error_code, error_message)"
-            " VALUES (?, ?, ?, ?, 'error', 'INTERNAL', 'pipeline not implemented yet')",
-            (run_id, source, started, now_local()),
-        )
-        conn.commit()
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def now_local(tz: tzinfo | None = None) -> str:
+    return iso(datetime.now(tz) if tz else datetime.now().astimezone())
+
+
+def _on_term(signum, frame):  # pragma: no cover - signal path
+    raise RunTimeout()
+
+
+def run(clock=time.monotonic) -> int:
+    t0 = clock()
+    tz = operator_tz()
+    run_id = os.environ.get("RUN_ID") or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    source_name = "fixtures" if os.environ.get("MAIL_SOURCE") == "fixtures" else "gmail"
+    started = now_local(tz)
+    signal.signal(signal.SIGTERM, _on_term)
+    conn = create_db(OUT)
+    result, code, message, model = "ok", None, None, None
+    first_run, pending_count, state = False, 0, None
+    try:
+        settings = load_settings(CONFIG)
+        model = settings.model
+        keywords = load_keywords(CONFIG)
+        areas = load_areas(CONFIG)
+        src = make_source(os.environ, load_state(STATE))
+        fetched = src.fetch()
+        first_run = src.first_run
+        res = process(conn, src, fetched, keywords=keywords, areas=areas, model=model,
+                      distress_threshold=settings.distress_threshold, tz=tz, t0=t0, clock=clock)
+        state = src.next_state(res.done_ids, res.pending_ids)
+        pending_count = len(state["pending_ids"])
+        if res.ollama_down:
+            result, code, message = "error", "OLLAMA_DOWN", "Ollama unreachable; mails left pending_analysis"
+    except GmailReauthError:
+        result, code, message = "error", "GMAIL_REAUTH", "Gmail authorization expired: re-authorize Gmail"
+    except RunTimeout:
+        result, code, message = "error", "TIMEOUT", "run stopped by the host timeout"
+    except Exception as e:  # noqa: BLE001 - every failure still ends with run_info + DONE
+        traceback.print_exc(file=sys.stderr)
+        result, code, message = "error", "INTERNAL", f"{type(e).__name__}"[:200]
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        conn.rollback()
+        write_run_info(conn, run_id=run_id, source=source_name, started_at=started, finished_at=now_local(tz),
+                       result=result, error_code=code, error_message=message, model=model, first_run=first_run,
+                       pending_count=pending_count)
     finally:
         conn.close()
+    if result == "ok" and state is not None:
+        write_state(OUT, state)
     write_done(OUT)
     return 0
+
+
+class Outcome:
+    def __init__(self) -> None:
+        self.done_ids: list[str] = []  # analyzed or failed: never fetched again
+        self.pending_ids: list[str] = []  # carried over (IN-7)
+        self.ollama_down = False
+
+
+def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: list[str], areas: list[dict],
+            model: str, distress_threshold: int, tz: tzinfo | None, t0: float, clock=time.monotonic) -> Outcome:
+    out = Outcome()
+    slowest = MIN_ANALYSIS_S
+    for fm in fetched:  # newest first (IN-7)
+        if clock() - t0 > WRITE_DEADLINE_S:
+            out.pending_ids.append(fm.gmail_id)
+            continue
+        try:
+            attribution = attribute(fm.raw, fm.internal_date, tz=tz)
+            atts = collect(fm.raw)
+            text = "\n".join([attribution.subject, attribution.body_text, *(a.text for a in atts if a.text)])
+            kw_hits = match_keywords(text, keywords)
+            area_hits = match_areas(text, areas)
+            mail = MailForAnalysis(gmail_id=fm.gmail_id, attribution=attribution, attachments=atts,
+                                   internal_date=fm.internal_date)
+
+            analysis, state, analyzed_at, style = None, "pending_analysis", None, None
+            if not out.ollama_down and clock() - t0 + slowest < ANALYZE_DEADLINE_S:
+                started = clock()
+                try:
+                    analysis = analyze(mail, load_operator_context(attribution.person_email, CONFIG))
+                    state, analyzed_at = "analyzed", now_local(tz)
+                    style = json.dumps(compute_style(attribution.body_text, attribution.original_sent_at))
+                except AnalysisFailed:
+                    state = "failed"
+                except OllamaUnavailable:
+                    out.ollama_down = True
+                slowest = max(slowest, 1.5 * (clock() - started))
+
+            raw_path, att_paths = write_files(OUT, fm.gmail_id, fm.raw, atts)
+            write_mail(conn, gmail_id=fm.gmail_id, internal_date=fm.internal_date, attribution=attribution,
+                       attachments=atts, raw_path=raw_path, attachment_paths=att_paths, analysis_state=state,
+                       analysis=analysis, model=model if analysis else None, analyzed_at=analyzed_at,
+                       style_features=style, keyword_hits=kw_hits, area_hits=area_hits,
+                       distress_threshold=distress_threshold)
+            conn.commit()
+        except (GmailReauthError, RunTimeout):
+            raise
+        except Exception:  # noqa: BLE001 - one bad mail must not sink the run; retried next run
+            conn.rollback()
+            traceback.print_exc(file=sys.stderr)
+            out.pending_ids.append(fm.gmail_id)
+            continue
+
+        if state == "pending_analysis":
+            out.pending_ids.append(fm.gmail_id)
+            continue
+        out.done_ids.append(fm.gmail_id)
+        if state == "analyzed":
+            try:
+                src.mark_read(fm.gmail_id)  # IN-2: only after the analysis is stored
+            except GmailReauthError:
+                raise
+            except Exception:  # noqa: BLE001 - stays UNREAD in Gmail; nothing else depends on it
+                traceback.print_exc(file=sys.stderr)
+    return out
 
 
 if __name__ == "__main__":
