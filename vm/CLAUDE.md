@@ -40,7 +40,9 @@ code is `track-a-analyze` @ 670c44d (adds `deadline`, `BudgetExhausted`, new err
 - Deps: edit `requirements.in`, then rebuild the hash lock `requirements.txt` with the command at the top of `requirements.in` (it runs inside the pinned base image). Never hand-edit `requirements.txt`.
 - Gate 1 IN-2 grep: `grep -rnE "\.(trash|delete|batchDelete|send|insert|import_)\(|drafts\(|labels\(\)" vm/ --exclude-dir=.venv`, which must find nothing.
 - Fixtures: the tests use `fixtures/demo` if present, else generate one (`tests/unit/conftest.py`). Ollama is mocked with `httpx.MockTransport`.
-- Keep `tests/unit` under 10 s: the post-edit hook runs it after every Python edit.
+- Keep `tests/unit` under 10 s (6.0 s on 2026-12-21): the post-edit hook runs it after every Python edit. Slow tests
+  (worker timeout, DOCX/XLSX, two-run pipeline tests, hostile-input bounds) live in `tests/eval/test_slow_*.py`:
+  `/usr/bin/python3 -m pytest -q tests/eval`. Shared fixtures (`demo_dir`, `expected`) are in `tests/conftest.py`.
 
 ## Invariants (never break)
 1. **IN-2:** the only Gmail write is `mark_read` (remove `UNREAD`), and only after the mail's rows are committed with `analysis_state='analyzed'`. Never on pending or failed mail, never in fixture mode. No Gmail calls in `rules/` or `analyze/`.

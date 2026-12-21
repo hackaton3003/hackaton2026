@@ -106,7 +106,7 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 **Gate 1 (track A):**
 | Item | State |
 |---|---|
-| ruff + pytest < 10 s | done, but 376 tests take 9.3 s: close to the limit |
+| ruff + pytest < 10 s | done: 382 unit tests in 6.0 s; 10 slow tests moved to `tests/eval/` (3.8 s) on 2026-12-21 14:40 |
 | pipeline over all fixtures | done (`test_gate1_all_fixtures`) |
 | IN-4/404/IN-7/IN-9/IN-8 tests | done |
 | IN-2 grep | done (use `--exclude-dir=.venv`) |

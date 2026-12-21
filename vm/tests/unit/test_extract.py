@@ -84,14 +84,6 @@ def test_over_page_limit_not_read():
     assert a.size == len(buf.getvalue())
 
 
-def test_timeout_counts_as_too_large(monkeypatch, tmp_path):
-    slow = tmp_path / "slow.py"
-    slow.write_text("import time\ntime.sleep(5)\n")
-    monkeypatch.setattr(ex, "WORKER", slow)
-    monkeypatch.setattr(ex, "TIMEOUT_S", 1)
-    assert ex.run_worker("text", b"x") == ("not_read_too_large", "")
-
-
 def test_crash_is_error(monkeypatch, tmp_path):
     bad = tmp_path / "bad.py"
     bad.write_text("raise SystemExit(3)\n")
@@ -119,34 +111,6 @@ def test_text_budget_per_mail(monkeypatch):
 
 
 # ---------------------------------------------------------------- formats
-
-
-def test_docx_xlsx_html_eml_text():
-    import docx
-    import openpyxl
-
-    d = docx.Document()
-    d.add_paragraph("שלום מהמסמך")
-    dbuf = io.BytesIO()
-    d.save(dbuf)
-    wb = openpyxl.Workbook()
-    wb.active.append(["cell", 42])
-    xbuf = io.BytesIO()
-    wb.save(xbuf)
-    m = _mail("x")
-    m.add_attachment(dbuf.getvalue(), maintype="application",
-                     subtype="vnd.openxmlformats-officedocument.wordprocessingml.document", filename="a.docx")
-    m.add_attachment(xbuf.getvalue(), maintype="application",
-                     subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename="b.xlsx")
-    m.add_attachment(b"<p>seen</p><p style='display:none'>unseen</p>", maintype="text", subtype="html",
-                     filename="c.html")
-    m.add_attachment(bytes(_mail("nested body")), maintype="application", subtype="octet-stream", filename="d.eml")
-    a, b, c, e = collect(bytes(m))
-    assert (a.text_status, b.text_status, c.text_status, e.text_status) == ("read",) * 4
-    assert "שלום מהמסמך" in a.text
-    assert "cell\t42" in b.text
-    assert "seen" in c.text and "unseen" not in c.text
-    assert "nested body" in e.text
 
 
 def test_macro_and_unknown_types_not_read():

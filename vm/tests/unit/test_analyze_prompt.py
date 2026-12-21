@@ -278,18 +278,6 @@ def test_inject_fence_fixture_keeps_the_danger_text():
 # --- security re-review HIGH: linear cleaning, no marker rebuilt by removal or by the cut ----------------------
 
 
-def test_nested_markers_plus_nfkc_expansion_stay_fast():
-    # Was minutes: one until-stable pass per nesting level, over parts NFKC-expanded 18x (U+FDFA) after the cap.
-    import time
-
-    atts = [att(i, "a.pdf", "PDF", text="\ufdfa" * 12_000, status="read") for i in range(20)]
-    mail = make_mail(body="EMAIL_" * 900 + "CONTENT" * 900, attachments=atts)
-    t = time.monotonic()
-    text = user_text(build_messages(mail, None))
-    assert time.monotonic() - t < 2.0
-    assert text.count("EMAIL_CONTENT id=") == 2  # only the real fences
-
-
 def test_marker_becomes_a_lettered_placeholder():
     assert clean_mail_text("a EMAIL_CONTENT b") == "a [x] b"
     assert clean_mail_text("EMAIL_" * 3 + "CONTENT" * 3) == "EMAIL_EMAIL_[x]CONTENTCONTENT"

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[3]
+REPO = Path(__file__).resolve().parents[2]
 GENERATOR = REPO / "plugins" / "team-skills" / "skills" / "demo-mail-fixtures" / "generate.py"
 
 
