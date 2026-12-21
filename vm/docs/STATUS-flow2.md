@@ -1,17 +1,17 @@
 # Track A host status (`track-a-host-run`, PR #25)
 
-**As of 2026-12-21 ~16:20.** Replace this file each session, don't append. One session does all of track A;
+**As of 2026-12-21 ~16:50.** Replace this file each session, don't append. One session does all of track A;
 `STATUS.md` (main tree) covers PR #12. Worktree: `~/Desktop/hackathon/hackaton2026-flow2`.
 
 ## Branch
 `track-a-host-run` → PR #25, stacked on `track-a-runout` (PR #12). Retarget it to main once #12 is merged.
 It holds `setup-host.sh`, `lib/common.sh`, `lib/patrol.py`, `run-once.sh`, `run-now.sh`, `firewall-up.sh`, the
-systemd units, `host/tests/`, and decisions D47–D50 and D100–D110.
+systemd units, `host/tests/`, and decisions D47–D50 and D100–D111.
 
 ## Checks (from the repo root, system `/usr/bin/python3`)
 | What | Result |
 |---|---|
-| `python3 -m pytest host/tests -q` | 105 passed, ~9 s |
+| `python3 -m pytest host/tests -q` | 121 passed, ~11 s (`test_firewall.py` loads the real ruleset in `unshare -rn`) |
 | `ruff check host/`, `bash -n host/run-once.sh` | clean |
 
 ## Reviews
@@ -22,9 +22,10 @@ systemd units, `host/tests/`, and decisions D47–D50 and D100–D110.
 | SCHED-7, 25b761f | `/code-review high` | not run (stopped by the user) |
 
 ## Open (needed for Gate 1: "mail-security-reviewer clean on host/")
-1. MED: IPv6 and spoofed sources aren't filtered. Key the rules on the bridge iifname, drop IPv6, and drop saddr != SUBNET.
-2. MED: DNS to upstream resolvers is an exfiltration path. Allow DNS only to OLLAMA_IP or a local resolver.
-3. MED: a VM can take 10.89.0.2. Use `--ip-range 10.89.0.128/25`.
+1. ~~MED: IPv6 and spoofed sources~~: fixed by D111 (rules keyed on the bridge from the CNI config). Not reviewed yet.
+2. ~~MED: DNS to upstream resolvers~~: fixed by D111 (the VM gets no DNS; dns4 is for a pulling Ollama only). Not reviewed yet.
+3. MED: a VM can take 10.89.0.2. Open: `--ip-range 10.89.0.128/25` probably makes CNI host-local refuse Ollama's static
+   `--ip 10.89.0.2`, which lies outside the range. This needs a decision or a demo-PC test.
 
 **Not built:** `host/gmail-auth.py`, which Gate 3 needs. It's on hold until the coordinator says "Gate 1 passed: go".
 For now `run-once.sh` only warns when the token is missing.
@@ -34,7 +35,8 @@ For now `run-once.sh` only warns when the token is missing.
 PO: shared Google IPs/SNI; the VM can reach all of Ollama's API.
 
 ## Demo PC checklist (Gate 1)
-1. `sudo host/setup-host.sh --fixtures fixtures/demo` twice, with no errors. Check `nft list table inet mailsentinel`.
+1. `sudo host/setup-host.sh --fixtures fixtures/demo` twice, with no errors. `nft list table inet mailsentinel` names the
+   same bridge as `ip -br link` shows for 10.89.0.1 (D111).
 2. `MAIL_SOURCE=fixtures`, then `systemctl start mailvm.service` → a run dir with `DONE`, and `running: false`.
 3. Inside the VM, `curl https://example.com` fails.
 4. During a run, 5× `host/run-now.sh` → exactly one extra run.
