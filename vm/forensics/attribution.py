@@ -7,6 +7,7 @@ Order, first match wins: attached forward (message/rfc822, depth <= 3) > inline 
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from email import message_from_bytes, policy
 from email.message import EmailMessage, Message
@@ -85,11 +86,19 @@ def parse_address(value: str) -> tuple[str, str | None]:
         name, addr = parseaddr(value)
     except Exception:  # noqa: BLE001
         name, addr = "", ""
-    addr = (addr or "").strip().lower()
+    raw = (addr or "").strip()
+    addr = raw.lower()
+    if not any(c.isspace() for c in raw) and (any(_bad_char(c) for c in raw) or _folds_to_ascii(raw)):
+        # parseaddr isolated an address and it holds an invisible/control char, or lower() would turn a non-ASCII
+        # char into ASCII (KELVIN SIGN -> k): never look for a shorter or look-alike address in it (`bo\u200bb@x`
+        # must not become b@x, another person). UNKNOWN; the operator names it (D124, D125).
+        return UNKNOWN, (name.strip() or None)
     if not _valid_addr(addr):
         at = value.find("@")
         lo = max(0, at - 128)
         m = _ADDR.search(value, lo, at + 256) if at >= 0 else None
+        if m and not (_starts_clean(value[m.start() - 1:m.start()]) and _ends_clean(value[m.end():m.end() + 1])):
+            m = None  # not delimited on both sides: cut out of a longer address, so not a person (D125)
         addr = m.group(0).lower() if m else ""
         if m and not name:
             name = (value[: m.start()]).strip(" \t<>[]\"'(),:")
@@ -99,8 +108,45 @@ def parse_address(value: str) -> tuple[str, str | None]:
     return addr, (name.strip() or None)
 
 
+# The app's ingest rule for person_email (desktop/src-tauri/src/ingest.rs `ok_email`, `people::is_format_char`):
+# at most 320 UTF-8 bytes, no control character, none of these invisible ones. A sender the app would refuse
+# made it drop the whole mail at ingest, after the VM had already removed UNREAD, so the mail was lost (issue #20,
+# D124). The VM refuses at least what the app refuses: also every Cf (format) and Cs (surrogate) character.
+MAX_ADDR_BYTES = 320
+_APP_FORMAT_CHARS = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x2069), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xE0000, 0xE007F),
+)
+
+
+def _bad_char(c: str) -> bool:
+    o = ord(c)
+    return unicodedata.category(c) in ("Cc", "Cf", "Cs") or any(lo <= o <= hi for lo, hi in _APP_FORMAT_CHARS)
+
+
+# A fallback match counts only between these delimiters (or the value's start/end), so it is never a piece of a
+# longer address cut at a char the regex doesn't take (NBSP, U+2028, é, ZWSP, the search window; D125).
+_LEFT_DELIMS = frozenset(" \t\r\n<>[]\"'(),:;")
+_RIGHT_DELIMS = _LEFT_DELIMS | {".", "!", "?"}  # `dana@x.com.` ends a sentence; _ADDR already took any `.label`
+
+
+def _starts_clean(left: str) -> bool:
+    return not left or left in _LEFT_DELIMS
+
+
+def _ends_clean(right: str) -> bool:
+    return not right or right in _RIGHT_DELIMS
+
+
+def _folds_to_ascii(addr: str) -> bool:
+    """True if lower() maps a non-ASCII char of addr to ASCII (U+212A KELVIN SIGN -> 'k'): a look-alike (D125)."""
+    return not addr.isascii() and any(not c.isascii() and c.lower().isascii() for c in addr)
+
+
 def _valid_addr(addr: str) -> bool:
-    if addr.count("@") != 1 or any(c.isspace() for c in addr):
+    if addr.count("@") != 1 or any(c.isspace() or _bad_char(c) for c in addr):
+        return False
+    if len(addr.encode("utf-8")) > MAX_ADDR_BYTES:  # no surrogates left (checked above), so this can't raise
         return False
     local, domain = addr.split("@")
     return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
@@ -449,8 +495,10 @@ def _inline_forward(body: str) -> tuple[str, str | None, str, str] | None:
             pos = nxt
         from_value = next((v for k, v in fields.items() if k in _FROM_KEYS), "")
         email_addr, name = parse_address(from_value)
-        if email_addr == UNKNOWN:
-            continue
+        if email_addr == UNKNOWN and "@" not in from_value:
+            continue  # no sender address here: a shallower block (or the forwarder) is the sender
+        # An address the app would refuse (D124) or can't parse still marks a forward: its sender is UNKNOWN, never
+        # the forwarder, so forwarded text isn't filed (and burned) under them (code review of D124; D125).
         date_text = next((v for k, v in fields.items() if k in _DATE_KEYS), "")
         rest = body[pos:].split("\n")
         inner = "\n".join(line[2:] if line.startswith("> ") else line for line in rest)
