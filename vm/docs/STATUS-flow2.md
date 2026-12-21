@@ -24,8 +24,8 @@ systemd units, `host/tests/`, and decisions D47–D50 and D100–D111.
 ## Open (needed for Gate 1: "mail-security-reviewer clean on host/")
 1. ~~MED: IPv6 and spoofed sources~~: fixed by D111 (rules keyed on the bridge from the CNI config). Not reviewed yet.
 2. ~~MED: DNS to upstream resolvers~~: fixed by D111 (the VM gets no DNS; dns4 is for a pulling Ollama only). Not reviewed yet.
-3. MED: a VM can take 10.89.0.2. Open: `--ip-range 10.89.0.128/25` probably makes CNI host-local refuse Ollama's static
-   `--ip 10.89.0.2`, which lies outside the range. This needs a decision or a demo-PC test.
+3. ~~MED: a VM can take 10.89.0.2~~: closed by the D112 mitigation (SCHED-7 check + no extra rights on .2), no
+   `--ip-range` (it would most likely block Ollama's static IP). Decided by the user on 2026-12-21.
 
 **Not built:** `host/gmail-auth.py`, which Gate 3 needs. It's on hold until the coordinator says "Gate 1 passed: go".
 For now `run-once.sh` only warns when the token is missing.
