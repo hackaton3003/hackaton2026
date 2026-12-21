@@ -1,0 +1,12 @@
+# Ticks every minute; run-once.sh decides whether a run is due (CONTRACT §3.1). Installed by host/setup-host.sh.
+[Unit]
+Description=Mail Sentinel patrol tick (every minute)
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+Persistent=false
+Unit=mailvm.service
+
+[Install]
+WantedBy=timers.target

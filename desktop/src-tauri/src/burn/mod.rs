@@ -23,6 +23,13 @@ use crate::state::AppState;
 
 static BURNER: LazyLock<run::Burner> = LazyLock::new(run::Burner::new);
 
+/// Plans and work dirs a past run left behind are removed once per app run, before the first burn
+/// command; lib.rs's setup (Track B) may call it too.
+pub fn clean_stale_plans() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| BURNER.clean_at_start(&crate::paths::data_dir()));
+}
+
 /// `host/burn.sh` as shipped with the app (resource dir), or, running from a build tree, the repo's own.
 fn burn_script(app: &AppHandle) -> Result<PathBuf, String> {
     let bundled = app.path().resource_dir().ok().map(|d| d.join("host/burn.sh"));
@@ -49,8 +56,15 @@ pub struct WeekSummary {
     pub unburned_bytes: i64,
     /// Discs the unburned mails need (BRN-6); 0 when everything is burned.
     pub discs_needed: i64,
+    /// Payload and discs of the whole week, burned mail included: what a re-burn (BRN-5) takes. 0 if unknown.
+    pub all_bytes: i64,
+    pub all_discs: i64,
     /// Set when the unburned mails can't be planned, e.g. `mail_too_large:<gmail_id>: ...`.
     pub plan_error: Option<String>,
+    /// Set when the whole week can't be planned (a re-burn takes all of it).
+    pub all_plan_error: Option<String>,
+    /// Set while this week is being burned over several discs: the next disc, as `start_burn` will number it.
+    pub next: Option<run::NextDisc>,
 }
 
 /// One burned disc, ok or bad (spec §5.6).
@@ -79,8 +93,19 @@ pub struct BurnStarted {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_weeks(state: State<'_, AppState>, email: String) -> Result<Vec<WeekSummary>, String> {
-    let conn = state.conn()?;
-    store::week_summaries(&conn, &email)
+    clean_stale_plans();
+    // One lock order for the burn code: the burner's own lock first, then the database (`Burner::start`
+    // does that). So the connection is let go before `next_disc` runs, and `next_disc` takes it itself.
+    let mut weeks = {
+        let conn = state.conn()?;
+        store::week_summaries(&conn, &email)?
+    };
+    if let Some((week, next)) = BURNER.next_disc(|| state.conn(), &email) {
+        if let Some(w) = weeks.iter_mut().find(|w| w.week_start == week) {
+            w.next = Some(next);
+        }
+    }
+    Ok(weeks)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -91,6 +116,7 @@ pub async fn start_burn(
     week_start: String,
     label: String,
     confirm_reburn: bool,
+    verify_only: bool,
 ) -> Result<BurnStarted, String> {
     let env = run::Env {
         db: Arc::clone(&state.db),
@@ -104,7 +130,13 @@ pub async fn start_burn(
             })
         },
     };
-    BURNER.start(&env, &email, &week_start, &label, confirm_reburn)
+    clean_stale_plans();
+    if verify_only {
+        // the retry after reinsert_disc: only reads the written disc back; refused when none waits
+        BURNER.verify(&env, &email, &week_start, &label)
+    } else {
+        BURNER.start(&env, &email, &week_start, &label, confirm_reburn)
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -114,6 +146,7 @@ pub async fn cancel_burn() -> Result<(), String> {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_discs(state: State<'_, AppState>, email: String) -> Result<Vec<DiscRow>, String> {
+    clean_stale_plans();
     let conn = state.conn()?;
     store::list_discs(&conn, &email)
 }
@@ -169,14 +202,22 @@ mod stage_py_tests {
             }
         };
         // bodies chosen to blow up in the text: CRLF conversion and BRN-10 escapes
-        let hostile = "==========\nmail FROM: someone\n".repeat(200) + &"\r".repeat(300) + &"\n".repeat(300);
+        // (BRN-10 lookalikes too: an invisible character, spaces, "mail FROM :")
+        let hostile = "==========\nmail FROM: someone\n\u{200b}==========\nmail FROM :x\n \t==========\n".repeat(100)
+            + &"\r".repeat(300)
+            + &"\n".repeat(300);
         let mails = vec![
             SrcMail {
                 gmail_id: "m.2_b-x".into(),
                 original_sent_at: "2026-12-15T09:00:00+00:00".into(),
                 headers_text: hostile.clone(),
                 body_text: hostile.clone(),
-                attachments: vec![mk("m.2_b-x", 0, "a.ABCDEFGHIJ", "Image", b"xx"), mk("m.2_b-x", 1, "fwd.eml", "File", b"yyy")],
+                attachments: vec![
+                    mk("m.2_b-x", 0, "a.ABCDEFGHIJ", "Image", b"xx"),
+                    mk("m.2_b-x", 1, "fwd.eml", "File", b"yyy"),
+                    mk("m.2_b-x", 2, "launch.URL", "File", b"zzzz"), // BRN-11
+                    mk("m.2_b-x", 3, "f.library-ms", "File", b"q"),
+                ],
             },
             SrcMail {
                 gmail_id: "m1".into(),
@@ -219,5 +260,6 @@ mod stage_py_tests {
         assert!(names[0].starts_with("Image1From") && names[0].ends_with(".jpg"), "{names:?}"); // m1 first: earlier instant
         assert!(names[1].ends_with(".abcdefghij"), "{names:?}");
         assert!(!names[2].ends_with(".eml"), "{names:?}");
+        assert!(names[3].ends_with(".url.bin") && names[4].ends_with(".library-ms.bin"), "{names:?}"); // stage.py agreed
     }
 }

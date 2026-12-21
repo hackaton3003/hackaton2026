@@ -466,7 +466,7 @@ fn read_run(run_dir: &Path) -> Result<RunData, Fail> {
                 original_sent_at: txt(x, 4)?,
                 date_source: txt(x, 5)?,
                 week_start: txt(x, 6)?,
-                internal_date: x.get(7).unwrap_or(None),
+                internal_date: x.get(7)?, // a wrong type fails the run as invalid (schema), never None
                 subject: txt(x, 8)?,
                 raw_path: PathBuf::new(),
                 headers_text: txt(x, 9)?,
@@ -807,10 +807,8 @@ fn write_tx(conn: &mut Connection, d: RunData, skipped_rows: &[String]) -> rusql
         tx.execute("INSERT OR IGNORE INTO keyword_hit(mail_gmail_id, keyword) VALUES (?1, ?2)", params![mail, kw])?;
     }
     for (mail, area, alias) in d.area_hits.iter().filter(|(m, _, _)| written.contains(m)) {
-        tx.execute(
-            "INSERT OR IGNORE INTO area_hit(mail_gmail_id, area_id, alias) VALUES (?1, ?2, ?3)",
-            params![mail, area, alias],
-        )?;
+        // D: only hits on areas that exist now (a run can't plant hits for later areas).
+        crate::area::insert_hit(&tx, mail, area, alias)?;
     }
     for t in d.triggers.iter().filter(|t| written.contains(&t.mail)) {
         tx.execute(

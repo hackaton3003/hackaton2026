@@ -13,7 +13,7 @@ use tauri::State;
 
 use crate::configfiles;
 use crate::paths;
-use crate::state::{e, AppState};
+use crate::state::AppState;
 
 /// Same shape as one entry of config/areas.json (CONTRACT §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,10 @@ pub mod err {
     pub const HAS_INCIDENTS: &str = "אי אפשר למחוק אזור שיש לו אירועים";
     pub const EMPTY_ALIAS: &str = "כינוי חייב לכלול אותיות, לא רק ניקוד או סימנים";
     pub const SHARED_ALIAS: &str = "הכינוי הזה כבר שייך לאזור אחר";
+    pub const SHORT_ALIAS: &str = "כינוי צריך לפחות 2 אותיות";
+    pub const DB: &str = "שגיאה במסד הנתונים. השינוי לא נשמר.";
+    pub const LOAD: &str = "שגיאה בקריאת האזורים ממסד הנתונים";
+    pub const FILE: &str = "האזורים נשמרו, אבל קובץ ההגדרות למערכת לא נכתב. שמרו שוב.";
 }
 
 /// Area numbers stay below a billion: ids that the VM wrote into area hits are untrusted,
@@ -80,38 +84,93 @@ fn clean_text(s: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The text AREA-2 / IMP-2 compares: lower case, without niqqud and Hebrew cantillation,
-/// Arabic harakat and tatweel, or other combining marks. Used here to reject aliases that
-/// match nothing but would match everything once normalised to "", and to find aliases that
-/// two areas share.
+/// Arabic presentation-form marks that NFKC turns into space + mark: dropped before NFKC,
+/// as the VM does.
+fn pre_nfkc_drop(c: char) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    ('\u{FE70}'..='\u{FE7F}').contains(&c) && std::iter::once(c).nfkc().next() == Some(' ')
+}
+
+/// Dropped after NFKC, as in the VM: every nonspacing or enclosing mark and format character
+/// (Mn, Me, Cf), the skill's Hebrew and Arabic marks and tatweel, and Hangul fillers.
+fn match_drop(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    matches!(c.general_category(), GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark | GeneralCategory::Format)
+        || matches!(c, '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}' | '\u{05C2}' | '\u{05C4}' | '\u{05C5}' | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06ED}' | '\u{0640}'
+            | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
+}
+
+mod pyunicode;
+
+/// Python's `str.casefold()`: `lower()` plus the full case foldings that differ from it
+/// (generated from Python, see pyunicode.rs).
+fn casefold(c: char, out: &mut String) {
+    match pyunicode::CASEFOLD_EXTRA.binary_search_by_key(&c, |(k, _)| *k) {
+        Ok(i) => out.push_str(pyunicode::CASEFOLD_EXTRA[i].1),
+        Err(_) => out.extend(c.to_lowercase()),
+    }
+}
+
+fn py_space(c: char) -> bool {
+    pyunicode::PY_SPACE.binary_search(&c).is_ok()
+}
+
+/// The text AREA-2 / IMP-2 compares, the same as the VM's `rules.match.normalize()`: NFKC
+/// (Arabic presentation marks dropped first), marks and format characters dropped, each run of
+/// whitespace (as Python's `\s`) made one space, casefold. Checked against vectors generated
+/// from the VM's code (match_vectors.json). Used to reject aliases with fewer than 2 letters and
+/// to find aliases that two areas share.
 pub fn match_form(s: &str) -> String {
-    s.chars()
-        .filter(|c| {
-            !matches!(c,
-                '\u{0300}'..='\u{036F}' | '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}' | '\u{05C2}' | '\u{05C4}' | '\u{05C5}' | '\u{05C7}'
-                | '\u{0610}'..='\u{061A}' | '\u{0640}' | '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06DC}' | '\u{06DF}'..='\u{06E4}'
-                | '\u{06E7}' | '\u{06E8}' | '\u{06EA}'..='\u{06ED}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}'
-                | '\u{FE20}'..='\u{FE2F}')
-        })
-        .flat_map(char::to_lowercase)
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = String::with_capacity(s.len());
+    let mut in_space = false;
+    for c in s.chars().filter(|c| !pre_nfkc_drop(*c)).nfkc().filter(|c| !match_drop(*c)) {
+        if py_space(c) {
+            if !in_space {
+                out.push(' ');
+            }
+            in_space = true;
+        } else {
+            in_space = false;
+            casefold(c, &mut out);
+        }
+    }
+    out
+}
+
+pub const MIN_ALIAS_LETTERS: usize = 2;
+
+/// An error that names what it is about, so the operator can find it in the list.
+fn about(msg: &str, alias: &str, area: &str) -> String {
+    if same_text(alias, area) {
+        format!("{msg}: {area}")
+    } else {
+        format!("{msg}: {alias} ({area})")
+    }
+}
+
+fn same_text(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// Validate and normalise the editor's list. The name is always one of the aliases (as in the
 /// CONTRACT §3 example), so a mail that names the area by its name matches (AREA-2).
-pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
+///
+/// `saved` is the list as stored now. The alias rules added after the first areas were saved
+/// (at least 2 letters, one area per alias) apply only to aliases that are new or changed:
+/// rows saved earlier never block a save. Errors name the alias and area they are about.
+pub fn clean_areas(list: &[Area], saved: &[Area]) -> Result<Vec<Area>, String> {
     if list.len() > MAX_AREAS {
         return Err(err::TOO_MANY_AREAS.into());
     }
-    let mut out = Vec::with_capacity(list.len());
+    let known: HashSet<(&str, &str)> = saved.iter().flat_map(|a| a.aliases.iter().map(move |x| (a.id.as_str(), x.as_str()))).collect();
+    let mut out: Vec<Area> = Vec::with_capacity(list.len());
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
-    // match form -> index of the area that has it: one alias text belongs to one area only,
-    // or a mail naming it would count in both (AREA-3, INC-1).
-    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // match form -> (index of the area that has it, whether it is new): one alias text belongs
+    // to one area only, or a mail naming it would count in both (AREA-3, INC-1).
+    let mut owner: std::collections::HashMap<String, (usize, bool)> = std::collections::HashMap::new();
     for a in list {
         let id = a.id.trim().to_string();
         if !id.is_empty() {
@@ -127,10 +186,10 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
             return Err(err::EMPTY_NAME.into());
         }
         if name.chars().count() > MAX_NAME {
-            return Err(err::LONG_NAME.into());
+            return Err(about(err::LONG_NAME, &name, &name));
         }
         if !names.insert(name.to_lowercase()) {
-            return Err(err::DUP_NAME.into());
+            return Err(about(err::DUP_NAME, &name, &name));
         }
         let me = out.len();
         let mut aliases = Vec::new();
@@ -140,23 +199,33 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
                 continue;
             }
             if al.chars().count() > MAX_ALIAS {
-                return Err(err::LONG_ALIAS.into());
+                return Err(about(err::LONG_ALIAS, &al, &name));
             }
-            let key = match_form(&al);
-            if key.is_empty() {
-                return Err(err::EMPTY_ALIAS.into());
+            let is_new = !known.contains(&(id.as_str(), al.as_str()));
+            // match_form is an exact copy of the VM's normalize(), which keeps edge spaces
+            // ("ـ Port" -> " port"). The checks use the trimmed key: every mail containing
+            // " port" also contains "port", so the two would double count, and spaces aren't letters.
+            let key = match_form(&al).trim().to_string();
+            if is_new && key.is_empty() {
+                return Err(about(err::EMPTY_ALIAS, &al, &name));
+            }
+            if is_new && key.chars().filter(|c| c.is_alphabetic()).count() < MIN_ALIAS_LETTERS {
+                return Err(about(err::SHORT_ALIAS, &al, &name));
             }
             match owner.get(&key) {
-                Some(&o) if o != me => return Err(err::SHARED_ALIAS.into()),
-                Some(_) => {} // same text twice in one area: keep the first
+                Some(&(o, _)) if o == me => {} // same text twice in one area: keep the first
+                Some(&(o, other_new)) if is_new || other_new => {
+                    return Err(about(err::SHARED_ALIAS, &al, &out.get(o).map_or(name.clone(), |x: &Area| x.name.clone())));
+                }
+                Some(_) => aliases.push(al), // both saved earlier: left as they were
                 None => {
-                    owner.insert(key, me);
+                    owner.insert(key, (me, is_new));
                     aliases.push(al);
                 }
             }
         }
         if aliases.len() > MAX_ALIASES {
-            return Err(err::TOO_MANY_ALIASES.into());
+            return Err(about(err::TOO_MANY_ALIASES, &name, &name));
         }
         out.push(Area { id, name, aliases });
     }
@@ -181,15 +250,43 @@ pub fn query_areas(c: &Connection) -> rusqlite::Result<Vec<Area>> {
 /// so a run still in flight with an older areas.json can't put its hits on a new area.
 const LAST_ID_KEY: &str = "area_last_id";
 
-/// Highest area number ever used: the stored mark, and any id still in area, area hits or
-/// incidents (area hits come from the VM and are untrusted: only `a` + up to 9 digits counts).
+/// Highest area number ever handed out: the stored mark, and any id in `area` or `incident`
+/// (both only hold ids the app created). Area hits are not counted: they come from the VM,
+/// and a hostile run could otherwise push the next id to the limit and lock area creation.
+/// The views ignore hits on areas that don't exist, and a new area's planted hits are
+/// deleted when it is created.
 fn max_used_id(c: &Connection) -> rusqlite::Result<u64> {
     let mut max = crate::db::get_setting(c, LAST_ID_KEY)?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    for sql in ["SELECT id FROM area", "SELECT DISTINCT area_id FROM area_hit", "SELECT DISTINCT area_id FROM incident"] {
+    for sql in ["SELECT id FROM area", "SELECT DISTINCT area_id FROM incident"] {
         let ids: Vec<String> = c.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         max = ids.iter().filter_map(|i| id_num(i)).fold(max, u64::max);
     }
     Ok(max)
+}
+
+/// Ingest (CONTRACT §6 step 1, B's code calls this): store a VM area hit only if its area
+/// exists now, its number is not above the `area_last_id` mark, and its alias is one of the
+/// area's current aliases. Hits on other ids can't
+/// come from a match against the areas.json the app wrote, so a hostile run could otherwise
+/// plant them for areas created later. Returns whether the hit was stored.
+pub fn insert_hit(tx: &Connection, mail: &str, area_id: &str, alias: &str) -> rusqlite::Result<bool> {
+    let mark = crate::db::get_setting(tx, LAST_ID_KEY)?.and_then(|v| v.parse::<u64>().ok());
+    let in_range = match (id_num(area_id), mark) {
+        (Some(n), Some(m)) => n <= m,
+        (Some(_), None) => true, // areas saved before the mark existed: existence decides
+        (None, _) => false,
+    };
+    if !in_range {
+        return Ok(false);
+    }
+    let n = tx.execute(
+        // The alias must be one the area has now: the VM reports the alias it matched from the
+        // areas.json the app wrote, so anything else (or any other text) is not a real match.
+        "INSERT OR IGNORE INTO area_hit(mail_gmail_id, area_id, alias)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM area_alias WHERE area_id = ?2 AND alias = ?3)",
+        params![mail, area_id, alias],
+    )?;
+    Ok(n > 0)
 }
 
 /// What `save_areas_db` did.
@@ -203,10 +300,18 @@ pub struct Saved {
 /// Replace the area list in one transaction. Existing ids keep their identity (so profiles,
 /// area hits and incidents keep pointing at them); new entries get fresh ids.
 pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> {
-    let list = clean_areas(list)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let saved = query_areas(conn).map_err(|err| {
+        log::error!("areas: {err}");
+        err::DB.to_string()
+    })?;
+    let list = clean_areas(list, &saved)?;
+    let db = |err: rusqlite::Error| {
+        log::error!("areas: {err}");
+        err::DB.to_string()
+    };
+    let tx = conn.unchecked_transaction().map_err(db)?;
     let existing: BTreeSet<String> =
-        tx.prepare("SELECT id FROM area").map_err(e)?.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        tx.prepare("SELECT id FROM area").map_err(db)?.query_map([], |r| r.get(0)).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
     // An id the editor sends must be one we have: the app alone hands out ids.
     if list.iter().any(|a| !a.id.is_empty() && !existing.contains(&a.id)) {
         return Err(err::BAD_ID.into());
@@ -214,40 +319,43 @@ pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> 
     let keep: BTreeSet<String> = list.iter().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()).collect();
     let removed: Vec<&String> = existing.difference(&keep).collect();
     for id in &removed {
-        let incidents: i64 = tx.query_row("SELECT COUNT(*) FROM incident WHERE area_id = ?1", [id], |r| r.get(0)).map_err(e)?;
+        let incidents: i64 = tx.query_row("SELECT COUNT(*) FROM incident WHERE area_id = ?1", [id], |r| r.get(0)).map_err(db)?;
         if incidents > 0 {
             return Err(err::HAS_INCIDENTS.into());
         }
     }
-    let mut next = max_used_id(&tx).map_err(e)?;
+    let mut next = max_used_id(&tx).map_err(db)?;
     let mut cleared = 0;
     for id in &removed {
-        cleared += tx.execute("UPDATE person SET current_area_id = NULL WHERE current_area_id = ?1", [id]).map_err(e)?;
+        cleared += tx.execute("UPDATE person SET current_area_id = NULL WHERE current_area_id = ?1", [id]).map_err(db)?;
         // The mails that named it now fall back to their sender's area (AREA-2b), and
         // incidents can't be grouped on an area that is gone (incident.area_id is a FK).
-        tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [id]).map_err(e)?;
-        tx.execute("DELETE FROM area WHERE id = ?1", [id]).map_err(e)?; // aliases cascade
+        tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [id]).map_err(db)?;
+        tx.execute("DELETE FROM area WHERE id = ?1", [id]).map_err(db)?; // aliases cascade
     }
     // Names are UNIQUE: park the kept ones first, so swapping two names doesn't collide.
     for id in &keep {
-        tx.execute("UPDATE area SET name = char(1) || id WHERE id = ?1", [id]).map_err(e)?;
+        tx.execute("UPDATE area SET name = char(1) || id WHERE id = ?1", [id]).map_err(db)?;
     }
     for mut a in list {
         if a.id.is_empty() {
             next = next.checked_add(1).filter(|n| *n < 10u64.pow(MAX_ID_DIGITS as u32)).ok_or_else(|| err::TOO_MANY_AREAS.to_string())?;
             a.id = format!("a{next}");
-            tx.execute("INSERT INTO area(id, name) VALUES (?1, ?2)", params![a.id, a.name]).map_err(e)?;
+            tx.execute("INSERT INTO area(id, name) VALUES (?1, ?2)", params![a.id, a.name]).map_err(db)?;
+            // Hits on this id can't come from a VM match (no areas.json ever listed it): a
+            // hostile run may have planted them ahead of time. A new area starts with none.
+            tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [&a.id]).map_err(db)?;
         } else {
-            tx.execute("UPDATE area SET name = ?2 WHERE id = ?1", params![a.id, a.name]).map_err(e)?;
-            tx.execute("DELETE FROM area_alias WHERE area_id = ?1", [&a.id]).map_err(e)?;
+            tx.execute("UPDATE area SET name = ?2 WHERE id = ?1", params![a.id, a.name]).map_err(db)?;
+            tx.execute("DELETE FROM area_alias WHERE area_id = ?1", [&a.id]).map_err(db)?;
         }
         for al in &a.aliases {
-            tx.execute("INSERT INTO area_alias(area_id, alias) VALUES (?1, ?2)", params![a.id, al]).map_err(e)?;
+            tx.execute("INSERT INTO area_alias(area_id, alias) VALUES (?1, ?2)", params![a.id, al]).map_err(db)?;
         }
     }
-    tx.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)", params![LAST_ID_KEY, next.to_string()]).map_err(e)?;
-    tx.commit().map_err(e)?;
-    Ok(Saved { areas: query_areas(conn).map_err(e)?, cleared_profiles: cleared })
+    tx.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)", params![LAST_ID_KEY, next.to_string()]).map_err(db)?;
+    tx.commit().map_err(db)?;
+    Ok(Saved { areas: query_areas(conn).map_err(db)?, cleared_profiles: cleared })
 }
 
 pub fn areas_value(conn: &Connection) -> rusqlite::Result<serde_json::Value> {
@@ -256,49 +364,240 @@ pub fn areas_value(conn: &Connection) -> rusqlite::Result<serde_json::Value> {
 
 /// Write `areas.json` from the tables, atomically (temp file + rename).
 pub fn write_areas_json(conn: &Connection, config_dir: &Path) -> Result<(), String> {
-    let v = areas_value(conn).map_err(e)?;
-    configfiles::write_json_atomic(&config_dir.join("areas.json"), &v).map_err(|err| format!("areas.json: {err}"))
+    let v = areas_value(conn).map_err(file_err("areas.json"))?;
+    configfiles::write_json_atomic(&config_dir.join("areas.json"), &v).map_err(file_err("areas.json"))
+}
+
+/// The DB is already saved when a config file can't be written: say so in Hebrew, log the cause.
+fn file_err<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> String {
+    move |err| {
+        log::error!("{name}: {err}");
+        err::FILE.to_string()
+    }
 }
 
 /// DB first, then the files the VM reads. If a file write fails, the DB is already saved and
 /// the error says which file; the next save writes both again.
 pub fn save_areas(conn: &Connection, list: &[Area], config_dir: &Path) -> Result<Vec<Area>, String> {
     let saved = save_areas_db(conn, list)?;
-    // Both files on every save, so a failed write is repaired by the next save. People first:
-    // a profile must never point at an area that areas.json no longer lists (a removed id
-    // still listed for a moment is harmless).
-    let v = configfiles::people_context_value(conn).map_err(e)?;
-    configfiles::write_json_atomic(&config_dir.join("people-context.json"), &v).map_err(|err| format!("people-context.json: {err}"))?;
-    write_areas_json(conn, config_dir)?;
+    write_config_files(conn, config_dir)?;
     Ok(saved.areas)
+}
+
+/// Both files on every save, so a failed write is repaired by the next save. People first:
+/// a profile must never point at an area that areas.json no longer lists (a removed id still
+/// listed for a moment is harmless).
+pub fn write_config_files(conn: &Connection, config_dir: &Path) -> Result<(), String> {
+    let v = configfiles::people_context_value(conn).map_err(file_err("people-context.json"))?;
+    configfiles::write_json_atomic(&config_dir.join("people-context.json"), &v).map_err(file_err("people-context.json"))?;
+    write_areas_json(conn, config_dir)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_areas(state: State<'_, AppState>) -> Result<Vec<Area>, String> {
-    query_areas(&*state.conn()?).map_err(e)
+    query_areas(&*state.conn()?).map_err(|err| {
+        log::error!("list_areas: {err}");
+        err::LOAD.to_string()
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn set_areas(state: State<'_, AppState>, list: Vec<Area>) -> Result<Vec<Area>, String> {
     let conn = state.conn()?;
-    let areas = save_areas(&conn, &list, &paths::config_dir())?;
-    // Area notes and names in the vault follow the change (VAULT-4: logged, never an error here).
+    let saved = save_areas_db(&conn, &list)?;
+    // The DB is committed: the vault follows it even if a config file write fails
+    // (VAULT-4: its own errors are logged, never returned).
+    let files = write_config_files(&conn, &paths::config_dir());
     if let Err(err) = crate::vault::rebuild(&conn) {
         log::warn!("vault after area change: {err}");
     }
-    Ok(areas)
+    files.map(|()| saved.areas)
+}
+
+/// AREA-3: one area's level, over the last `area_window_h` hours.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreaLevel {
+    pub id: String,
+    pub name: String,
+    /// Max threat (0-10) among the area's mails in the window; 0 if none.
+    pub level: i64,
+    pub mail_count: i64,
+    pub people_count: i64,
+    pub window_h: i64,
+}
+
+/// One mail of an area (AREA-4), newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreaMail {
+    pub gmail_id: String,
+    pub person_email: String,
+    pub person_name: Option<String>,
+    pub subject: String,
+    pub summary_he: Option<String>,
+    pub original_sent_at: String,
+    pub threat: Option<i64>,
+    /// "mail" (an alias was named) or "profile" (AREA-2b: the sender's current area).
+    pub source: &'static str,
+    pub in_window: bool,
+}
+
+pub const AREA_MAILS_LIMIT: usize = 200;
+
+/// AREA-3 time base (PO, PRD §12.2): when the mail reached the central inbox (Gmail
+/// `internal_date`), never the sender-controlled `Date:` header. In fixture mode, where
+/// `internal_date` is NULL, the send time is used, clamped to no later than now. "Now" is taken
+/// as the earlier of the current time and the mail's ingest time: clamping to the current time
+/// alone would make a future-dated mail look brand new on every evaluation, so it would never
+/// leave the window. `None` if no time is usable.
+// PRD AREA-3 clamps internal_date to "no later than now". It is clamped to the earlier of now
+// and the first ingest time here, which also meets that and keeps a future value from a
+// compromised run from pinning an area (the same reason as the fixture-mode clamp).
+pub fn received_at(
+    internal_ms: Option<i64>,
+    sent_raw: &str,
+    ingested_raw: &str,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let now = now.fixed_offset();
+    let cap = chrono::DateTime::parse_from_rfc3339(ingested_raw).map_or(now, |i| i.min(now));
+    match internal_ms {
+        // internal_date comes through the run, which is untrusted: never later than the ingest.
+        Some(ms) => chrono::DateTime::from_timestamp_millis(ms).map(|d| d.fixed_offset().min(cap)),
+        None => chrono::DateTime::parse_from_rfc3339(sent_raw).ok().map(|d| d.min(cap)),
+    }
+}
+
+/// Newest first by receive time; mails with no usable time last; then id.
+fn received_order(at: Option<chrono::DateTime<chrono::FixedOffset>>, id: &str) -> (bool, std::cmp::Reverse<i64>, String) {
+    (at.is_none(), std::cmp::Reverse(at.map_or(0, |d| d.timestamp_micros())), id.to_string())
+}
+
+struct Member {
+    gmail_id: String,
+    person_email: String,
+    person_name: Option<String>,
+    subject: String,
+    summary_he: Option<String>,
+    /// The `Date:` header as stored: display only.
+    sent_raw: String,
+    /// `received_at`: the window and the order.
+    at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    threat: Option<i64>,
+    /// (area id, source) per CONTRACT §6 area rule; hits on areas that no longer exist are ignored.
+    areas: Vec<(String, &'static str)>,
+}
+
+fn members(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<Member>> {
+    let mut hits: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut st = c.prepare("SELECT h.mail_gmail_id, h.area_id FROM area_hit h JOIN area a ON a.id = h.area_id")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (m, a) = row?;
+        hits.entry(m).or_default().push(a);
+    }
+    let mut st = c.prepare(
+        "SELECT m.gmail_id, m.person_email, p.name, m.subject, a.summary_he, m.original_sent_at, m.internal_date, a.threat,
+                (SELECT x.id FROM area x WHERE x.id = p.current_area_id), m.ingested_at
+         FROM mail m JOIN person p ON p.email = m.person_email LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        let sent_raw: String = r.get(5)?;
+        let ingested: String = r.get(9)?;
+        let at = received_at(r.get(6)?, &sent_raw, &ingested, now);
+        let profile_area: Option<String> = r.get(8)?;
+        Ok((
+            Member {
+                gmail_id: r.get(0)?,
+                person_email: r.get(1)?,
+                person_name: r.get(2)?,
+                subject: r.get(3)?,
+                summary_he: r.get(4)?,
+                sent_raw,
+                at,
+                threat: r.get::<_, Option<i64>>(7)?.map(|v| v.clamp(0, 10)), // run data: untrusted
+                areas: Vec::new(),
+            },
+            profile_area,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (mut m, profile_area) = row?;
+        m.areas = match hits.remove(&m.gmail_id) {
+            Some(h) => h.into_iter().map(|a| (a, "mail")).collect(),
+            None => profile_area.into_iter().map(|a| (a, "profile")).collect(),
+        };
+        if !m.areas.is_empty() {
+            out.push(m);
+        }
+    }
+    out.sort_by_cached_key(|m| received_order(m.at, &m.gmail_id));
+    Ok(out)
+}
+
+fn window_h(c: &Connection) -> i64 {
+    crate::sty::setting(c, "area_window_h", 24i64).clamp(1, 24 * 365)
+}
+
+/// AREA-3/4: every area with its level, mail count and distinct people in the window, sorted
+/// by level (highest first), then mail count, then name.
+pub fn query_levels(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<AreaLevel>> {
+    let wh = window_h(c);
+    let since = now - chrono::Duration::hours(wh);
+    let mails = members(c, now)?;
+    let mut levels: Vec<AreaLevel> = query_areas(c)?
+        .into_iter()
+        .map(|a| {
+            let mut people = HashSet::new();
+            let (mut level, mut count) = (0i64, 0i64);
+            for m in mails.iter().filter(|m| m.at.is_some_and(|d| d >= since) && m.areas.iter().any(|(id, _)| *id == a.id)) {
+                count += 1;
+                level = level.max(m.threat.unwrap_or(0));
+                people.insert(m.person_email.as_str());
+            }
+            AreaLevel { id: a.id, name: a.name, level, mail_count: count, people_count: people.len() as i64, window_h: wh }
+        })
+        .collect();
+    levels.sort_by(|x, y| y.level.cmp(&x.level).then(y.mail_count.cmp(&x.mail_count)).then(x.name.cmp(&y.name)));
+    Ok(levels)
+}
+
+/// AREA-4: the area's mails, newest first, at most AREA_MAILS_LIMIT, each marked "mail" or
+/// "profile" and whether it counts toward the current level.
+pub fn query_area_mails(c: &Connection, area_id: &str, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<AreaMail>> {
+    let since = now - chrono::Duration::hours(window_h(c));
+    Ok(members(c, now)?
+        .into_iter()
+        .filter_map(|m| {
+            let source = m.areas.iter().find(|(id, _)| id == area_id)?.1;
+            Some(AreaMail {
+                in_window: m.at.is_some_and(|d| d >= since),
+                gmail_id: m.gmail_id,
+                person_email: m.person_email,
+                person_name: m.person_name,
+                subject: m.subject,
+                summary_he: m.summary_he,
+                original_sent_at: m.sent_raw,
+                threat: m.threat,
+                source,
+            })
+        })
+        .take(AREA_MAILS_LIMIT)
+        .collect())
+}
+
+fn load_err(err: rusqlite::Error) -> String {
+    log::error!("areas: {err}");
+    err::LOAD.to_string()
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn area_levels(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let _ = state;
-    Err("not implemented".into())
+pub async fn area_levels(state: State<'_, AppState>) -> Result<Vec<AreaLevel>, String> {
+    query_levels(&*state.conn()?, chrono::Local::now()).map_err(load_err)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn area_mails(state: State<'_, AppState>, area_id: String) -> Result<serde_json::Value, String> {
-    let _ = (state, area_id);
-    Err("not implemented".into())
+pub async fn area_mails(state: State<'_, AppState>, area_id: String) -> Result<Vec<AreaMail>, String> {
+    query_area_mails(&*state.conn()?, &area_id, chrono::Local::now()).map_err(load_err)
 }
 
 #[cfg(test)]

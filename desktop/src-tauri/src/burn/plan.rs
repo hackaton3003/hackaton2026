@@ -19,9 +19,10 @@ pub const DEVICE: &str = "/dev/sr0";
 /// BRN-3: at most 16 characters, the most Windows shows for a disc name (PO, 2026-12-21).
 pub const LABEL_MAX: usize = 16;
 /// The longest suffix a name can get: "Image"/"Video" (5) + up to 4 digits + "From" (4) + "." and an
-/// extension of up to 10 (11). The disc name is cut to fit beside it, the same for every week and
-/// every disc, so the discs of a split week always match (B's names are at most 64 characters).
-const NAME_SUFFIX_MAX: usize = 5 + 4 + 4 + 11;
+/// extension of up to 10 (11) + ".bin" (4, BRN-11). The disc name is cut to fit beside it, the same for
+/// every week and every disc, so the discs of a split week always match (B's names are at most 64
+/// characters).
+const NAME_SUFFIX_MAX: usize = 5 + 4 + 4 + 11 + 4;
 pub const NAME_MAX_UNITS: usize = JOLIET_MAX - NAME_SUFFIX_MAX;
 const BOM_BYTES: u64 = 3;
 /// Fixed lines of one text block (from, date, count, "Details Gmail Added", "THE MAIL ITSELF",
@@ -207,6 +208,17 @@ const MIME_EXT: &[(&str, &str)] = &[
     ("text/plain", "txt"),
 ];
 
+/// BRN-11: extensions Windows acts on when a folder is browsed or a file is clicked (the PRD's list).
+/// An attachment with one of them keeps its name with `.bin` appended. The same list as stage.py's.
+pub const WINDOWS_ACTIVE: [&str; 20] = [
+    "url", "lnk", "scf", "exe", "hta", "js", "vbs", "bat", "cmd", "ps1", "scr", "pif", "com", "msi", "jar",
+    "wsf", "reg", "cpl", "library-ms", "search-ms",
+];
+
+pub fn is_windows_active(e: &str) -> bool {
+    WINDOWS_ACTIVE.contains(&e)
+}
+
 fn ok_ext(e: &str) -> bool {
     (1..=10).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && e != "eml"
 }
@@ -216,7 +228,7 @@ fn ok_ext(e: &str) -> bool {
 pub fn extension(a: &SrcAttachment) -> Option<String> {
     if let Some((_, e)) = a.original_name.rsplit_once('.') {
         let e = e.to_lowercase();
-        if ok_ext(&e) {
+        if ok_ext(&e) || is_windows_active(&e) {
             return Some(e);
         }
     }
@@ -297,7 +309,13 @@ pub fn plan_week(person_name: Option<&str>, mut mails: Vec<SrcMail>, limit: u64)
 
 fn attachment_name(a: &SrcAttachment, n: usize, person_name: &str) -> String {
     match extension(a) {
+        // BRN-11: kept, but Windows must not open, run or fetch icons for it: ".bin" after the extension
+        Some(e) if is_windows_active(&e) => format!("{}{n}From{person_name}.{e}.bin", a.type_group),
         Some(e) => format!("{}{n}From{person_name}.{e}", a.type_group),
+        // no extension of its own: the name must not end in one Windows acts on either ("Dan.exe")
+        None if person_name.rsplit_once('.').is_some_and(|(_, last)| is_windows_active(&last.to_lowercase())) => {
+            format!("{}{n}From{person_name}.bin", a.type_group)
+        }
         None => format!("{}{n}From{person_name}", a.type_group),
     }
 }
@@ -386,6 +404,56 @@ mod tests {
     }
 
     #[test]
+    fn windows_active_extensions_get_bin_appended() {
+        let mails = vec![mail(
+            "a",
+            "2026-12-14T10:00:00+02:00",
+            vec![
+                att(0, "evil.URL", "File", 1),
+                att(1, "setup.exe", "File", 1),
+                att(2, "folder.library-ms", "File", 1),
+                att(3, "x.search-ms", "File", 1),
+                att(4, "already.bin", "File", 1),
+                att(5, "note.pdf", "PDF", 1),
+                att(6, "run.ps1.txt", "File", 1), // the last extension counts: txt
+                att(7, "doc.js.", "File", 1),     // nothing after the last dot: no extension
+            ],
+        )];
+        let p = plan_week(Some("Dan"), mails, PAYLOAD_LIMIT).unwrap();
+        assert_eq!(
+            names(&p.discs[0]),
+            [
+                "File1FromDan.url.bin", "File2FromDan.exe.bin", "File3FromDan.library-ms.bin",
+                "File4FromDan.search-ms.bin", "File5FromDan.bin", "PDF1FromDan.pdf", "File6FromDan.txt",
+                "File7FromDan",
+            ]
+        );
+        for e in ["url", "lnk", "scf", "exe", "hta", "js", "vbs", "bat", "cmd", "ps1", "scr", "pif", "com", "msi",
+            "jar", "wsf", "reg", "cpl", "library-ms", "search-ms"] {
+            assert!(is_windows_active(e), "{e}");
+        }
+        assert!(!is_windows_active("pdf") && !is_windows_active("bin") && !is_windows_active("URL"));
+    }
+
+    #[test]
+    fn a_person_name_ending_in_a_windows_extension_gets_bin_too() {
+        let mails = vec![mail("a", "2026-12-14T10:00:00+02:00", vec![att(0, "noext", "File", 1), att(1, "x.pdf", "PDF", 1)])];
+        let p = plan_week(Some("Dan.EXE"), mails, PAYLOAD_LIMIT).unwrap();
+        assert_eq!(names(&p.discs[0]), ["File1FromDan.EXE.bin", "PDF1FromDan.EXE.pdf"]);
+    }
+
+    #[test]
+    fn the_longest_names_still_fit_joliet() {
+        let long = "ש".repeat(NAME_MAX_UNITS);
+        let name = sanitize(&long);
+        let a = att(0, &format!("x.{}", "library-ms"), "Image", 1);
+        let n = attachment_name(&a, 9999, &name);
+        assert!(n.encode_utf16().count() <= JOLIET_MAX, "{} units", n.encode_utf16().count());
+        let b = att(1, "x.abcdefghij", "Video", 1);
+        assert!(attachment_name(&b, 9999, &name).encode_utf16().count() <= JOLIET_MAX);
+    }
+
+    #[test]
     fn sort_is_by_instant_not_text() {
         // 09:30+00:00 is later than 10:00+02:00 (08:00 UTC), although its text sorts first
         let mails = vec![
@@ -469,8 +537,8 @@ mod tests {
         let mails = vec![mail("a", "2026-12-14T10:00:00+02:00", vec![att(0, "f.abcdefghij", "Image", 1)])];
         let p = plan_week(Some(&long), mails, PAYLOAD_LIMIT).unwrap();
         assert_eq!(utf16_len(&p.person_name), NAME_MAX_UNITS);
-        // the worst name: 4-digit counter and a 10-character extension
-        let worst = format!("Image9999From{}.abcdefghij", p.person_name);
+        // the worst name: 4-digit counter and the longest extension with BRN-11's ".bin" after it
+        let worst = format!("Image9999From{}.library-ms.bin", p.person_name);
         assert_eq!(utf16_len(&worst), JOLIET_MAX);
         for n in names(&p.discs[0]).iter().chain([&text_name(&p.person_name)]) {
             assert!(utf16_len(n) <= JOLIET_MAX, "{n}");
