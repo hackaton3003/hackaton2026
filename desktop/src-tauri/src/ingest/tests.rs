@@ -77,7 +77,7 @@ impl RunBuilder {
     pub fn attachment(&self, id: &str, idx: i64, path: &str) -> &Self {
         self.conn
             .execute(
-                "INSERT INTO attachment VALUES (?1, ?2, 'a.pdf', 'application/pdf', 'application/pdf', 'PDF', 10, 'abc', ?3, 'read')",
+                "INSERT INTO attachment VALUES (?1, ?2, 'a.pdf', 'application/pdf', 'application/pdf', 'PDF', 10, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?3, 'read')",
                 params![id, idx, path],
             )
             .unwrap();
@@ -208,4 +208,38 @@ fn not_ready_without_done_and_unsafe_paths_rejected() {
     assert_eq!(out.error.unwrap().code, "INVALID_RUN");
     assert_eq!(count(&app, "SELECT count(*) FROM mail"), 0);
     assert!(pending_run_dirs(&app, tmp.path()).is_empty(), "an invalid run is recorded, not retried");
+}
+
+#[test]
+fn hostile_runs_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_db();
+
+    // A symlinked attachment pointing at a host file.
+    let rb = RunBuilder::new(tmp.path(), "20261221T110000Z", "ok", None);
+    rb.mail("s1", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.attachment("s1", 0, "attachments/s1/0");
+    std::fs::create_dir_all(rb.dir.join("attachments/s1")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", rb.dir.join("attachments/s1/0")).unwrap();
+    let d = rb.done();
+    assert_eq!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.unwrap().code, "INVALID_RUN");
+
+    // An enum value outside the contract (the VM's CHECKs are not trusted).
+    let rb = RunBuilder::new(tmp.path(), "20261221T111000Z", "ok", None);
+    rb.mail("s2", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.conn.execute_batch("PRAGMA ignore_check_constraints = ON;").unwrap();
+    rb.conn.execute("UPDATE mail SET attribution_method = '../x'", []).unwrap();
+    let d = rb.done();
+    assert_eq!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.unwrap().code, "INVALID_RUN");
+
+    // A week_start that is not a Sunday (BRN-2).
+    let rb = RunBuilder::new(tmp.path(), "20261221T112000Z", "ok", None);
+    rb.mail("s3", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.conn.execute("UPDATE mail SET week_start = '2026-12-21'", []).unwrap();
+    let d = rb.done();
+    assert_eq!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.unwrap().code, "INVALID_RUN");
+
+    assert_eq!(count(&app, "SELECT count(*) FROM mail"), 0);
+    // The immutable open leaves no -wal/-shm files in the VM's run dir.
+    assert!(!d.join("run.sqlite-wal").exists() && !d.join("run.sqlite-shm").exists());
 }

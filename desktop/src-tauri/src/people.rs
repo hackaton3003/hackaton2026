@@ -53,10 +53,19 @@ pub fn validate_name(name: Option<&str>) -> Result<Option<String>, String> {
     if n.chars().count() > NAME_MAX {
         return Err(format!("name longer than {NAME_MAX} characters"));
     }
-    if n.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c)) {
+    if n.chars().any(|c| c.is_control() || is_format_char(c) || "/\\:*?\"<>|".contains(c)) {
         return Err("name contains a forbidden character".into());
     }
+    if n.starts_with('.') {
+        return Err("name may not start with a dot".into());
+    }
     Ok(Some(n.to_string()))
+}
+
+/// Invisible format characters (bidi overrides and isolates, zero-width, BOM, soft hyphen,
+/// Arabic letter mark). The name ends up in disc file names, so they are refused.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c as u32, 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
 }
 
 fn person_exists(conn: &Connection, email: &str) -> rusqlite::Result<bool> {
@@ -145,6 +154,8 @@ mod tests {
         set_name(&c, "W@example.com", Some(" דנה ")).unwrap();
         assert_eq!(query_people(&c).unwrap()[0].name.as_deref(), Some("דנה"));
         assert!(set_name(&c, "w@example.com", Some("a/b")).is_err());
+        assert!(set_name(&c, "w@example.com", Some("abc\u{202E}fdp.exe")).is_err());
+        assert!(set_name(&c, "w@example.com", Some("..")).is_err());
         assert!(set_name(&c, "nobody@example.com", Some("x")).is_err());
         set_name(&c, "w@example.com", Some("  ")).unwrap();
         assert_eq!(query_people(&c).unwrap()[0].name, None);

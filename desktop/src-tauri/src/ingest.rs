@@ -112,20 +112,122 @@ struct RunData {
     triggers: Vec<TrigIn>,
 }
 
-/// Joins an untrusted relative path onto the run dir; only plain path components are allowed.
+static GMAIL_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,128}$").unwrap());
+static SHA256: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
+
+/// Joins an untrusted relative path onto the run dir. Only plain components are allowed, and
+/// no existing component may be a symlink (a VM could point one at a host file).
 fn safe_join(run_dir: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if rel.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(format!("unsafe path in run.sqlite: {rel:?}"));
     }
-    Ok(run_dir.join(p))
+    let mut cur = run_dir.to_path_buf();
+    for c in p.components() {
+        cur.push(c);
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() {
+                return Err(format!("symlink in run dir: {rel:?}"));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn is_regular_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| m.file_type().is_file()).unwrap_or(false)
+}
+
+fn check(ok: bool, what: &str, v: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid {what} in run.sqlite: {:?}", v.chars().take(80).collect::<String>()))
+    }
+}
+
+fn is_sunday(day: &str) -> bool {
+    use chrono::Datelike;
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .map(|d| day.len() == 10 && d.weekday() == chrono::Weekday::Sun)
+        .unwrap_or(false)
+}
+
+/// The VM's CHECK constraints are not trusted: every enum, id and week is checked again here.
+fn validate(d: &RunData) -> Result<(), String> {
+    check(matches!(d.info.source.as_str(), "gmail" | "fixtures"), "source", &d.info.source)?;
+    check(matches!(d.info.result.as_str(), "ok" | "error"), "result", &d.info.result)?;
+    for m in &d.mails {
+        check(GMAIL_ID.is_match(&m.gmail_id), "gmail_id", &m.gmail_id)?;
+        check(
+            matches!(m.attribution_method.as_str(), "attached" | "inline" | "autoforward" | "direct"),
+            "attribution_method",
+            &m.attribution_method,
+        )?;
+        check(matches!(m.date_source.as_str(), "header" | "gmail_internal"), "date_source", &m.date_source)?;
+        check(
+            matches!(m.analysis_state.as_str(), "analyzed" | "pending_analysis" | "failed"),
+            "analysis_state",
+            &m.analysis_state,
+        )?;
+        check(is_sunday(&m.week_start), "week_start", &m.week_start)?;
+        check(m.person_email.len() <= 320 && !m.person_email.chars().any(char::is_control), "person_email", &m.person_email)?;
+    }
+    for a in &d.atts {
+        check(GMAIL_ID.is_match(&a.mail), "attachment mail id", &a.mail)?;
+        check(matches!(a.type_group.as_str(), "Image" | "Video" | "PDF" | "File"), "type_group", &a.type_group)?;
+        check(
+            matches!(a.text_status.as_str(), "read" | "not_read_too_large" | "not_read_type" | "error"),
+            "text_status",
+            &a.text_status,
+        )?;
+        check(a.idx >= 0 && a.size >= 0, "attachment idx/size", &a.idx.to_string())?;
+        check(SHA256.is_match(&a.sha256), "sha256", &a.sha256)?;
+    }
+    for (email, _) in &d.people {
+        check(email.len() <= 320 && !email.chars().any(char::is_control), "person email", email)?;
+    }
+    Ok(())
+}
+
+/// `file:` URI for an untrusted DB, opened immutable so SQLite never writes -wal/-shm files
+/// into the VM's run dir.
+fn immutable_uri(path: &Path) -> String {
+    let mut out = String::from("file:");
+    for b in path.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out + "?immutable=1"
 }
 
 fn read_run(run_dir: &Path) -> Result<RunData, String> {
     let db_path = run_dir.join("run.sqlite");
-    let r = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|e| format!("cannot open run.sqlite: {e}"))?;
+    if !is_regular_file(&db_path) {
+        return Err("run.sqlite is missing or not a regular file".into());
+    }
+    let r = Connection::open_with_flags(
+        immutable_uri(&db_path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("cannot open run.sqlite: {e}"))?;
     let q = |e: rusqlite::Error| format!("run.sqlite: {e}");
+    r.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(q)?;
+    r.pragma_update(None, "trusted_schema", "OFF").map_err(q)?;
+    // Every table we read must be a real table, not a view over SQL functions.
+    let non_tables: i64 = r
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type != 'table' AND type != 'index' AND type != 'trigger'",
+            [],
+            |x| x.get(0),
+        )
+        .map_err(q)?;
+    if non_tables > 0 {
+        return Err("run.sqlite contains views".into());
+    }
 
     let info = r
         .query_row(
@@ -296,7 +398,9 @@ fn read_run(run_dir: &Path) -> Result<RunData, String> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(q)?;
 
-    Ok(RunData { info, people, mails, atts, analyses, keyword_hits, area_hits, triggers })
+    let data = RunData { info, people, mails, atts, analyses, keyword_hits, area_hits, triggers };
+    validate(&data)?;
+    Ok(data)
 }
 
 pub fn already_ingested(conn: &Connection, run_id: &str) -> rusqlite::Result<bool> {
@@ -315,7 +419,8 @@ fn record_invalid(conn: &Connection, run_id: &str, message: &str) -> rusqlite::R
 /// Ingests one finished run dir. Returns `Ok(None)` when it is not ready or already ingested.
 pub fn ingest_run_dir(conn: &mut Connection, run_dir: &Path) -> Result<Option<Outcome>, String> {
     let run_id = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-    if !RUN_ID.is_match(&run_id) || !run_dir.join("DONE").is_file() {
+    let dir_ok = std::fs::symlink_metadata(run_dir).map(|m| m.file_type().is_dir()).unwrap_or(false);
+    if !RUN_ID.is_match(&run_id) || !dir_ok || !is_regular_file(&run_dir.join("DONE")) {
         return Ok(None);
     }
     if already_ingested(conn, &run_id).map_err(|e| e.to_string())? {
@@ -328,20 +433,26 @@ pub fn ingest_run_dir(conn: &mut Connection, run_dir: &Path) -> Result<Option<Ou
     };
     let data = match data {
         Ok(d) => d,
-        Err(msg) => {
-            log::error!("ingest {run_id}: {msg}");
-            record_invalid(conn, &run_id, &msg).map_err(|e| e.to_string())?;
-            return Ok(Some(Outcome {
-                run_id,
-                result: "error".into(),
-                error: Some(RunErrorEvent { code: "INVALID_RUN".into(), message: msg }),
-                new: 0,
-                new_important: 0,
-                new_analyzed: 0,
-            }));
-        }
+        Err(msg) => return invalid(conn, run_id, msg),
     };
-    write_run(conn, data).map(Some).map_err(|e| format!("ingest {run_id}: {e}"))
+    match write_run(conn, data) {
+        Ok(o) => Ok(Some(o)),
+        // The transaction was rolled back; record the run so it is shown, not retried forever.
+        Err(err) => invalid(conn, run_id, format!("cannot store run: {err}")),
+    }
+}
+
+fn invalid(conn: &Connection, run_id: String, msg: String) -> Result<Option<Outcome>, String> {
+    log::error!("ingest {run_id}: {msg}");
+    record_invalid(conn, &run_id, &msg).map_err(|e| e.to_string())?;
+    Ok(Some(Outcome {
+        run_id,
+        result: "error".into(),
+        error: Some(RunErrorEvent { code: "INVALID_RUN".into(), message: msg }),
+        new: 0,
+        new_important: 0,
+        new_analyzed: 0,
+    }))
 }
 
 fn write_run(conn: &mut Connection, d: RunData) -> rusqlite::Result<Outcome> {
@@ -538,8 +649,8 @@ pub fn pending_run_dirs(conn: &Connection, runs: &Path) -> Vec<PathBuf> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
-            p.is_dir()
-                && p.join("DONE").is_file()
+            std::fs::symlink_metadata(p).map(|m| m.file_type().is_dir()).unwrap_or(false)
+                && is_regular_file(&p.join("DONE"))
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| RUN_ID.is_match(n))
         })
         .filter(|p| {
