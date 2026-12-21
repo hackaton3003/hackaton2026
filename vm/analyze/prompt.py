@@ -65,10 +65,16 @@ _TABLE: dict[int, str | None] = dict.fromkeys(
 )
 _TABLE.update({0x85: "\n", 0x2028: "\n", 0x2029: "\n"})
 # The core of all four marker families (EMAIL_CONTENT, END_EMAIL_CONTENT, OPERATOR_CONTEXT, END_OPERATOR_CONTEXT)
-# with any separators/case, plus an " id=..." attribute. Angle-bracket runs are shortened separately. No leading
-# optional run, so matching stays linear on long runs of spaces or brackets.
+# in any case, plus an " id=..." attribute. Between the words any separator counts when the marker sits in fence
+# position (right after a `<`, or right before a `>` or `id=`); elsewhere the separator must be empty or have a
+# non-space character, so the ordinary words "the email content" / "operator context" in prose stay (PR #12 low;
+# mail text can't hold `<<<` anyway, see below). Angle-bracket runs are shortened separately. Every alternative
+# is linear: separator runs are scanned once per start, and the fence-position starts need a `<` just before.
+_SEP = r"(?:[ \t]*(?:[^\w\s]|_)[\W_]*)?"
+_LOOSE = r"(?:end[\W_]*)?(?:email[\W_]*content|operator[\W_]*context)"
+_STRICT = rf"(?:end{_SEP})?(?:email{_SEP}content|operator{_SEP}context)"
 _MARKER = re.compile(
-    r"(?:end[\W_]*)?(?:email[\W_]*content|operator[\W_]*context)(?:[ \t]*id[ \t]*=[^<>\s]*)?",
+    rf"(?:(?<=<)[ \t]*{_LOOSE}|{_LOOSE}(?=[ \t]*(?:>|id[ \t]*=))|{_STRICT})(?:[ \t]*id[ \t]*=[^<>\s]*)?",
     re.IGNORECASE,
 )
 _LT_RUN = re.compile(r"<{3,}")
@@ -119,11 +125,13 @@ def _cap_bytes(s: str, limit: int) -> tuple[str, bool]:
 
 def _content(mail: MailForAnalysis) -> tuple[str, bool]:
     a = mail.attribution
-    raw = [("Subject: ", a.subject), ("\n\n", a.body_text)]
-    for att in mail.attachments:
-        if att.text_status == "read" and att.text.strip():
-            raw.append((f"\n\n[Attachment {att.idx + 1}: {_name(att.original_name)} ({att.type_group})]\n", att.text))
+    raw = [("Subject: ", a.subject), ("\n\n", mail.visible_text or a.body_text)]  # AN-8: the whole visible text
     truncated = False
+    for att in mail.attachments:
+        # text cut at an extraction limit (not_read_too_large) still goes in, and the metadata says truncated
+        if att.text_status in ("read", "not_read_too_large") and att.text.strip():
+            raw.append((f"\n\n[Attachment {att.idx + 1}: {_name(att.original_name)} ({att.type_group})]\n", att.text))
+            truncated |= att.text_status == "not_read_too_large"
     parts = []
     for label, text in raw:
         # Cap, normalize, cap again: NFKC can expand a character up to 18x (U+FDFA), so the second cap bounds

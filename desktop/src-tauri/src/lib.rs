@@ -1,4 +1,4 @@
-//! Mail Sentinel desktop app (PRD §7). Command registration and startup.
+//! Talos desktop app (PRD §7; project name Mail Sentinel). Command registration and startup.
 //!
 //! Shared file, owned by track B (CONTRACT §1). Every command in CONTRACT §7 is registered here;
 //! C and D fill in their own modules (`burn`, `incident`, `sty`, `area`, `vault`) without editing
@@ -11,6 +11,7 @@ pub mod ingest;
 pub mod mail;
 pub mod paths;
 pub mod people;
+pub mod scheduler;
 pub mod push;
 pub mod state;
 pub mod strings;
@@ -53,6 +54,7 @@ pub fn run() {
                 app.handle().clone(),
                 ingest::Ctx { db: Arc::clone(&db), warnings: Arc::clone(&warnings), last_push: Arc::clone(&last_push) },
             );
+            scheduler::start_watcher(app.handle().clone());
             app.manage(AppState { db, warnings, last_push });
             Ok(())
         })
@@ -70,6 +72,7 @@ pub fn run() {
             config::get_settings,
             config::set_settings,
             config::run_status,
+            scheduler::request_run,
             push::push_test,
             // C
             burn::list_weeks,
@@ -87,5 +90,5 @@ pub fn run() {
             area::area_mails,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Mail Sentinel");
+        .expect("error while running Talos");
 }

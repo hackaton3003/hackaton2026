@@ -1,4 +1,4 @@
-import { Plus, X } from "lucide-react";
+import { AlertTriangle, Loader2, Play, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errText } from "@/api";
 import { Badge } from "@/components/ui/badge";
@@ -12,7 +12,7 @@ import { useAsync } from "@/hooks/useAsync";
 import { useAppStatus } from "@/hooks/useAppStatus";
 import { cn, formatDateTime } from "@/lib/utils";
 import { he, runErrorText } from "@/strings.he";
-import type { Settings } from "@/types";
+import type { SchedulerStatus, Settings } from "@/types";
 
 type Msg = { ok: boolean; text: string } | null;
 
@@ -95,22 +95,25 @@ function KeywordsCard() {
   );
 }
 
-function NumberField({ id, label, value, onChange, step = 1, min, max }: { id: string; label: string; value: string; onChange: (v: string) => void; step?: number; min?: number; max?: number }) {
+function NumberField({ id, label, value, onChange, step = 1, min, max, errorId }: { id: string; label: string; value: string; onChange: (v: string) => void; step?: number; min?: number; max?: number; errorId?: string }) {
   return (
     <div className="flex flex-col gap-1.5">
       <Label htmlFor={id}>{label}</Label>
-      <Input id={id} type="number" dir="ltr" className="w-32 text-end" value={value} step={step} min={min} max={max} onChange={(e) => onChange(e.target.value)} />
+      <Input id={id} type="number" dir="ltr" className={cn("w-32 text-end", errorId && "border-threat")} value={value} step={step} min={min} max={max} aria-invalid={!!errorId} aria-describedby={errorId} onChange={(e) => onChange(e.target.value)} />
     </div>
   );
 }
 
 /** A card that edits some keys of the `settings` table and saves them together. */
-function SettingsCard({ title, description, keys, settings, onSaved, children }: {
+function SettingsCard({ title, description, keys, settings, onSaved, validate, children }: {
   title: string;
   description?: string;
-  keys: { key: string; label: string; step?: number; min?: number; max?: number; text?: boolean }[];
+  /** `max` may depend on the draft (e.g. the jitter's max follows the interval being edited). */
+  keys: { key: string; label: string; step?: number; min?: number; max?: number | ((draft: Settings) => number); text?: boolean }[];
   settings: Settings;
   onSaved: (s: Settings) => void;
+  /** Returns a Hebrew error for the draft (and the key it is about), or null when it can be saved. */
+  validate?: (draft: Settings) => { key: string; text: string } | null;
   children?: ReactNode;
 }) {
   const [draft, setDraft] = useState<Settings>({});
@@ -121,6 +124,8 @@ function SettingsCard({ title, description, keys, settings, onSaved, children }:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings]);
   const dirty = keys.some(({ key }) => (draft[key] ?? "") !== (settings[key] ?? ""));
+  const invalid = dirty && validate ? validate(draft) : null;
+  const errId = `err-${keys[0]?.key}`;
 
   async function save() {
     setBusy(true);
@@ -131,7 +136,8 @@ function SettingsCard({ title, description, keys, settings, onSaved, children }:
       onSaved({ ...settings, ...changed });
       setMsg({ ok: true, text: he.common.saved });
     } catch (e) {
-      setMsg({ ok: false, text: `${he.errors.save}: ${errText(e)}` });
+      const t = errText(e);
+      setMsg({ ok: false, text: `${he.errors.save}: ${t.startsWith("invalid value for") ? he.errors.invalidValue : t}` });
     } finally {
       setBusy(false);
     }
@@ -144,7 +150,9 @@ function SettingsCard({ title, description, keys, settings, onSaved, children }:
         {description && <CardDescription>{description}</CardDescription>}
       </CardHeader>
       <CardContent>
+        {/* noValidate: our own Hebrew checks (and Rust's) decide, not the webview's bubbles. */}
         <form
+          noValidate
           className="flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault();
@@ -159,13 +167,18 @@ function SettingsCard({ title, description, keys, settings, onSaved, children }:
                   <Input id={`s-${k.key}`} dir="ltr" className="w-72" value={draft[k.key] ?? ""} onChange={(e) => setDraft({ ...draft, [k.key]: e.target.value })} />
                 </div>
               ) : (
-                <NumberField key={k.key} id={`s-${k.key}`} label={k.label} value={draft[k.key] ?? ""} step={k.step} min={k.min} max={k.max} onChange={(v) => setDraft({ ...draft, [k.key]: v })} />
+                <NumberField key={k.key} id={`s-${k.key}`} label={k.label} value={draft[k.key] ?? ""} step={k.step} min={k.min} max={typeof k.max === "function" ? k.max(draft) : k.max} errorId={invalid?.key === k.key ? errId : undefined} onChange={(v) => setDraft({ ...draft, [k.key]: v })} />
               ),
             )}
           </div>
           {children}
+          {validate && (
+            <p id={errId} aria-live="polite" className="min-h-5 text-sm text-threat">
+              {invalid?.text}
+            </p>
+          )}
           <div className="flex items-center gap-3">
-            <Button type="submit" disabled={busy || !dirty}>
+            <Button type="submit" disabled={busy || !dirty || !!invalid}>
               {he.common.save}
             </Button>
             <StatusLine msg={msg} />
@@ -176,14 +189,117 @@ function SettingsCard({ title, description, keys, settings, onSaved, children }:
   );
 }
 
+const isInt = (v: string | undefined) => v !== undefined && /^\s*\d+\s*$/.test(v);
+
+/** SCHED-1/2: interval 2–240, jitter 0 to interval − 1 (checked again in Rust). */
+export function patrolError(d: Settings): { key: string; text: string } | null {
+  const i = Number(d.patrol_interval_min);
+  if (!isInt(d.patrol_interval_min) || i < 2 || i > 240) return { key: "patrol_interval_min", text: he.rules.patrolIntervalInvalid };
+  const j = Number(d.patrol_jitter_min);
+  if (!isInt(d.patrol_jitter_min) || j < 0 || j >= i) return { key: "patrol_jitter_min", text: he.rules.patrolJitterInvalid(i - 1) };
+  return null;
+}
+
+/** SCHED-3/4: "run now", disabled with its reason while a run is active or a request waits. */
+function RunNowButton() {
+  const { status, refresh } = useAppStatus();
+  const [msg, setMsg] = useState<Msg>(null);
+  const [busy, setBusy] = useState(false);
+  const sch = status?.scheduler;
+  // Clear "starting in a few seconds" once the host has acted on the request: it started a
+  // run, tried and failed its check (SCHED-7), or the request is no longer pending.
+  const pending = sch?.request_pending;
+  useEffect(() => {
+    if (pending === false) setMsg((m) => (m?.ok ? null : m));
+  }, [pending]);
+  useEffect(() => {
+    setMsg((m) => (m?.ok ? null : m));
+  }, [sch?.last_attempt_at, sch?.last_started_at, sch?.running]);
+  const failed = failedCheck(sch);
+  const reason = !sch
+    ? he.common.loading
+    : sch.running
+      ? he.rules.runNowBusyRunning
+      : sch.request_pending && !msg?.ok
+        ? he.rules.runNowBusyPending
+        : null;
+
+  const unavailable = busy || !sch || sch.running || sch.request_pending;
+  async function run() {
+    if (unavailable) return; // aria-disabled keeps the button focusable, so guard here
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.requestRun();
+      setMsg({ ok: true, text: he.rules.runNowRequested });
+    } catch (e) {
+      const t = errText(e);
+      setMsg({ ok: false, text: t === "busy" ? he.rules.runNowBusy : `${he.rules.runNowFailed}: ${t}` });
+    } finally {
+      setBusy(false);
+      void refresh();
+    }
+  }
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      {/* aria-disabled, not disabled: the button stays focusable, so its reason is read out. */}
+      <Button
+        type="button"
+        variant="secondary"
+        onClick={() => void run()}
+        aria-disabled={unavailable}
+        aria-describedby={cn("run-now-reason", failed && !msg && !sch?.running && "run-now-check", sch?.request_stale && !msg && "run-now-stale")}
+        className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
+      >
+        {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Play aria-hidden />}
+        {he.rules.runNow}
+      </Button>
+      <p id="run-now-reason" role="status" className={cn("text-sm", msg ? (msg.ok ? "text-ok" : "text-threat") : "text-muted-foreground")}>
+        {msg?.text ?? reason}
+      </p>
+      {sch?.request_stale && !msg && (
+        <p id="run-now-stale" className="flex items-center gap-1.5 text-sm text-urgency">
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
+          {he.rules.requestStale}
+        </p>
+      )}
+      {failed && !msg && !sch?.running && (
+        <p id="run-now-check" className="flex items-center gap-1.5 text-sm text-urgency">
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
+          {he.rules.checkFailed}: {runErrorText(failed.code)}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** SCHED-7: a failed reachability check that is newer than the last run started. */
+function failedCheck(sch: SchedulerStatus | undefined): { code: string | null; at: string | null } | null {
+  const c = sch?.last_check;
+  if (!c || c.ok) return null;
+  const at = c.at ? Date.parse(c.at) : NaN;
+  const started = sch?.last_started_at ? Date.parse(sch.last_started_at) : NaN;
+  if (Number.isFinite(started) && !(at > started)) return null;
+  return { code: c.code, at: c.at };
+}
+
+/** The host's next run time is more than 2 minutes in the past and nothing runs: the timer stalled. */
+function isOverdue(next: string | null, running: boolean): boolean {
+  if (!next || running) return false;
+  const t = Date.parse(next);
+  return Number.isFinite(t) && Date.now() - t > 120_000;
+}
+
 function RunStatusCard() {
   const { status } = useAppStatus();
   if (!status) return <LoadingState label={he.common.loading} />;
   const r = status.last_run;
   return (
     <Card>
-      <CardHeader>
+      <CardHeader className="flex-row flex-wrap items-start justify-between gap-4">
         <CardTitle>{he.rules.runStatus}</CardTitle>
+        <RunNowButton />
       </CardHeader>
       <CardContent>
         {!r ? (
@@ -199,10 +315,67 @@ function RunStatusCard() {
               {r.result === "ok" ? <Badge variant="ok">{he.rules.resultOk}</Badge> : <Badge variant="threat">{he.rules.resultError}</Badge>}
               {r.result === "error" && <span>{runErrorText(r.error_code)}</span>}
               {r.first_run && <span className="text-muted-foreground">{he.rules.firstRun}</span>}
+              {r.result === "ok" && r.error_code === "SKIPPED_MAILS" && <Badge variant="warn">{runErrorText(r.error_code)}</Badge>}
             </dd>
           </dl>
         )}
         <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+          <dt className="text-muted-foreground">{he.rules.schedState}</dt>
+          <dd>
+            {status.scheduler.running ? (
+              <Badge variant="keyword">
+                <Loader2 className="size-3 animate-spin" aria-hidden />
+                {status.scheduler.last_started_at ? (
+                  <>
+                    {he.rules.schedRunning} <bdi>{formatDateTime(status.scheduler.last_started_at)}</bdi>
+                  </>
+                ) : (
+                  he.rules.schedRunningNoTime
+                )}
+              </Badge>
+            ) : (
+              <Badge variant="outline">{he.rules.schedIdle}</Badge>
+            )}
+          </dd>
+          <dt className="text-muted-foreground">{he.rules.schedRequest}</dt>
+          <dd>
+            {status.scheduler.request_pending ? (
+              <Badge variant="warn">{he.rules.schedRequestWaiting}</Badge>
+            ) : status.scheduler.request_stale ? (
+              <Badge variant="warn">
+                <AlertTriangle className="size-3" aria-hidden />
+                {he.rules.requestStale}
+              </Badge>
+            ) : (
+              he.rules.schedRequestNone
+            )}
+          </dd>
+          <dt className="text-muted-foreground">{he.rules.nextRun}</dt>
+          <dd className="flex flex-wrap items-center gap-2">
+            {status.scheduler.next_run_at ? <bdi>{formatDateTime(status.scheduler.next_run_at)}</bdi> : he.rules.nextRunUnknown}
+            {(status.scheduler.stale_running || isOverdue(status.scheduler.next_run_at, status.scheduler.running)) && (
+              <Badge variant="warn">
+                <AlertTriangle className="size-3" aria-hidden />
+                {he.rules.schedOverdue}
+              </Badge>
+            )}
+          </dd>
+          {failedCheck(status.scheduler) && (
+            <>
+              <dt className="text-muted-foreground">{he.rules.checkFailed}</dt>
+              <dd>
+                <Badge variant="warn">
+                  <AlertTriangle className="size-3" aria-hidden />
+                  {runErrorText(failedCheck(status.scheduler)?.code)}
+                </Badge>
+                {failedCheck(status.scheduler)?.at && (
+                  <span className="ms-2 text-muted-foreground">
+                    <bdi>{formatDateTime(failedCheck(status.scheduler)!.at!)}</bdi>
+                  </span>
+                )}
+              </dd>
+            </>
+          )}
           <dt className="text-muted-foreground">{he.rules.pendingCount}</dt>
           <dd className="tabular-nums">{status.pending_count}</dd>
           <dt className="text-muted-foreground">{he.rules.unhandled}</dt>
@@ -238,6 +411,17 @@ export function RulesScreen() {
         {settings.error && <ErrorState message={`${he.errors.load}: ${settings.error}`} />}
         {s && (
           <>
+            <SettingsCard
+              title={he.rules.patrol}
+              description={he.rules.patrolHint}
+              settings={s}
+              onSaved={settings.setData}
+              validate={patrolError}
+              keys={[
+                { key: "patrol_interval_min", label: he.rules.patrolInterval, min: 2, max: 240 },
+                { key: "patrol_jitter_min", label: he.rules.patrolJitter, min: 0, max: (d) => Math.max(0, (Number(d.patrol_interval_min) || 10) - 1) },
+              ]}
+            />
             <SettingsCard title={he.rules.sound} description={he.rules.soundHint} settings={s} onSaved={settings.setData} keys={[{ key: "sound_interval_min", label: he.rules.soundInterval, min: 1, max: 120 }]} />
             <SettingsCard
               title={he.rules.analysis}

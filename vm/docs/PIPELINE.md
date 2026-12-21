@@ -29,7 +29,8 @@ run()
 | Gmail raw gets | 100 mails, 180 s | `fetch/gmail.py` `MAX_FETCH`, `FETCH_BUDGET_S` |
 | Start a new analysis | `elapsed + max(60, 1.5 × slowest so far) < 480 s` | `main.ANALYZE_DEADLINE_S`, `MIN_ANALYSIS_S` |
 | Write rows at all | elapsed ≤ 510 s | `main.WRITE_DEADLINE_S` |
-| Extraction per mail | 60 s, 20 worker runs, 200k chars | `extract/attachments.py` |
+| Extraction per mail | 60 s hard (each worker gets only the time left, ≤ 20 s), 20 worker runs, 200k chars | `extract/attachments.py` |
+| Extraction at all | until 495 s; a mail cut by this is carried over with no rows (D63) | `main.EXTRACT_DEADLINE_S` |
 | One worker run | 20 s wall + 20 s CPU, 768 MB AS | `extract/attachments.py` `_limits` |
 
 ## Mail outcomes
@@ -37,8 +38,10 @@ run()
 |---|---|---|---|---|
 | `analyzed` | full + analysis + triggers | yes | – | yes |
 | `failed` (AnalysisFailed, or the mail raised) | full, or minimal for a mail that raised | yes | – | no |
+| a mail that raised **and** whose minimal row failed (D58) | none | – | yes | no |
 | `pending_analysis` (over budget / Ollama down) | full, no analysis | – | yes | no |
 | past 510 s or past the fetch cap | none | – | yes | no |
+| extraction cut by the 495 s run deadline (D63) | none | – | yes | no |
 
 With analyze @ 670c44d (not yet on this branch): ReadTimeout/5xx → `failed` (was `OllamaUnavailable`), and
 `BudgetExhausted` (under 5 s left before `deadline`) should map to `pending_analysis`. `main.py` doesn't pass

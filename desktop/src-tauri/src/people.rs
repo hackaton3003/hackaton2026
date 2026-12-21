@@ -65,7 +65,19 @@ pub fn validate_name(name: Option<&str>) -> Result<Option<String>, String> {
 /// Invisible format characters (bidi overrides and isolates, zero-width, BOM, soft hyphen,
 /// Arabic letter mark). The name ends up in disc file names, so they are refused.
 pub fn is_format_char(c: char) -> bool {
-    matches!(c as u32, 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x034F // combining grapheme joiner
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2069
+            | 0xFE00..=0xFE0F // variation selectors
+            | 0xFEFF
+            | 0xE0000..=0xE007F // tag characters
+    )
 }
 
 fn person_exists(conn: &Connection, email: &str) -> rusqlite::Result<bool> {

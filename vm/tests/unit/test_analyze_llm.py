@@ -164,6 +164,32 @@ def test_hebrew_with_some_latin_names_is_valid():
     assert parse_reply(json.dumps({**GOOD, "summary_he": "ג'ון מ-North Site מדווח על אזהרה חמורה באתר הצפוני"}))
 
 
+@pytest.mark.parametrize("field, text", [
+    ("summary_he", "ג'ון סמית' מ-Acme Corporation ביקש את דו\"ח Q3 Financial Report עד יום ראשון"),
+    ("threat_reason_he", "קובץ PDF מ-Microsoft Teams"),
+    ("urgency_reason_he", "מבקש תשובה עד EOD דרך WhatsApp או Signal"),
+])
+def test_hebrew_with_latin_names_and_acronyms_is_valid(field, text):
+    """PR #12 item 7: Latin names, acronyms and product names inside Hebrew don't count as drift."""
+    assert parse_reply(json.dumps({**GOOD, field: text})) is not None
+
+
+@pytest.mark.parametrize("field, text", [
+    ("summary_he", "The worker reports a warning about an expected attack at the site."),
+    ("summary_he", "العامل يبلغ عن تحذير من هجوم متوقع في الموقع"),
+    ("threat_reason_he", "Attack expected"),
+])
+def test_english_or_arabic_answer_is_drift(field, text):
+    assert parse_reply(json.dumps({**GOOD, field: text})) is None
+
+
+def test_mostly_english_answer_across_fields_is_drift():
+    """Each field passes alone (short), but together the answer is mostly English."""
+    reply = {**GOOD, "summary_he": "Report: attack at North Gate. אזהרה", "urgency_reason_he": "Reply today ASAP",
+             "threat_reason_he": "Attack expected soon", "distress_reason_he": "Calm, normal tone"}
+    assert parse_reply(json.dumps(reply)) is None
+
+
 def test_reason_without_letters_is_ok_but_summary_needs_text():
     assert parse_reply(json.dumps({**GOOD, "urgency_reason_he": "-"})) is not None
 
@@ -246,8 +272,52 @@ def test_deadline_caps_request_timeout(tmp_path):
     assert 0 < seen[0] <= 30
 
 
+def test_request_timeouts_follow_sched8(tmp_path):
+    """SCHED-8: each Ollama call is capped at 120 s, the connect at 10 s, so an unreachable Ollama fails fast."""
+    from analyze.llm import CONNECT_TIMEOUT_S, TIMEOUT_S
+
+    seen = []
+
+    def handler(request):
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, json={"message": {"content": json.dumps(GOOD)}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://o")
+    analyze(make_mail(), None, client=client, config_dir=tmp_path)
+    assert (TIMEOUT_S, CONNECT_TIMEOUT_S) == (120.0, 10.0)
+    assert seen[0]["read"] == TIMEOUT_S and seen[0]["connect"] == CONNECT_TIMEOUT_S
+
+
 def test_http_404_model_missing_counts_as_unavailable(tmp_path):
     resp = httpx.Response(404, json={"error": "model 'x' not found"})
     client = httpx.Client(transport=httpx.MockTransport(lambda r: resp), base_url="http://o")
     with pytest.raises(OllamaUnavailable):
         analyze(make_mail(), None, client=client, config_dir=tmp_path)
+
+
+def test_retry_cut_short_by_the_deadline_stays_pending(tmp_path):
+    """PR #12 item 6: the first reply is invalid, the retry gets only what the deadline leaves and times out:
+    BudgetExhausted (pending, IN-7), never AnalysisFailed (failed for good)."""
+    import time
+
+    fake = FakeOllama("garbage", httpx.ReadTimeout("cut by the deadline"))
+    with pytest.raises(BudgetExhausted):
+        analyze(make_mail(), None, client=fake.client(), config_dir=tmp_path, deadline=time.monotonic() + 30)
+
+
+def test_timeout_with_the_full_120_s_still_fails_the_mail(tmp_path):
+    """Without a deadline cut, a read timeout is this mail's own problem (D45): failed, not pending forever."""
+    import time
+
+    fake = FakeOllama(httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow"))
+    with pytest.raises(AnalysisFailed):
+        analyze(make_mail(), None, client=fake.client(), config_dir=tmp_path, deadline=time.monotonic() + 400)
+
+
+def test_connect_timeout_under_a_deadline_cut_is_still_ollama_down(tmp_path):
+    """Re-review: a dead Ollama near the end of a run is OLLAMA_DOWN, not a quiet deadline stop."""
+    import time
+
+    fake = FakeOllama(httpx.ConnectTimeout("down"), httpx.ConnectTimeout("down"))
+    with pytest.raises(OllamaUnavailable):
+        analyze(make_mail(), None, client=fake.client(), config_dir=tmp_path, deadline=time.monotonic() + 30)

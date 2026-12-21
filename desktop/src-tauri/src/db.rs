@@ -4,7 +4,11 @@ use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),
+    // INJ (PRD §12.7): rebuilds important_trigger with 'injection' in its CHECK.
+    include_str!("../migrations/002_injection.sql"),
+];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -119,5 +123,37 @@ mod tests {
         let block_start = rest.find("```sql\n").unwrap() + "```sql\n".len();
         let block_end = rest[block_start..].find("```").unwrap();
         assert_eq!(&rest[block_start..block_start + block_end], MIGRATIONS[0]);
+
+        // 002 must be exactly the block under §6 "Migration 002".
+        let rest = &contract[contract.find("### Migration 002").unwrap()..];
+        let block_start = rest.find("```sql\n").unwrap() + "```sql\n".len();
+        let block_end = rest[block_start..].find("```").unwrap();
+        assert_eq!(&rest[block_start..block_start + block_end], MIGRATIONS[1]);
+    }
+
+    #[test]
+    fn migration_002_keeps_rows_and_allows_injection() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        c.execute_batch(
+            "INSERT INTO run(run_id, ingested_at, source, result) VALUES ('r', 'x', 'fixtures', 'ok');
+             INSERT INTO person(email, first_seen_at) VALUES ('w@example.com', 'x');
+             INSERT INTO mail(gmail_id, run_id, person_email, attribution_method, original_sent_at, date_source,
+                 week_start, subject, raw_path, headers_text, body_text, analysis_state, ingested_at)
+             VALUES ('m', 'r', 'w@example.com', 'direct', 'x', 'header', '2026-12-20', '', 'p', '', '', 'analyzed', 'x');
+             INSERT INTO important_trigger(mail_gmail_id, type, score) VALUES ('m', 'threat', 8);",
+        )
+        .unwrap();
+        assert!(c.execute("INSERT INTO important_trigger(mail_gmail_id, type) VALUES ('m', 'injection')", []).is_err());
+        migrate(&c).unwrap();
+        let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 2);
+        c.execute("INSERT INTO important_trigger(mail_gmail_id, type, keyword) VALUES ('m', 'injection', 'override')", [])
+            .unwrap();
+        let n: i64 = c.query_row("SELECT count(*) FROM important_trigger", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "the old rows are copied");
+        assert!(c.execute("INSERT INTO important_trigger(mail_gmail_id, type) VALUES ('m', 'bogus')", []).is_err());
     }
 }

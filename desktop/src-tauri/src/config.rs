@@ -70,6 +70,9 @@ pub fn validate_setting(key: &str, value: &str) -> Result<String, String> {
         "inc_min_people" => int_in(v, 2, 100),
         "inc_threat_min" | "distress_threshold" => int_in(v, 0, 10),
         "model" => MODEL.is_match(v),
+        // SCHED-1/2; the pair (jitter < interval) is checked in save_settings.
+        "patrol_interval_min" => int_in(v, 2, 240),
+        "patrol_jitter_min" => int_in(v, 0, 239),
         _ => return Err(format!("unknown setting: {key}")),
     };
     if ok {
@@ -79,10 +82,29 @@ pub fn validate_setting(key: &str, value: &str) -> Result<String, String> {
     }
 }
 
+const PATROL_KEYS: [&str; 2] = ["patrol_interval_min", "patrol_jitter_min"];
+
+/// app.sqlite settings plus the patrol pair from settings.json (where it lives, CONTRACT §3).
 pub fn read_settings(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    conn.prepare("SELECT key, value FROM settings")?
+    let mut m: BTreeMap<String, String> = conn
+        .prepare("SELECT key, value FROM settings")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect()
+        .collect::<rusqlite::Result<_>>()?;
+    let (i, j) = crate::scheduler::patrol_from_file(&crate::paths::config_dir());
+    m.insert(PATROL_KEYS[0].into(), i.to_string());
+    m.insert(PATROL_KEYS[1].into(), j.to_string());
+    Ok(m)
+}
+
+/// The patrol pair after applying `map` over `current`, checked as a pair (SCHED-2).
+fn patrol_after(map: &HashMap<String, String>, current: (i64, i64)) -> Result<(i64, i64), String> {
+    let get = |k: &str, d: i64| map.get(k).map(|v| v.trim().parse::<i64>().unwrap_or(-1)).unwrap_or(d);
+    let pair = (get(PATROL_KEYS[0], current.0), get(PATROL_KEYS[1], current.1));
+    if crate::scheduler::valid_patrol(pair.0, pair.1) {
+        Ok(pair)
+    } else {
+        Err("invalid value for patrol_jitter_min".into())
+    }
 }
 
 /// Validates every entry first, then saves all of them. Returns the keys that changed.
@@ -92,9 +114,17 @@ pub fn save_settings(conn: &Connection, map: &HashMap<String, String>) -> Result
         clean.push((k.clone(), validate_setting(k, v)?));
     }
     let current = read_settings(conn).map_err(e)?;
+    let cur_patrol = crate::scheduler::patrol_from_file(&crate::paths::config_dir());
+    let patrol = patrol_after(map, cur_patrol)?;
     let tx = conn.unchecked_transaction().map_err(e)?;
     let mut changed = vec![];
     for (k, v) in &clean {
+        if PATROL_KEYS.contains(&k.as_str()) {
+            if current.get(k) != Some(v) {
+                changed.push(k.clone());
+            }
+            continue; // lives in settings.json only
+        }
         if current.get(k) != Some(v) {
             tx.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, ?2)
@@ -106,8 +136,8 @@ pub fn save_settings(conn: &Connection, map: &HashMap<String, String>) -> Result
         }
     }
     tx.commit().map_err(e)?;
-    if changed.iter().any(|k| k == "model" || k == "distress_threshold") {
-        configfiles::write_settings(conn)?;
+    if changed.iter().any(|k| matches!(k.as_str(), "model" | "distress_threshold" | "patrol_interval_min" | "patrol_jitter_min")) {
+        configfiles::write_settings_with(conn, patrol)?;
     }
     Ok(changed)
 }
@@ -136,6 +166,8 @@ pub struct RunStatus {
     pub runs_total: i64,
     pub last_push: Option<crate::push::PushResult>,
     pub data_dir: String,
+    /// SCHED-5, read from `$DATA/state/scheduler.json` and `config/run-request.json`.
+    pub scheduler: crate::scheduler::SchedulerStatus,
 }
 
 fn run_row(conn: &Connection, where_sql: &str) -> rusqlite::Result<Option<RunRow>> {
@@ -182,6 +214,7 @@ pub fn query_run_status(conn: &Connection) -> rusqlite::Result<RunStatus> {
         runs_total: conn.query_row("SELECT count(*) FROM run", [], |r| r.get(0))?,
         last_push: None,
         data_dir: crate::paths::data_dir().display().to_string(),
+        scheduler: crate::scheduler::read_status(&crate::paths::data_dir(), crate::scheduler::now()),
     })
 }
 
@@ -238,6 +271,14 @@ mod tests {
         assert!(validate_setting("nope", "1").is_err());
         assert!(validate_setting("model", "qwen2.5:7b-instruct-q4_K_M").is_ok());
         assert!(validate_setting("model", "x; rm -rf /").is_err());
+        assert!(validate_setting("patrol_interval_min", "1").is_err());
+        assert!(validate_setting("patrol_interval_min", "240").is_ok());
+        let m = |i: &str, j: &str| HashMap::from([(PATROL_KEYS[0].to_string(), i.to_string()), (PATROL_KEYS[1].to_string(), j.to_string())]);
+        assert_eq!(patrol_after(&m("10", "5"), (10, 0)), Ok((10, 5)));
+        assert!(patrol_after(&m("10", "10"), (10, 0)).is_err());
+        // Lowering the interval alone below the current jitter is refused too.
+        let only_i = HashMap::from([(PATROL_KEYS[0].to_string(), "4".to_string())]);
+        assert!(patrol_after(&only_i, (10, 5)).is_err());
     }
 
     #[test]

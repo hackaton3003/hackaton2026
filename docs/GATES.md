@@ -34,7 +34,7 @@ Every check runs on a dev PC unless it says *demo PC*. Unit tests mock Gmail and
   - keyword hits match 100%, including niqqud and tatweel (IMP-2);
   - `DONE` is written last.
 - [ ] Unit tests for the **first run (IN-4)**, **the 404 fallback**, **newest-first with carry-over (IN-7)**, `GMAIL_REAUTH` (IN-9) and **fixture mode builds no Gmail client** (IN-8).
-- [ ] **IN-2:** `grep -rnE "\.(trash|delete|batchDelete|send|insert|import_)\(|drafts\(|labels\(\)" vm/` finds nothing. The only `.modify(` call is the UNREAD removal, and it comes after the analysis is stored.
+- [ ] **IN-2:** `grep -rnE --include='*.py' "\.(trash|delete|batchDelete|send|insert|import_)\(|drafts\(|labels\(\)" vm/ | grep -v "sys\.path\.insert("` finds nothing (Python code only; `sys.path.insert(` in tests is not a Gmail call). The only `.modify(` call is the UNREAD removal, and it comes after the analysis is stored.
 - [ ] Prompt builder tests:
   - the nonce fence and the operator-context block;
   - all marker families are stripped from the `inject-fence` fixture;
@@ -52,6 +52,8 @@ Every check runs on a dev PC unless it says *demo PC*. Unit tests mock Gmail and
   - invalid settings → defaults;
   - a stale `running`.
   *Demo PC:* 5 quick `host/run-now.sh` calls during a run give exactly **one** extra run afterwards.
+- [ ] **INJ (PRD §12.7, CONTRACT §5.2):** `detect_injection()` unit tests in Hebrew, English and Arabic for every family, plus negative cases; under 5 ms per typical mail. Over all fixtures, every `inject-*` mail gets an `injection` row in `mail_trigger` and no seed or normal mail does.
+- [ ] **SCHED-7/8:** the decision function covers a failed reachability check: no VM, the request is used up, and `last_check` and `next_run_at` are written. *Demo PC:* with the Gmail hosts blocked in nftables, "run now" gives `GMAIL_UNREACHABLE` within 10 s and no VM starts.
 - [ ] `mail-security-reviewer` is clean on `vm/` and `host/`.
 
 ## Gate 1: track B (desktop core)
@@ -74,6 +76,8 @@ Every check runs on a dev PC unless it says *demo PC*. Unit tests mock Gmail and
   - "run now" writes `run-request.json` atomically, and is disabled with a reason while `scheduler.json` says running or pending;
   - the interval and jitter are validated and mirrored into `settings.json`;
   - run status shows the next run time.
+- [ ] **INJ:** a new migration adds `injection` to the `important_trigger` CHECK; ingest accepts it, the tag "ניסיון הטעיה" shows with its fixed reason, and it raises the banner, sound and push like any trigger.
+- [ ] **SCHED-7:** a failed `last_check` shows its Hebrew reason in run status and next to "run now", and the button is enabled again.
 - [ ] RTL: `dir="rtl"` everywhere, `dir="auto"` on mail blocks, and Hebrew, English and Arabic samples display correctly.
 - [ ] `grep -rn dangerouslySetInnerHTML desktop/src` finds nothing used with mail content, and there's no remote URL in the CSP or fonts.
 - [ ] `ui-reviewer` and `mail-security-reviewer` are clean.
@@ -93,6 +97,7 @@ Every check runs on a dev PC unless it says *demo PC*. Unit tests mock Gmail and
   - the re-burn confirmation (BRN-5);
   - unnamed people blocked (PER-3).
 - [ ] *Demo PC:* `host/burn.sh` builds the ISO with xorriso. `osirrox` or a loop mount of the ISO shows the right files, and the `.txt` opens correctly. No real disc yet: that's Gate 3.
+- [ ] **INJ-3:** the eval reports the `injection` trigger: 100% on `inject-*` fixtures, 0 on seeds and normal mails. Add negative fixtures (an ordinary mail that says "ignore my last mail", a newsletter about AI) and one Arabic and one Hebrew injection case.
 - [ ] A failed-verify simulation records the disc as `bad`, leaves its mails unburned, and the UI offers a retry (BRN-7/8).
 - [ ] `mail-security-reviewer` is clean, and `burn.sh` doesn't run as root (BRN-9).
 

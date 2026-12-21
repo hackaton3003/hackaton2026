@@ -1,0 +1,882 @@
+//! Running `host/burn.sh` (spec docs/specs/track-C.md §5.4, §5.5; CONTRACT §7).
+//!
+//! `Burner` is the one burn at a time (one burner): it plans a disc, writes the plan file, starts
+//! `burn.sh` in its own process group with a clean environment, relays its PROGRESS lines, records the
+//! disc when RESULT arrives, and cancels by SIGTERM to the group. Nothing here touches Tauri, so it is
+//! tested with a stand-in script; `mod.rs` hands it the app's database and an event emitter.
+//!
+//! Mails count as burned only on an `ok` disc, i.e. after `burn.sh` verified the read-back (BRN-8). Every
+//! other end is recorded as a `bad` disc with its reason, so the history shows every attempt (Q7), except
+//! `reinsert_disc`: the disc was written but could not be read yet. That is not a bad disc, so no row is
+//! written and the next `start_burn` for the same person, week and label runs `burn.sh` on the same plan
+//! file, which then only verifies (host/burn.sh).
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::{Datelike, NaiveDate, Utc, Weekday};
+use regex::Regex;
+use rusqlite::Connection;
+use serde::Serialize;
+
+use super::plan::{check_label, plan_week, PlanFile, DEVICE, PAYLOAD_LIMIT};
+use super::{store, BurnStarted};
+
+/// A whole-week session (disc numbering, a re-burn over several discs) is forgotten after this long.
+const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
+const PHASES: [&str; 4] = ["staging", "iso", "burn", "verify"];
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProgressEvent {
+    pub phase: String,
+    pub percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DoneEvent {
+    pub ok: bool,
+    pub disc_id: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Progress(ProgressEvent),
+    Done(DoneEvent),
+}
+
+/// What `burn.sh` printed (CONTRACT §7).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    Progress(String, u8),
+    Ok(String),
+    Bad(String),
+    Other,
+}
+
+/// Parses one stdout line. Anything that doesn't match exactly is `Other`: burn.sh's output is not
+/// trusted blindly (it can carry xorriso text), only the strict forms count.
+pub fn parse_line(line: &str) -> Line {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let parts: Vec<&str> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["PROGRESS", phase, pct] if PHASES.contains(phase) => match pct.parse::<u16>() {
+            Ok(p) => Line::Progress((*phase).to_string(), p.min(100) as u8),
+            Err(_) => Line::Other,
+        },
+        ["RESULT", "ok", sha] if sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {
+            Line::Ok((*sha).to_string())
+        }
+        ["RESULT", "bad", reason]
+            if (1..=40).contains(&reason.len()) && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        {
+            Line::Bad((*reason).to_string())
+        }
+        _ => Line::Other,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Burned and read back identical: the ISO's sha256.
+    Ok(String),
+    /// Not burned or not verified: the reason from `burn.sh`, or `no_result`.
+    Bad(String),
+}
+
+/// Starts `burn.sh` for one plan file: its own process group (cancel = SIGTERM to the group), a clean
+/// environment (security review: an inherited PATH, BURN_ISO_ONLY or PYTHON* must never reach it), the
+/// plan path as the only argument.
+pub fn spawn(script: &Path, plan: &Path, data: &Path) -> std::io::Result<Child> {
+    let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
+    Command::new("/bin/bash")
+        .arg(script)
+        .arg(plan)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C.UTF-8")
+        .env("HOME", home)
+        .env("MAIL_SENTINEL_DATA", data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir("/")
+        .process_group(0)
+        .spawn()
+}
+
+/// Reads the child's stdout to the end, relaying progress, and returns how it ended. Only a
+/// `RESULT ok <sha>` followed by exit status 0 is a success; a missing RESULT is `no_result`.
+/// `on_exit` runs right after the child is reaped, before the caller does anything slow: from then on
+/// its process group id may be reused, so nobody may signal it any more.
+pub fn pump(mut child: Child, mut on_progress: impl FnMut(&str, u8), on_exit: impl FnOnce()) -> Outcome {
+    if let Some(err) = child.stderr.take() {
+        // Tool output (xorriso, growisofs) goes to the log only; it can hold file names.
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(err);
+            let mut buf = Vec::new();
+            while matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+                log::debug!("burn.sh: {:?}", String::from_utf8_lossy(&buf).trim_end());
+                buf.clear();
+            }
+        });
+    }
+    let mut result: Option<Outcome> = None;
+    if let Some(out) = child.stdout.take() {
+        let mut r = BufReader::new(out);
+        let mut buf = Vec::new();
+        while matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            match parse_line(&String::from_utf8_lossy(&buf)) {
+                Line::Progress(phase, pct) => on_progress(&phase, pct),
+                Line::Ok(sha) if result.is_none() => result = Some(Outcome::Ok(sha)),
+                Line::Bad(reason) if result.is_none() => result = Some(Outcome::Bad(reason)),
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    let status = child.wait();
+    on_exit();
+    match (result, status) {
+        (Some(Outcome::Ok(sha)), Ok(s)) if s.success() => Outcome::Ok(sha),
+        (Some(Outcome::Bad(reason)), _) => Outcome::Bad(reason),
+        _ => Outcome::Bad("no_result".into()),
+    }
+}
+
+/// SIGTERM to burn.sh's process group (growisofs and the rest die with it). `/usr/bin/kill` instead of
+/// a libc call keeps Cargo.toml (Track B's) as it is.
+pub fn kill_group(pgid: u32) -> bool {
+    Command::new("/usr/bin/kill")
+        .args(["-TERM", "--"])
+        .arg(format!("-{pgid}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Where the burn plans live: `$DATA/app/burn`, the operator's own (0700). `$DATA/app` is group-writable
+/// for the service user, so burn.sh and stage.py refuse a plan dir or plan that anyone else could write.
+pub fn burn_dir(data: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let app = data.join("app");
+    let dir = app.join("burn");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    // The service user can write $DATA/app: neither it nor the burn dir may be a symlink it planted,
+    // and both must be ours, before a plan (mail headers and bodies) is written there.
+    let me = std::fs::metadata("/proc/self")?.uid(); // owned by this process's user
+    for d in [&app, &dir] {
+        let m = std::fs::symlink_metadata(d)?;
+        if !m.is_dir() || m.uid() != me {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a directory of ours", d.display()),
+            ));
+        }
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?; // whatever the umask was
+    Ok(dir)
+}
+
+/// Writes the plan, 0600, failing if it exists.
+fn write_plan(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    f.write_all(bytes)
+}
+
+/// Removes plan files and work dirs a past run left behind (an app restart, a cancelled retry), except
+/// the pair named by `keep`. Only names of the plan-id form, never anything else in the folder.
+pub fn clean_stale(dir: &Path, keep: Option<&Path>) {
+    let re = Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}\.(json|d)$").expect("static pattern");
+    let keep_stem = keep.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned());
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !re.is_match(&name) || keep_stem.as_deref().is_some_and(|k| name.starts_with(&format!("{k}."))) {
+            continue;
+        }
+        let p = e.path();
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => drop(std::fs::remove_dir_all(&p)),
+            Ok(_) => drop(std::fs::remove_file(&p)),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Removes one plan file and its work dir.
+fn remove_plan(plan: &Path) {
+    drop(std::fs::remove_file(plan));
+    if let Some(stem) = plan.file_stem() {
+        drop(std::fs::remove_dir_all(plan.with_file_name(format!("{}.d", stem.to_string_lossy()))));
+    }
+}
+
+static PLAN_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+/// `<UTC YYYYMMDDTHHMMSSZ>-<n>`, the form stage.py requires.
+fn new_plan_id() -> String {
+    format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%SZ"), PLAN_COUNTER.fetch_add(1, Ordering::Relaxed) % 1_000_000)
+}
+
+/// A whole-week session: numbers the discs of a week and carries a whole-week re-burn across discs.
+#[derive(Clone)]
+struct Session {
+    email: String,
+    week_start: String,
+    /// The highest disc id when the session began; discs after it belong to it.
+    since: i64,
+    reburn: bool,
+    at: Instant,
+}
+
+/// A disc that was burned but not yet read back (`reinsert_disc`), waiting for the operator.
+struct Pending {
+    email: String,
+    week_start: String,
+    label: String,
+    plan: PathBuf,
+    mail_ids: Vec<String>,
+    started: BurnStarted,
+}
+
+struct Running {
+    /// `None` once burn.sh has been reaped: the id may be reused then, so cancel must not signal it.
+    pgid: Option<u32>,
+}
+
+#[derive(Default)]
+struct Inner {
+    running: Option<Running>,
+    pending: Option<Pending>,
+    session: Option<Session>,
+}
+
+/// What `Burner` needs from the app.
+#[derive(Clone)]
+pub struct Env {
+    pub db: Arc<Mutex<Connection>>,
+    /// `host/burn.sh`, shipped with the app.
+    pub script: PathBuf,
+    pub data: PathBuf,
+    pub emit: Arc<dyn Fn(Event) + Send + Sync>,
+}
+
+#[derive(Default)]
+pub struct Burner {
+    inner: Arc<Mutex<Inner>>,
+}
+
+fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn db(env: &Env) -> Result<MutexGuard<'_, Connection>, String> {
+    env.db.lock().map_err(|_| "database lock poisoned".to_string())
+}
+
+impl Burner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The operator asked for one disc of this person's week (spec §5.4). Returns as soon as `burn.sh`
+    /// runs; progress and the result come as events.
+    pub fn start(
+        &self,
+        env: &Env,
+        email: &str,
+        week_start: &str,
+        label: &str,
+        confirm_reburn: bool,
+    ) -> Result<BurnStarted, String> {
+        check_label(label).map_err(|e| e.to_string())?; // BRN-3
+        let week = NaiveDate::parse_from_str(week_start, "%Y-%m-%d")
+            .ok()
+            .filter(|d| d.weekday() == Weekday::Sun && d.format("%Y-%m-%d").to_string() == week_start)
+            .ok_or("bad_week: week_start must be a Sunday, YYYY-MM-DD (BRN-2)")?;
+        let _ = week;
+
+        let mut inner = lock(&self.inner);
+        if inner.running.is_some() {
+            return Err("busy: another burn is running".into());
+        }
+        let dir = burn_dir(&env.data).map_err(|e| format!("workdir: {e}"))?;
+
+        // After reinsert_disc: the same request runs the same plan again, which only verifies.
+        if let Some(p) = inner.pending.take() {
+            if p.email == email && p.week_start == week_start && p.label == label && p.plan.is_file() {
+                let started = p.started.clone();
+                return self.launch(env, &mut inner, p.plan.clone(), email, week_start, label, p.mail_ids.clone(), started, Some(p));
+            }
+            remove_plan(&p.plan); // the operator chose something else
+        }
+        clean_stale(&dir, None);
+
+        let (started, plan_path, mail_ids) = {
+            let conn = db(env)?;
+            let name = match store::person_name(&conn, email).map_err(|e| e.to_string())? {
+                None => return Err("unknown_person".into()),
+                Some(name) => name,
+            };
+            let all = store::load_mails(&conn, email, Some(week_start))?;
+
+            // The week's session: disc numbering, and a whole-week re-burn across discs.
+            // cloned, not taken: an error below must not lose the session (disc numbering, a confirmed re-burn)
+            let session = inner.session.clone().filter(|s| {
+                s.email == email && s.week_start == week_start && s.at.elapsed() < SESSION_TTL
+            });
+            let done: Option<HashSet<String>> = match &session {
+                Some(s) if s.reburn => Some(store::burned_since(&conn, email, week_start, s.since)?),
+                _ => None,
+            };
+            let mails = match store::choose(all, confirm_reburn, done.as_ref()) {
+                store::Choice::Empty => return Err("unknown_week: no mail in this week".into()),
+                store::Choice::NeedsConfirm(n) => return Err(format!("reburn_needs_confirm:{n}")),
+                store::Choice::Mails(m) => m,
+            };
+            // A re-burn is going on when this call continues one, or starts one (BRN-5).
+            let continuing = done.as_ref().is_some_and(|d| mails.iter().any(|m| !d.contains(&m.gmail_id)))
+                && session.as_ref().is_some_and(|s| s.reburn);
+            let (since, reburn) = match &session {
+                Some(s) if continuing || (!confirm_reburn && !s.reburn) => (s.since, s.reburn),
+                _ => (store::max_disc_id(&conn)?, confirm_reburn),
+            };
+
+            let plan = plan_week(name.as_deref(), mails, PAYLOAD_LIMIT).map_err(|e| e.to_string())?;
+            let ok_before = store::ok_discs_since(&conn, email, week_start, since)?;
+            let disc = &plan.discs[0];
+            let started = BurnStarted {
+                plan_id: new_plan_id(),
+                disc_no: ok_before + 1,
+                discs_total: ok_before + plan.discs.len() as i64,
+                mail_count: disc.mails.len() as i64,
+                bytes: i64::try_from(disc.bytes).unwrap_or(i64::MAX),
+            };
+            let file = PlanFile {
+                version: 1,
+                plan_id: &started.plan_id,
+                label,
+                device: DEVICE,
+                week_start,
+                person_name: &plan.person_name,
+                mails: &disc.mails,
+            };
+            let path = dir.join(format!("{}.json", started.plan_id));
+            let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
+            write_plan(&path, &bytes).map_err(|e| format!("workdir: {e}"))?;
+            let mail_ids = disc.mails.iter().map(|m| m.gmail_id.clone()).collect::<Vec<_>>();
+            inner.session = Some(Session { email: email.into(), week_start: week_start.into(), since, reburn, at: Instant::now() });
+            (started, path, mail_ids)
+        };
+        self.launch(env, &mut inner, plan_path, email, week_start, label, mail_ids, started, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        &self,
+        env: &Env,
+        inner: &mut Inner,
+        plan: PathBuf,
+        email: &str,
+        week_start: &str,
+        label: &str,
+        mail_ids: Vec<String>,
+        started: BurnStarted,
+        _was_pending: Option<Pending>,
+    ) -> Result<BurnStarted, String> {
+        let child = match spawn(&env.script, &plan, &env.data) {
+            Ok(c) => c,
+            Err(e) => {
+                remove_plan(&plan);
+                return Err(format!("missing_tool: can't start burn.sh: {e}"));
+            }
+        };
+        inner.running = Some(Running { pgid: Some(child.id()) });
+
+        let (env, shared) = (env.clone(), Arc::clone(&self.inner));
+        let (email, week_start, label) = (email.to_string(), week_start.to_string(), label.to_string());
+        let started_for_pending = started.clone();
+        std::thread::spawn(move || {
+            let emit = Arc::clone(&env.emit);
+            let outcome = pump(
+                child,
+                |phase, pct| emit(Event::Progress(ProgressEvent { phase: phase.to_string(), percent: pct })),
+                // still "running" (a new start_burn gets busy) while the result is recorded, but no
+                // longer signalable
+                || {
+                    if let Some(r) = lock(&shared).running.as_mut() {
+                        r.pgid = None;
+                    }
+                },
+            );
+            let reinsert = outcome == Outcome::Bad("reinsert_disc".into());
+            // Record first (BRN-8), then free the burner, then tell the UI: a retry that the UI starts
+            // from the done event must find the burner free.
+            let (disc_id, error) = if reinsert {
+                (None, Some("reinsert_disc".to_string()))
+            } else {
+                let result = match &outcome {
+                    Outcome::Ok(sha) => Ok(sha.as_str()),
+                    Outcome::Bad(reason) => Err(reason.as_str()),
+                };
+                let recorded = env
+                    .db
+                    .lock()
+                    .map_err(|_| "database lock poisoned".to_string())
+                    .and_then(|mut conn| store::record_disc(&mut conn, &email, &week_start, &label, &mail_ids, result));
+                match (&outcome, recorded) {
+                    (Outcome::Ok(_), Ok(id)) => (Some(id), None),
+                    (Outcome::Ok(_), Err(e)) => {
+                        log::error!("burn: the disc is ok but recording it failed: {e}");
+                        (None, Some("record_failed".to_string()))
+                    }
+                    (Outcome::Bad(reason), Ok(id)) => (Some(id), Some(reason.clone())),
+                    (Outcome::Bad(reason), Err(e)) => {
+                        log::error!("burn: recording the bad disc failed: {e}");
+                        (None, Some(reason.clone()))
+                    }
+                }
+            };
+            {
+                let mut inner = lock(&shared);
+                inner.running = None;
+                if reinsert {
+                    inner.pending = Some(Pending {
+                        email: email.clone(),
+                        week_start: week_start.clone(),
+                        label: label.clone(),
+                        plan: plan.clone(),
+                        mail_ids: mail_ids.clone(),
+                        started: started_for_pending,
+                    });
+                } else {
+                    remove_plan(&plan);
+                }
+            }
+            emit(Event::Done(DoneEvent { ok: matches!(outcome, Outcome::Ok(_)) && error.is_none(), disc_id, error }));
+        });
+        Ok(started)
+    }
+
+    /// SIGTERM to the running burn's process group; `burn.sh` answers `RESULT bad cancelled`. Nothing
+    /// running is not an error.
+    pub fn cancel(&self) -> Result<(), String> {
+        // Signal under the lock, so the group can't be reaped (and its id reused) in between.
+        let inner = lock(&self.inner);
+        if let Some(pgid) = inner.running.as_ref().and_then(|r| r.pgid) {
+            if !kill_group(pgid) {
+                return Err("cancel_failed: could not signal burn.sh".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::burn::store::tests::{add_mail, db as test_db};
+    use std::sync::mpsc;
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    #[test]
+    fn parse_line_accepts_only_the_exact_forms() {
+        assert_eq!(parse_line("PROGRESS burn 55\n"), Line::Progress("burn".into(), 55));
+        assert_eq!(parse_line("PROGRESS verify 100"), Line::Progress("verify".into(), 100));
+        assert_eq!(parse_line("PROGRESS iso 250"), Line::Progress("iso".into(), 100));
+        assert_eq!(parse_line(&format!("RESULT ok {}", sha('a'))), Line::Ok(sha('a')));
+        assert_eq!(parse_line("RESULT bad no_blank_disc"), Line::Bad("no_blank_disc".into()));
+        for junk in [
+            "PROGRESS other 5", "PROGRESS burn x", "PROGRESS burn -1", "PROGRESS  burn 5", "progress burn 5",
+            "RESULT ok abc", "RESULT ok AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "RESULT bad", "RESULT bad two words", "RESULT bad Bad", "RESULT bad x\u{202e}y", "RESULT maybe x", "",
+            "xorriso : UPDATE : 50.00% done",
+        ] {
+            assert_eq!(parse_line(junk), Line::Other, "{junk:?}");
+        }
+    }
+
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join("burn.sh");
+        std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
+        p
+    }
+
+    fn run(body: &str) -> (Outcome, Vec<(String, u8)>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = script(tmp.path(), body);
+        let child = spawn(&s, Path::new("/nonexistent/plan.json"), tmp.path()).unwrap();
+        let mut seen = vec![];
+        let out = pump(child, |p, n| seen.push((p.to_string(), n)), || {});
+        (out, seen)
+    }
+
+    #[test]
+    fn pump_relays_progress_and_takes_the_result() {
+        let (out, seen) = run(&format!(
+            "echo PROGRESS staging 0; echo noise; echo PROGRESS burn 40; echo 'RESULT ok {}'",
+            sha('b')
+        ));
+        assert_eq!(out, Outcome::Ok(sha('b')));
+        assert_eq!(seen, [("staging".to_string(), 0), ("burn".to_string(), 40)]);
+    }
+
+    #[test]
+    fn pump_outcomes() {
+        assert_eq!(run("echo 'RESULT bad burn_failed'; exit 1").0, Outcome::Bad("burn_failed".into()));
+        assert_eq!(run("echo 'RESULT bad reinsert_disc'; exit 1").0, Outcome::Bad("reinsert_disc".into()));
+        // no RESULT line, or an exit that contradicts it, is never a success
+        assert_eq!(run("echo PROGRESS burn 3").0, Outcome::Bad("no_result".into()));
+        assert_eq!(run(&format!("echo 'RESULT ok {}'; exit 3", sha('c'))).0, Outcome::Bad("no_result".into()));
+        // the first RESULT counts
+        assert_eq!(run(&format!("echo 'RESULT bad a'; echo 'RESULT ok {}'", sha('d'))).0, Outcome::Bad("a".into()));
+    }
+
+    #[test]
+    fn burn_sh_gets_a_clean_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("env.txt");
+        let s = script(tmp.path(), &format!("env > '{}'\necho 'RESULT bad x'", out.display()));
+        pump(spawn(&s, Path::new("/p.json"), tmp.path()).unwrap(), |_, _| {}, || {});
+        let env = std::fs::read_to_string(out).unwrap();
+        let keys: HashSet<&str> = env.lines().filter_map(|l| l.split('=').next()).collect();
+        // bash adds PWD, SHLVL and _ itself; nothing of the app's environment gets through
+        let allowed: HashSet<&str> =
+            ["PATH", "LC_ALL", "HOME", "MAIL_SENTINEL_DATA", "PWD", "SHLVL", "_", "OLDPWD"].into();
+        assert!(keys.is_subset(&allowed), "unexpected: {:?}", keys.difference(&allowed).collect::<Vec<_>>());
+        assert!(env.contains("PATH=/usr/bin:/bin\n"));
+        assert!(env.contains(&format!("MAIL_SENTINEL_DATA={}\n", tmp.path().display())));
+    }
+
+    #[test]
+    fn cancel_signals_the_whole_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = script(tmp.path(), "trap 'echo \"RESULT bad cancelled\"; exit 1' TERM\nsleep 30 &\nwait");
+        let child = spawn(&s, Path::new("/p.json"), tmp.path()).unwrap();
+        let pgid = child.id();
+        let t = std::thread::spawn(move || pump(child, |_, _| {}, || {}));
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        assert!(kill_group(pgid));
+        assert_eq!(t.join().unwrap(), Outcome::Bad("cancelled".into()));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    // ---- the whole start_burn core, with a stand-in burn.sh ----
+
+    struct Rig {
+        tmp: tempfile::TempDir,
+        env: Env,
+        events: mpsc::Receiver<Event>,
+        burner: Burner,
+    }
+
+    /// Two mails for noa in week 2026-12-13, each with an attachment on disk. `body` is the stand-in
+    /// burn.sh; it gets the plan path as $1.
+    fn rig(body: &str) -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let conn = test_db();
+        for (id, sent) in [("m1", "2026-12-14T10:00:00+02:00"), ("m2", "2026-12-15T10:00:00+02:00")] {
+            let p = data.join(format!("runs/20261221T100000Z/attachments/{id}/0"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"xx").unwrap();
+            add_mail(&conn, id, "noa@example.com", "2026-12-13", sent, &[("a.jpg", "Image", 2)]);
+            conn.execute(
+                "UPDATE attachment SET path = ?1, sha256 = ?2 WHERE mail_gmail_id = ?3",
+                rusqlite::params![p.to_str().unwrap(), "0".repeat(64), id],
+            )
+            .unwrap();
+        }
+        let script = script(tmp.path(), body);
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let env = Env {
+            db: Arc::new(Mutex::new(conn)),
+            script,
+            data,
+            emit: Arc::new(move |e| drop(tx.lock().unwrap().send(e))),
+        };
+        Rig { tmp, env, events: rx, burner: Burner::new() }
+    }
+
+    fn done(r: &Rig) -> DoneEvent {
+        loop {
+            match r.events.recv_timeout(Duration::from_secs(20)).expect("no done event") {
+                Event::Done(d) => return d,
+                Event::Progress(_) => {}
+            }
+        }
+    }
+
+    fn burned(r: &Rig) -> usize {
+        let conn = r.env.db.lock().unwrap();
+        store::load_mails(&conn, "noa@example.com", Some("2026-12-13")).unwrap().iter().filter(|m| m.burned).count()
+    }
+
+    fn ok_script() -> String {
+        format!("echo PROGRESS staging 0; echo PROGRESS burn 50; echo 'RESULT ok {}'", sha('e'))
+    }
+
+    #[test]
+    fn a_good_burn_burns_the_mails_and_cleans_up() {
+        let r = rig(&ok_script());
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap();
+        assert_eq!((s.disc_no, s.discs_total, s.mail_count), (1, 1, 2));
+        let d = done(&r);
+        assert!(d.ok && d.error.is_none(), "{d:?}");
+        assert_eq!(burned(&r), 2, "BRN-8");
+        let conn = r.env.db.lock().unwrap();
+        let discs = store::list_discs(&conn, "noa@example.com").unwrap();
+        assert_eq!((discs.len(), discs[0].status.as_str(), discs[0].label.as_str()), (1, "ok", "NOA_W51"));
+        let burn = r.env.data.join("app/burn");
+        assert_eq!(std::fs::read_dir(burn).unwrap().count(), 0, "the plan is deleted after the result");
+    }
+
+    #[test]
+    fn the_plan_file_is_private_and_burn_sh_gets_it() {
+        // the stand-in checks the plan: the operator's own dir (0700), file 0600, named by its plan_id
+        let r = rig(&format!(
+            "[ \"$(stat -c %a \"$(dirname \"$1\")\")\" = 700 ] && [ \"$(stat -c %a \"$1\")\" = 600 ] && \
+             grep -q '\"label\":\"NOA_W51\"' \"$1\" && grep -q '\"device\":\"/dev/sr0\"' \"$1\" && \
+             grep -q '\"sha256\"' \"$1\" || {{ echo 'RESULT bad plan_invalid'; exit 1; }}\n{}",
+            ok_script()
+        ));
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap();
+        let d = done(&r);
+        assert!(d.ok, "{d:?}");
+    }
+
+    #[test]
+    fn every_failure_is_a_bad_disc_with_its_reason_and_burns_nothing() {
+        for (body, reason) in [
+            ("echo 'RESULT bad no_blank_disc'; exit 1", "no_blank_disc"),
+            ("echo 'RESULT bad verify_failed'; exit 1", "verify_failed"),
+            ("echo PROGRESS burn 9", "no_result"),
+        ] {
+            let r = rig(body);
+            r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W51", false).unwrap();
+            let d = done(&r);
+            assert!(!d.ok, "{body}");
+            assert_eq!(d.error.as_deref(), Some(reason));
+            assert!(d.disc_id.is_some());
+            assert_eq!(burned(&r), 0, "BRN-7: {reason}");
+            let conn = r.env.db.lock().unwrap();
+            let discs = store::list_discs(&conn, "noa@example.com").unwrap();
+            assert_eq!((discs[0].status.as_str(), discs[0].error.as_deref()), ("bad", Some(reason)));
+            assert_eq!(discs[0].mail_count, 2);
+        }
+    }
+
+    #[test]
+    fn requests_are_checked_before_anything_runs() {
+        let r = rig(&ok_script());
+        let go = |email: &str, week: &str, label: &str, confirm: bool| {
+            r.burner.start(&r.env, email, week, label, confirm).unwrap_err()
+        };
+        for label in ["", "abcdefghij0123456", "NOA W51", "נועה", "x-y"] {
+            assert!(go("noa@example.com", "2026-12-13", label, false).starts_with("bad_label"), "{label:?}");
+        }
+        for week in ["2026-12-14", "2026-12-13x", "13/12/2026", "", "2026-02-30"] {
+            assert!(go("noa@example.com", week, "W", false).starts_with("bad_week"), "{week:?}");
+        }
+        assert_eq!(go("nobody@example.com", "2026-12-13", "W", false), "unknown_person");
+        assert!(go("dan@example.com", "2026-12-13", "W", false).starts_with("unknown_week"));
+        {
+            let conn = r.env.db.lock().unwrap();
+            add_mail(&conn, "d1", "dan@example.com", "2026-12-13", "2026-12-14T10:00:00+02:00", &[]);
+        }
+        assert!(go("dan@example.com", "2026-12-13", "W", false).starts_with("unnamed"), "PER-3");
+        assert!(r.events.try_recv().is_err(), "nothing ran");
+        assert!(std::fs::read_dir(r.env.data.join("app/burn")).map(|d| d.count()).unwrap_or(0) == 0);
+    }
+
+    #[test]
+    fn one_burn_at_a_time() {
+        let r = rig("sleep 1; echo 'RESULT bad x'; exit 1");
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        let e = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W2", false).unwrap_err();
+        assert!(e.starts_with("busy"), "{e}");
+        done(&r);
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W2", false).unwrap(); // free again
+        done(&r);
+    }
+
+    #[test]
+    fn cancel_ends_the_burn_as_a_bad_disc() {
+        let r = rig("trap 'echo \"RESULT bad cancelled\"; exit 1' TERM\necho PROGRESS burn 1\nsleep 30 &\nwait");
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        loop {
+            if matches!(r.events.recv_timeout(Duration::from_secs(10)).unwrap(), Event::Progress(_)) {
+                break;
+            }
+        }
+        r.burner.cancel().unwrap();
+        let d = done(&r);
+        assert_eq!((d.ok, d.error.as_deref()), (false, Some("cancelled")));
+        assert_eq!(burned(&r), 0);
+        r.burner.cancel().unwrap(); // nothing running: not an error
+    }
+
+    #[test]
+    fn reburn_needs_one_confirmation_and_burns_the_week_again() {
+        let r = rig(&ok_script());
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W1", false).unwrap();
+        assert!(done(&r).ok);
+        // everything is burned now (BRN-4): burning again asks once (BRN-5)
+        let e = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W2", false).unwrap_err();
+        assert_eq!(e, "reburn_needs_confirm:2");
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W2", true).unwrap();
+        assert_eq!((s.disc_no, s.mail_count), (1, 2));
+        assert!(done(&r).ok);
+        assert_eq!(store::list_discs(&r.env.db.lock().unwrap(), "noa@example.com").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn partly_burned_week_takes_the_rest_or_everything_with_confirmation() {
+        let r = rig(&ok_script());
+        {
+            let mut conn = r.env.db.lock().unwrap();
+            store::record_disc(&mut conn, "noa@example.com", "2026-12-13", "OLD", &["m1".into()], Ok(&sha('1'))).unwrap();
+        }
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        assert_eq!(s.mail_count, 1, "BRN-4: only the unburned mail");
+        done(&r);
+        let r = rig(&ok_script());
+        {
+            let mut conn = r.env.db.lock().unwrap();
+            store::record_disc(&mut conn, "noa@example.com", "2026-12-13", "OLD", &["m1".into()], Ok(&sha('1'))).unwrap();
+        }
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", true).unwrap();
+        assert_eq!(s.mail_count, 2, "BRN-5: burned mail again, with the confirmation");
+        done(&r);
+    }
+
+    #[test]
+    fn reinsert_disc_is_not_a_bad_disc_and_the_same_plan_is_run_again() {
+        // first run: the disc is written but not readable; second run (same plan file): verified
+        let flag = "flag";
+        let r = rig(&format!(
+            "if [ -e \"$(dirname \"$1\")/{flag}\" ]; then echo 'RESULT ok {}'; exit 0; fi\n\
+             touch \"$(dirname \"$1\")/{flag}\"; echo 'RESULT bad reinsert_disc'; exit 1",
+            sha('f')
+        ));
+        let first = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        let d = done(&r);
+        assert_eq!((d.ok, d.error.as_deref(), d.disc_id), (false, Some("reinsert_disc"), None));
+        assert_eq!(burned(&r), 0);
+        assert!(store::list_discs(&r.env.db.lock().unwrap(), "noa@example.com").unwrap().is_empty(), "no disc row yet");
+        let plans: Vec<_> = std::fs::read_dir(r.env.data.join("app/burn")).unwrap().flatten().collect();
+        assert_eq!(plans.len(), 2, "plan + flag kept");
+        // the operator pushes the tray in and verifies again: same person, week and label
+        let again = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        assert_eq!(again.plan_id, first.plan_id, "the same plan");
+        let d = done(&r);
+        assert!(d.ok, "{d:?}");
+        assert_eq!(burned(&r), 2);
+        let left: Vec<String> = std::fs::read_dir(r.env.data.join("app/burn"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, [flag], "only the stand-in's own marker is left: the plan is deleted");
+    }
+
+    #[test]
+    fn another_request_after_reinsert_drops_the_kept_plan() {
+        let r = rig("echo 'RESULT bad reinsert_disc'; exit 1");
+        let first = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        done(&r);
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "OTHER", false).unwrap(); // another label
+        let kept = r.env.data.join(format!("app/burn/{}.json", first.plan_id));
+        assert!(!kept.exists());
+        done(&r);
+    }
+
+    #[test]
+    fn discs_of_a_split_week_are_numbered_and_a_reburn_goes_on_without_asking() {
+        let r = rig(&ok_script());
+        // a week that needs two discs: three mails of 3 GB each
+        {
+            let conn = r.env.db.lock().unwrap();
+            conn.execute("UPDATE attachment SET size = 3000000000", []).unwrap();
+            add_mail(&conn, "m3", "noa@example.com", "2026-12-13", "2026-12-16T10:00:00+02:00", &[("b.jpg", "Image", 3_000_000_000)]);
+        }
+        // the third mail's file isn't needed: the stand-in burn.sh doesn't read it, and the planner only needs sizes
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "D1", false).unwrap();
+        assert_eq!((s.disc_no, s.discs_total, s.mail_count), (1, 3, 1));
+        assert!(done(&r).ok);
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "D2", false).unwrap();
+        assert_eq!((s.disc_no, s.discs_total), (2, 3), "numbered across the week");
+        assert!(done(&r).ok);
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "D3", false).unwrap();
+        assert_eq!((s.disc_no, s.discs_total), (3, 3));
+        assert!(done(&r).ok);
+        // everything burned: a whole-week re-burn, with one confirmation, over three discs
+        assert!(r.burner.start(&r.env, "noa@example.com", "2026-12-13", "R1", false).unwrap_err().starts_with("reburn_needs_confirm"));
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "R1", true).unwrap();
+        assert_eq!((s.disc_no, s.discs_total, s.mail_count), (1, 3, 1));
+        assert!(done(&r).ok);
+        let s = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "R2", false).unwrap(); // no second question
+        assert_eq!((s.disc_no, s.discs_total), (2, 3));
+        assert!(done(&r).ok);
+        let _ = r.tmp.path();
+    }
+
+    #[test]
+    fn stale_plans_are_cleaned_but_only_plan_shaped_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = burn_dir(tmp.path()).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        for n in ["20261221T101500Z-1.json", "20261221T101500Z-2.json", "keepme.txt", "plan.json"] {
+            std::fs::write(dir.join(n), "x").unwrap();
+        }
+        std::fs::create_dir(dir.join("20261221T101500Z-2.d")).unwrap();
+        clean_stale(&dir, Some(&dir.join("20261221T101500Z-1.json")));
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["20261221T101500Z-1.json", "keepme.txt", "plan.json"]);
+    }
+
+    #[test]
+    fn a_planted_symlink_for_the_burn_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("app")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("app/burn")).unwrap();
+        let e = burn_dir(&data).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_ne!(std::fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, 0o700, "not chmod-ed");
+    }
+
+    #[test]
+    fn cancel_after_the_child_was_reaped_signals_nothing() {
+        let r = rig("echo 'RESULT bad x'; exit 1");
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        done(&r);
+        assert!(r.burner.cancel().is_ok());
+        let b = Burner::new();
+        lock(&b.inner).running = Some(Running { pgid: None }); // reaped, result being recorded
+        assert!(b.cancel().is_ok(), "no signal is sent to a stale group id");
+        let e = b.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap_err();
+        assert!(e.starts_with("busy"), "still busy while recording");
+    }
+}

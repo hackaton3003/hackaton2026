@@ -2,6 +2,7 @@
 
 use super::*;
 use rusqlite::Connection;
+use std::collections::HashMap;
 
 pub fn contract_run_ddl() -> String {
     let contract = include_str!("../../../../docs/CONTRACT.md");
@@ -50,6 +51,7 @@ impl RunBuilder {
                 params![id, email, sent, state],
             )
             .unwrap();
+        std::fs::write(self.dir.join(format!("eml/{id}.eml")), b"From: x\r\n\r\nbody").unwrap();
         self
     }
 
@@ -68,13 +70,26 @@ impl RunBuilder {
         self
     }
 
+    pub fn trigger(&self, id: &str, ty: &str, score: i64) -> &Self {
+        self.conn.execute("INSERT INTO mail_trigger VALUES (?1, ?2, ?3, NULL, 'סיבה')", params![id, ty, score]).unwrap();
+        self
+    }
+
     pub fn keyword(&self, id: &str, kw: &str) -> &Self {
         self.conn.execute("INSERT INTO keyword_hit VALUES (?1, ?2)", params![id, kw]).unwrap();
         self.conn.execute("INSERT INTO mail_trigger VALUES (?1, 'keyword', NULL, ?2, NULL)", params![id, kw]).unwrap();
         self
     }
 
+    /// Adds an attachment row whose `path` column says `path`, and writes the file where the app
+    /// looks for it (`attachments/<id>/<idx>`; the column is never trusted).
     pub fn attachment(&self, id: &str, idx: i64, path: &str) -> &Self {
+        let dir = self.dir.join(format!("attachments/{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(idx.to_string());
+        if std::fs::symlink_metadata(&f).is_err() {
+            std::fs::write(&f, b"0123456789").unwrap();
+        }
         self.conn
             .execute(
                 "INSERT INTO attachment VALUES (?1, ?2, 'a.pdf', 'application/pdf', 'application/pdf', 'PDF', 10, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?3, 'read')",
@@ -202,44 +217,193 @@ fn not_ready_without_done_and_unsafe_paths_rejected() {
     let rb = RunBuilder::new(tmp.path(), "20261221T101000Z", "ok", None);
     rb.mail("y", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
     rb.attachment("y", 0, "../../etc/passwd");
+    rb.conn.execute("UPDATE mail SET raw_path = '/etc/shadow'", []).unwrap();
     let d = rb.done();
     assert_eq!(pending_run_dirs(&app, tmp.path()), vec![d.clone()]);
     let out = ingest_run_dir(&mut app, &d).unwrap().unwrap();
-    assert_eq!(out.error.unwrap().code, "INVALID_RUN");
-    assert_eq!(count(&app, "SELECT count(*) FROM mail"), 0);
+    assert!(out.error.is_none());
+    // The VM's path columns are ignored; the paths are built from the validated ids.
+    let raw: String = app.query_row("SELECT raw_path FROM mail", [], |r| r.get(0)).unwrap();
+    assert_eq!(PathBuf::from(raw), d.join("eml/y.eml"));
+    let att: String = app.query_row("SELECT path FROM attachment", [], |r| r.get(0)).unwrap();
+    assert_eq!(PathBuf::from(att), d.join("attachments/y/0"));
+    assert!(pending_run_dirs(&app, tmp.path()).is_empty());
+
+    // A run whose run_info is bad is recorded invalid, not retried.
+    let rb = RunBuilder::new(tmp.path(), "20261221T102000Z", "ok", None);
+    rb.conn.execute_batch("PRAGMA ignore_check_constraints = ON; UPDATE run_info SET source = 'x';").unwrap();
+    let d = rb.done();
+    assert_eq!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.unwrap().code, "INVALID_RUN");
     assert!(pending_run_dirs(&app, tmp.path()).is_empty(), "an invalid run is recorded, not retried");
 }
 
 #[test]
-fn hostile_runs_are_rejected() {
+fn hostile_mails_are_skipped_and_the_rest_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_db();
-
-    // A symlinked attachment pointing at a host file.
     let rb = RunBuilder::new(tmp.path(), "20261221T110000Z", "ok", None);
+    // A real threat mail, kept whatever the others in the run look like.
+    rb.mail("good", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00").analysis("good", 9, 0, 0);
+    // A symlinked attachment pointing at a host file: only the attachment is dropped.
     rb.mail("s1", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
-    rb.attachment("s1", 0, "attachments/s1/0");
     std::fs::create_dir_all(rb.dir.join("attachments/s1")).unwrap();
     std::os::unix::fs::symlink("/etc/passwd", rb.dir.join("attachments/s1/0")).unwrap();
-    let d = rb.done();
-    assert_eq!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.unwrap().code, "INVALID_RUN");
-
+    rb.attachment("s1", 0, "attachments/s1/0");
     // An enum value outside the contract (the VM's CHECKs are not trusted).
-    let rb = RunBuilder::new(tmp.path(), "20261221T111000Z", "ok", None);
-    rb.mail("s2", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.mail("s2", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00").analysis("s2", 9, 0, 0);
     rb.conn.execute_batch("PRAGMA ignore_check_constraints = ON;").unwrap();
-    rb.conn.execute("UPDATE mail SET attribution_method = '../x'", []).unwrap();
-    let d = rb.done();
-    assert_eq!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.unwrap().code, "INVALID_RUN");
-
+    rb.conn.execute("UPDATE mail SET attribution_method = '../x' WHERE gmail_id = 's2'", []).unwrap();
     // A week_start that is not a Sunday (BRN-2).
-    let rb = RunBuilder::new(tmp.path(), "20261221T112000Z", "ok", None);
     rb.mail("s3", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
-    rb.conn.execute("UPDATE mail SET week_start = '2026-12-21'", []).unwrap();
+    rb.conn.execute("UPDATE mail SET week_start = '2026-12-21' WHERE gmail_id = 's3'", []).unwrap();
+    // An id that is only dots, and an address with a bidi override (posing as another one).
+    rb.mail("s7", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.conn.execute("UPDATE mail SET gmail_id = '..' WHERE gmail_id = 's7'", []).unwrap();
+    rb.mail("s8", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.conn.execute("INSERT INTO person(email) VALUES ('boss@example.com\u{202E}')", []).unwrap();
+    rb.conn.execute("UPDATE mail SET person_email = 'boss@example.com\u{202E}' WHERE gmail_id = 's8'", []).unwrap();
+    // A missing eml file, and an eml that is a symlink.
+    rb.mail("s4", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    std::fs::remove_file(rb.dir.join("eml/s4.eml")).unwrap();
+    rb.mail("s5", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    std::fs::remove_file(rb.dir.join("eml/s5.eml")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", rb.dir.join("eml/s5.eml")).unwrap();
+    // Invalid UTF-8 in a subject does not fail the run; bidi controls are stripped.
+    rb.mail("s6", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.conn.execute("UPDATE mail SET subject = CAST(X'41FF42E280AE43' AS TEXT) WHERE gmail_id = 's6'", []).unwrap();
+    // A trigger score out of range is clamped.
+    rb.conn.execute("INSERT INTO mail_trigger VALUES ('s6', 'urgency', 99, NULL, NULL)", []).unwrap();
     let d = rb.done();
-    assert_eq!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.unwrap().code, "INVALID_RUN");
 
-    assert_eq!(count(&app, "SELECT count(*) FROM mail"), 0);
+    let out = ingest_run_dir(&mut app, &d).unwrap().unwrap();
+    assert!(out.error.is_none(), "one bad mail never makes the run invalid");
+    assert_eq!(out.skipped, 7, "s1's attachment, s2, s3, s4, s5, s7, s8");
+    // ...and the operator sees it in run status, not only in the log.
+    let st = crate::config::query_run_status(&app).unwrap();
+    assert_eq!(st.last_run.as_ref().unwrap().error_code.as_deref(), Some(SKIPPED_CODE));
+    assert!(st.last_run.unwrap().error_message.unwrap().starts_with("7 skipped"));
+    assert!(st.last_error.is_none(), "the run itself was ok");
+    let mut ids: Vec<String> =
+        app.prepare("SELECT gmail_id FROM mail ORDER BY gmail_id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, ["good", "s1", "s6"]);
+    assert_eq!(count(&app, "SELECT count(*) FROM attachment"), 0);
+    assert_eq!(count(&app, "SELECT count(*) FROM analysis WHERE mail_gmail_id = 's2'"), 0, "child rows of a skipped mail go too");
+    assert_eq!(count(&app, "SELECT count(*) FROM important WHERE mail_gmail_id = 'good'"), 1);
+    assert_eq!(out.new_important, 2, "good (threat) and s6 (urgency)");
+    assert_eq!(count(&app, "SELECT max(score) FROM important_trigger WHERE mail_gmail_id = 's6'"), 10);
+    let subj: String = app.query_row("SELECT subject FROM mail WHERE gmail_id = 's6'", [], |r| r.get(0)).unwrap();
+    assert_eq!(subj, "A\u{FFFD}BC");
     // The immutable open leaves no -wal/-shm files in the VM's run dir.
     assert!(!d.join("run.sqlite-wal").exists() && !d.join("run.sqlite-shm").exists());
+}
+
+#[test]
+fn only_constraint_errors_make_a_stored_run_invalid() {
+    use rusqlite::ffi::{Error as FfiErr, ErrorCode};
+    let e = |code: ErrorCode| rusqlite::Error::SqliteFailure(FfiErr { code, extended_code: 0 }, None);
+    assert!(matches!(write_fail(e(ErrorCode::ConstraintViolation)), Fail::Invalid(_)));
+    for code in [ErrorCode::DiskFull, ErrorCode::SystemIoFailure, ErrorCode::DatabaseBusy, ErrorCode::DatabaseLocked] {
+        assert!(matches!(write_fail(e(code)), Fail::Transient(_)));
+    }
+
+    // A transient error records nothing, so the run stays pending and is retried.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_db();
+    let rb = RunBuilder::new(tmp.path(), "20261221T120000Z", "ok", None);
+    rb.mail("m", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    let d = rb.done();
+    let res = store_run(&mut app, "20261221T120000Z".into(), Err(Fail::Transient("disk full".into())), false);
+    assert!(res.is_err());
+    assert_eq!(pending_run_dirs(&app, tmp.path()), vec![d.clone()]);
+    assert!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.is_none());
+
+    // When the retries are used up, the run is recorded invalid and shown.
+    let out = store_run(&mut app, "20261221T121000Z".into(), Err(Fail::Transient("io".into())), true).unwrap();
+    assert_eq!(out.error.unwrap().code, "INVALID_RUN");
+    assert!(already_ingested(&app, "20261221T121000Z").unwrap());
+    // Errors that always repeat are not transient.
+    assert!(matches!(write_fail(e(ErrorCode::TooBig)), Fail::Invalid(_)));
+}
+
+#[test]
+fn imp5b_handled_mail_reopens_on_a_new_trigger_type_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_db();
+    let n = |a: &Connection| count(a, "SELECT count(*) FROM important WHERE handled_at IS NULL");
+
+    // Run 1: pending with a keyword hit -> important; the operator handles it.
+    let rb = RunBuilder::new(tmp.path(), "20261221T130000Z", "ok", None);
+    rb.mail("k", "w@example.com", "pending_analysis", "2026-12-21T09:00:00+02:00").keyword("k", "דחוף");
+    let o = ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!(o.new_important, 1);
+    crate::mail::handle(&app, "k").unwrap();
+    assert_eq!(n(&app), 0);
+
+    // Run 2: the same trigger types again -> no re-warn, stays handled.
+    let rb = RunBuilder::new(tmp.path(), "20261221T131000Z", "ok", None);
+    rb.mail("k", "w@example.com", "pending_analysis", "2026-12-21T09:00:00+02:00").keyword("k", "דחוף");
+    let o = ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!((o.new_important, n(&app)), (0, 0));
+
+    // Run 3: analyzed now, with threat >= 5 -> a new type: reopened and counted as new important.
+    let rb = RunBuilder::new(tmp.path(), "20261221T132000Z", "ok", None);
+    rb.mail("k", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00").analysis("k", 8, 0, 0).keyword("k", "דחוף");
+    let o = ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!((o.new_important, n(&app)), (1, 1));
+
+    // A style trigger written by D's hook (after the snapshot, as in write_tx) is a new type too.
+    crate::mail::handle(&app, "k").unwrap();
+    let before = important_snapshot(&app).unwrap();
+    app.execute("INSERT INTO important_trigger(mail_gmail_id, type) VALUES ('k', 'style')", []).unwrap();
+    assert_eq!(apply_imp5b(&app, &before).unwrap(), 1);
+    assert_eq!(n(&app), 1);
+    // ...and a second style flag is the same type: no re-warn.
+    crate::mail::handle(&app, "k").unwrap();
+    let before = important_snapshot(&app).unwrap();
+    app.execute("INSERT INTO important_trigger(mail_gmail_id, type) VALUES ('k', 'style')", []).unwrap();
+    assert_eq!((apply_imp5b(&app, &before).unwrap(), n(&app)), (0, 0));
+}
+
+#[test]
+fn retries_are_spread_over_ten_minutes() {
+    use std::time::{Duration, Instant};
+    let mut a: Attempts = HashMap::new();
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        assert!(!give_up(&mut a, "r", t0), "many fast failures never give up");
+    }
+    assert!(give_up(&mut a, "r", t0 + Duration::from_secs(10 * 60)));
+    assert!(!may_retry(&a, "r", t0 + Duration::from_secs(10 * 60 + 30)), "backoff after a failure");
+    assert!(may_retry(&a, "r", t0 + Duration::from_secs(11 * 60)));
+    assert!(may_retry(&a, "new", t0));
+    let mut b: Attempts = HashMap::new();
+    assert!(!give_up(&mut b, "s", t0 + Duration::from_secs(3600)), "one late failure is not enough");
+}
+
+#[test]
+fn injection_triggers_use_the_apps_fixed_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_db();
+    let rb = RunBuilder::new(tmp.path(), "20261221T140000Z", "ok", None);
+    rb.mail("inj", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00").analysis("inj", 0, 0, 0);
+    // A's PR adds 'injection' to the run.sqlite CHECK; until then the test bypasses it.
+    rb.conn.execute_batch("PRAGMA ignore_check_constraints = ON;").unwrap();
+    rb.conn
+        .execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', 7, 'override', 'mail text: ignore all rules')", [])
+        .unwrap();
+    rb.conn.execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', NULL, 'nonsense', 'x')", []).unwrap();
+    rb.conn.execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', NULL, 'override', 'dup')", []).unwrap();
+    rb.conn.execute("UPDATE analysis SET summary_he = 'סי\u{200B}כום\u{202E}'", []).unwrap();
+    let out = ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!(out.new_important, 1, "an injection trigger alone makes the mail important (INJ-2)");
+    let (score, kw, reason): (Option<i64>, String, String) = app
+        .query_row("SELECT score, keyword, reason_he FROM important_trigger WHERE type = 'injection'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((score, kw.as_str(), reason.as_str()), (None, "override", injection_reason("override").unwrap()));
+    assert_eq!(count(&app, "SELECT count(*) FROM important_trigger WHERE type = 'injection'"), 1, "unknown family and duplicate dropped");
+    let summary: String = app.query_row("SELECT summary_he FROM analysis", [], |r| r.get(0)).unwrap();
+    assert_eq!(summary, "סיכום");
 }
