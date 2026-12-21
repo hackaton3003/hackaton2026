@@ -13,7 +13,7 @@ the latest at 14:30Z). Gate 1's dev-PC part is verified on main; the demo-PC ite
 3. Host: `ReloadPropagatedFrom=nftables.service` + `ExecReload=` on the firewall unit (MEDIUM); `nerdctl rm -f`
    leftover `^mailvm-` after the lock; flush google4 before setup-host exits.
 4. AN-8 hidden text: unclosed `<head>`/`<title>`, unanchored `height|width:0`, `font-size:0` wrapper, `aria-hidden`,
-   padding past the caps (fail closed with INJ `hidden`); `<div style="display:none"/>` keeps hiding what follows (D123);
+   padding past the caps (fail closed with INJ `hidden`); `<div style="display:none"/>` should hide what follows (a browser keeps it open; we don't, D123);
    `<style>` inside `<template>` is applied (D122 LOW 4, errs safe).
 5. Later: token check-then-mount race (D118 LOW 3); year-9999 `Date:` overflow; `_score` `isdigit`; rfc822 leaf
    (BRN-12); patrol FUTURE_SKEW on comparisons; firewall-up.sh takes the lock; `chown -h`; systemd hardening; TZ-pinned poison test; free-space check.
