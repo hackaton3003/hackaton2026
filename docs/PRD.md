@@ -183,6 +183,7 @@ The product owner approved this section on 2026-12-20. It **adds to** §1–§11
 | AN-2b | The analysis also returns a **distress** score from 0 to 10 with a Hebrew reason, in the same single call per mail. |
 | DATA-1 | §9 gains: `config/people-context.json` (each person's current area and notes) and `config/areas.json` (areas and their aliases). Both are written by the app and mounted read-only into the VM. It also gains `$DATA/vault/` (12.5) and the tables listed in `docs/CONTRACT.md`. |
 | NG-1 | The non-goal "no remote access" still holds. The phone push (12.1) is a one-way, content-free alert, not remote access. |
+| IMP-5b | (PO, 2026-12-21) If a mail that is already **marked handled** gets a **new trigger type** in a later ingest (e.g. it was pending with a keyword hit, and its analysis now gives threat ≥ 5), it becomes unhandled again (`handled_at` cleared) and counts as new important: banner, notification, sound and push fire again. Re-ingesting the same trigger types doesn't re-warn. |
 
 ### 12.1 Phone alert (PUSH)
 | ID | Requirement |
