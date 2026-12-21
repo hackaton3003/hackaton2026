@@ -117,7 +117,7 @@ class DiscTextTest(unittest.TestCase):
         sep = "=========="
         lines = [
             f"\u200b{sep}", f"{sep}\u200f", f"\ufeff{sep}", f"{sep} ", f"\t{sep}\t", f"\u00a0{sep}",
-            f"=\u200b=========",              # an invisible character inside
+            "=\u200b=========",              # an invisible character inside
             f"\u3000{sep}\u2003",             # ideographic and em space at the edges
             "mail FROM :", "mail FROM   : x", "  mail FROM: x", "mail\u200b FROM: x", "mail FROM:x",
             "mail  FROM: x",                   # two spaces
