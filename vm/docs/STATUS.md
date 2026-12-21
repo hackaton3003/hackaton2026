@@ -9,7 +9,7 @@ the latest at 14:30Z). Gate 1's dev-PC part is verified on main; the demo-PC ite
 - `track-a-sender-rule` (D124), stacked on #39 (merged in, no rebase): the app's `person_email` rule in the VM.
 
 ## Next, in the coordinator's order (issue #20, 14:30Z)
-1. ~~The hang~~: D119, this branch.
+1. ~~The hang~~: D119–D123, PR #39.
 2. ~~`_valid_addr`~~: D124, `track-a-sender-rule`.
 3. Host: `ReloadPropagatedFrom=nftables.service` + `ExecReload=` on the firewall unit (MEDIUM); `nerdctl rm -f`
    leftover `^mailvm-` after the lock; flush google4 before setup-host exits.
