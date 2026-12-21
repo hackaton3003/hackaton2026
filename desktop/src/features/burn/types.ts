@@ -16,6 +16,17 @@ export interface WeekSummary {
   all_discs: number;
   /** Set when the unburned mails can't be planned, e.g. "mail_too_large:<gmail_id>: ...". */
   plan_error: string | null;
+  /** Set when the whole week can't be planned (a re-burn takes all of it). */
+  all_plan_error: string | null;
+  /** Set while the week is being burned over several discs: the next disc, as start_burn will number it. */
+  next: NextDisc | null;
+}
+
+export interface NextDisc {
+  disc_no: number;
+  discs_total: number;
+  mail_count: number;
+  bytes: number;
 }
 
 /** What start_burn returns once burn.sh is running (spec §5.4). */
