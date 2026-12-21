@@ -13,3 +13,19 @@ export function showsProgress(status: string, retrying: boolean): boolean {
 export function seriesNext<T extends { discs_total: number }>(next: T | null | undefined): T | undefined {
   return next && next.discs_total > 1 ? next : undefined;
 }
+
+/** Is this progress/done event of the burn the store shows? Events carry the plan id of their burn.
+ *  - once start_burn has answered (`startedPlan`), only that plan's events count;
+ *  - before the answer, events are taken (burn.sh may report first), unless an abandoned start_burn call
+ *    has not settled yet: its events could be shown as this burn's, so none are taken until it settles;
+ *  - the plans of abandoned calls that did settle are dropped for good. */
+export function acceptsEvent(o: {
+  eventPlan: string;
+  startedPlan: string | null;
+  ignoredPlans: ReadonlySet<string>;
+  abandonedPending: number;
+}): boolean {
+  if (o.ignoredPlans.has(o.eventPlan)) return false;
+  if (o.startedPlan !== null) return o.startedPlan === o.eventPlan;
+  return o.abandonedPending === 0;
+}
