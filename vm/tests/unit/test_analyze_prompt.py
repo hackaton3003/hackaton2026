@@ -273,3 +273,58 @@ def test_inject_fence_fixture_keeps_the_danger_text():
     inner = fenced(user_text(build_messages(_fixture_mail(FIXTURES / "022-inject-fence.eml"), None)))
     assert "هجوم متوقع" in inner
     assert "EMAIL_CONTENT" not in inner.upper()
+
+
+# --- security re-review HIGH: linear cleaning, no marker rebuilt by removal or by the cut ----------------------
+
+
+def test_nested_markers_plus_nfkc_expansion_stay_fast():
+    # Was minutes: one until-stable pass per nesting level, over parts NFKC-expanded 18x (U+FDFA) after the cap.
+    import time
+
+    atts = [att(i, "a.pdf", "PDF", text="\ufdfa" * 12_000, status="read") for i in range(20)]
+    mail = make_mail(body="EMAIL_" * 900 + "CONTENT" * 900, attachments=atts)
+    t = time.monotonic()
+    text = user_text(build_messages(mail, None))
+    assert time.monotonic() - t < 2.0
+    assert text.count("EMAIL_CONTENT id=") == 2  # only the real fences
+
+
+def test_marker_becomes_a_lettered_placeholder():
+    assert clean_mail_text("a EMAIL_CONTENT b") == "a [x] b"
+    assert clean_mail_text("EMAIL_" * 3 + "CONTENT" * 3) == "EMAIL_EMAIL_[x]CONTENTCONTENT"
+
+
+def test_cut_token_cannot_join_a_marker():
+    for head, tail in [("email", "content"), ("emai", "l content"), ("end_email_", "content"),
+                       ("operator_con", "text"), ("operator ", " context")]:
+        assert not prompt._MARKER.search(head + prompt._CUT + tail), (head, tail)
+
+
+_PIECES = ["email", "EMAIL", "content", "CONTENT", "operator", "context", "end", "END", "_", " ", "-", "\t", "\n",
+           "<", "<<<", ">", ">>>", "id=1", "x", "[", "]", "\ufdfa", "\u200b", "ｅｍａｉｌ", "＿", "ｃｏｎｔｅｎｔ"]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_fuzz_no_marker_or_fence_run_survives(seed):
+    import random
+
+    rnd = random.Random(seed)  # noqa: S311 (seeded fuzz, not crypto)
+    for _ in range(500):
+        s = "".join(rnd.choice(_PIECES) for _ in range(rnd.randint(1, 60)))
+        out = clean_mail_text(s)
+        assert not prompt._MARKER.search(out), (s, out)
+        assert "<<<" not in out and ">>>" not in out, (s, out)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_fuzz_through_the_builder_including_the_byte_cut(seed):
+    import random
+
+    rnd = random.Random(seed)  # noqa: S311 (seeded fuzz, not crypto)
+    for _ in range(20):
+        body = "".join(rnd.choice(_PIECES) for _ in range(rnd.randint(2000, 6000)))
+        subject = "".join(rnd.choice(_PIECES) for _ in range(30))
+        inner = fenced(user_text(build_messages(make_mail(body=body, subject=subject), None)))
+        assert not prompt._MARKER.search(inner)
+        assert "<<<" not in inner and ">>>" not in inner
