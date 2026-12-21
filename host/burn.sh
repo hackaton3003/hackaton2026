@@ -58,8 +58,16 @@ DATA=${MAIL_SENTINEL_DATA:-/var/lib/mail-sentinel}
 [[ $PLAN == *.json && -f $PLAN ]] || finish bad plan_missing
 # $DATA/app/burn/<plan_id>.json only (stage.py also checks the name is the plan's own plan_id).
 [[ ! -L $PLAN && $(basename -- "$PLAN") =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}\.json$ ]] || finish bad plan_invalid
-[[ $(realpath -e -- "$(dirname -- "$PLAN")" 2>/dev/null) == "$(realpath -e -- "$DATA/app/burn" 2>/dev/null)" ]] \
-  || finish bad plan_invalid
+BURN_DIR="$DATA/app/burn"
+plan_dir=$(realpath -e -- "$(dirname -- "$PLAN")" 2>/dev/null)
+burn_dir=$(realpath -e -- "$BURN_DIR" 2>/dev/null)
+[[ -n $plan_dir && $plan_dir == "$burn_dir" ]] || finish bad plan_invalid
+# Only the operator may have written the plan and the burn dir: $DATA/app is group-writable for the
+# mailsentinel service user, which could otherwise swap in a burn dir, a plan or a work dir of its own.
+private() {  # owned by us, not a symlink, no group or other write bit
+  [[ -e $1 && ! -L $1 && -O $1 ]] && (( (8#$(stat -c %a -- "$1") & 8#022) == 0 ))
+}
+private "$BURN_DIR" && private "$PLAN" || { echo "plan or $BURN_DIR is not the operator's own" >&2; finish bad plan_invalid; }
 need=(python3 xorriso)
 [[ ${BURN_ISO_ONLY:-0} == 1 ]] || need+=(growisofs)
 for tool in "${need[@]}"; do
@@ -69,6 +77,7 @@ done
 WORK="${PLAN%.json}.d"
 ISO="$WORK/disc.iso"
 plan_sha=$(sha256sum -- "$PLAN" | cut -d' ' -f1)
+iso_sha() { sha256sum -- "$ISO" | cut -d' ' -f1; }
 
 verify() {  # 4. verify: read the disc back and compare sha256 with the ISO
   echo "PROGRESS verify 0"   # before verify.py, which may wait up to 90 s for the drive
@@ -82,18 +91,26 @@ verify() {  # 4. verify: read the disc back and compare sha256 with the ISO
   finish ok "$sha"
 }
 
-# After reinsert_disc: the same plan, burned already, its ISO kept: verify only.
-if [[ ${BURN_ISO_ONLY:-0} != 1 && ! -L $WORK && -f $WORK/burned && -s $ISO && $(<"$WORK/burned") == "$plan_sha" ]]; then
-  DEVICE=$(<"$WORK/device")
-  [[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ ]] || finish bad plan_invalid
-  verify
+# After reinsert_disc: the same plan, burned already, its ISO kept unchanged: verify only.
+# $WORK/burned holds "<plan sha256> <ISO sha256>", written right after growisofs succeeded.
+if [[ ${BURN_ISO_ONLY:-0} != 1 && -f $WORK/burned && -s $ISO ]] && private "$WORK" && private "$WORK/burned"; then
+  read -r was_plan was_iso < "$WORK/burned"
+  if [[ $was_plan == "$plan_sha" && $was_iso =~ ^[0-9a-f]{64}$ ]]; then
+    [[ $(iso_sha) == "$was_iso" ]] || finish bad verify_failed
+    DEVICE=$(<"$WORK/device")
+    [[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ ]] || finish bad plan_invalid
+    verify
+  fi
 fi
 
-rm -rf -- "$WORK" && mkdir -p -- "$WORK" || finish bad workdir
+# No -p: if something made $WORK again between rm and mkdir, this fails instead of using it.
+rm -rf -- "$WORK" && mkdir -m 0700 -- "$WORK" || finish bad workdir
 
 # 1. staging: MailsFrom<name>.txt + the path list + private, sha256-checked copies of the attachments
 echo "PROGRESS staging 0"
 python3 -I "$HERE/burn/stage.py" "$PLAN" "$WORK" >"$WORK/payload_bytes" || finish bad plan_invalid
+# The plan stage.py read is the plan hashed above (a resume compares against this hash).
+[[ $(sha256sum -- "$PLAN" | cut -d' ' -f1) == "$plan_sha" ]] || finish bad plan_invalid
 LABEL=$(<"$WORK/label")
 DEVICE=$(<"$WORK/device")
 # stage.py checked it; again here, as growisofs -Z must never be aimed at a disk (BRN-9).
@@ -111,6 +128,9 @@ xorriso -as mkisofs -iso-level 3 -r -file-mode 0444 -dir-mode 0555 -J -joliet-lo
 (( $(stat -c %s -- "$ISO") <= DVD_BYTES )) || finish bad too_large
 echo "PROGRESS iso 100"
 if [[ ${BURN_ISO_ONLY:-0} == 1 ]]; then trap - TERM INT; echo "ISO $ISO"; exit 0; fi
+# The ISO holds everything now: drop the plaintext .txt and attachment copies, so a work dir kept
+# after reinsert_disc holds the ISO only.
+rm -rf -- "$WORK/root" "$WORK/att" "$WORK/graft.list"
 
 # 3. burn: only onto a blank disc
 echo "PROGRESS burn 0"
@@ -120,7 +140,7 @@ toc=$(xorriso -outdev "$DEVICE" -toc 2>&1)
 status=$(grep -m1 '^Media status :' <<<"$toc" || true)
 [[ $status =~ ^Media\ status\ :\ is\ blank(\ |$) ]] || { printf '%s\n' "$toc" >&2; finish bad no_blank_disc; }
 growisofs -dvd-compat -Z "$DEVICE=$ISO" 2>&1 | progress burn || finish bad burn_failed
-echo "$plan_sha" > "$WORK/burned"
+echo "$plan_sha $(iso_sha)" > "$WORK/burned"
 echo "PROGRESS burn 100"
 
 verify

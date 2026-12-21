@@ -437,8 +437,10 @@ class PlanTest(unittest.TestCase):
     def plan_file(self, plan):
         d = self.data / "app" / "burn"
         d.mkdir(parents=True, exist_ok=True)
+        d.chmod(0o700)   # as the app makes them: the operator's own (umask may be 002)
         f = d / f"{plan['plan_id']}.json"
         f.write_text(json.dumps(plan), encoding="utf-8")
+        f.chmod(0o600)
         return f
 
     def test_data_dir_must_be_absolute(self):
@@ -459,6 +461,17 @@ class PlanTest(unittest.TestCase):
                                capture_output=True, text=True, check=False)
             self.assertEqual(r.returncode, 2, path)
             self.assertIn("app/burn/<plan_id>.json", r.stderr)
+
+    def test_cli_plan_and_burn_dir_must_be_private(self):
+        env = dict(os.environ, MAIL_SENTINEL_DATA=str(self.data))
+        plan_path = self.plan_file(self.plan())
+        for target, mode in ((plan_path, 0o666), (plan_path.parent, 0o777)):
+            target.chmod(mode)
+            r = subprocess.run([sys.executable, str(STAGE), str(plan_path), str(self.work)], env=env,
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 2, oct(mode))
+            self.assertIn("operator's own", r.stderr)
+            target.chmod(0o700 if target.is_dir() else 0o600)
 
     def test_cli_exit_codes(self):
         env = dict(os.environ, MAIL_SENTINEL_DATA=str(self.data))

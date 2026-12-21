@@ -144,10 +144,15 @@ mod stage_py_tests {
         let disc = &p.discs[0];
         let file = PlanFile { version: 1, plan_id: "20261221T101500Z-1", label: "NOA_W51", device: DEVICE,
                               week_start: "2026-12-13", person_name: &p.person_name, mails: &disc.mails };
-        // stage.py takes only $DATA/app/burn/<plan_id>.json
-        std::fs::create_dir_all(data.join("app/burn")).unwrap();
-        let plan_path = data.join("app/burn").join(format!("{}.json", file.plan_id));
+        // stage.py takes only $DATA/app/burn/<plan_id>.json, the operator's own: dir 0700, file 0600, as
+        // start_burn must make them whatever the umask (002 on Ubuntu desktops).
+        use std::os::unix::fs::PermissionsExt;
+        let burn_dir = data.join("app/burn");
+        std::fs::create_dir_all(&burn_dir).unwrap();
+        std::fs::set_permissions(&burn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let plan_path = burn_dir.join(format!("{}.json", file.plan_id));
         std::fs::write(&plan_path, serde_json::to_vec(&file).unwrap()).unwrap();
+        std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let work = tmp.path().join("work");
         let out = Command::new("python3")
             .arg("-I")

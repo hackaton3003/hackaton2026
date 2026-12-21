@@ -18,6 +18,11 @@ from pathlib import Path
 
 HOST = Path(__file__).resolve().parents[2]
 PLAN_ID = "20261221T101500Z-1"
+# The only commands the scripts and stand-ins may run, linked into the tests' own bin. PATH is that bin
+# alone, so the real xorriso and growisofs (installed on PC 3 and the demo PC, next to a real burner)
+# can never be reached, not even when the stand-ins can't run (a noexec TMPDIR): then it is missing_tool.
+TOOLS = ("bash", "python3", "id", "realpath", "dirname", "basename", "sha256sum", "cut", "rm", "mkdir", "stat",
+         "tr", "grep", "tee", "tail", "cp", "dd", "truncate", "cat")
 
 FAKE_XORRISO = textwrap.dedent("""\
     #!/usr/bin/env bash
@@ -79,6 +84,12 @@ class BurnShTest(unittest.TestCase):
         for name, body in (("xorriso", FAKE_XORRISO), ("growisofs", FAKE_GROWISOFS)):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
+        for tool in TOOLS:
+            real = shutil.which(tool)
+            self.assertIsNotNone(real, tool)
+            (self.bin / tool).symlink_to(real)
+        for name in ("xorriso", "growisofs"):  # never the real tools
+            self.assertEqual(shutil.which(name, path=str(self.bin)), str(self.bin / name))
         (t / "host" / "burn").mkdir(parents=True)
         self.burn_sh = t / "host" / "burn.sh"
         shutil.copy(HOST / "burn.sh", self.burn_sh)
@@ -103,15 +114,19 @@ class BurnShTest(unittest.TestCase):
                                         "size": self.att.stat().st_size,
                                         "sha256": hashlib.sha256(self.att.read_bytes()).hexdigest()}]}],
         }, ensure_ascii=False), encoding="utf-8")
+        burn.chmod(0o700)   # as the app makes them: the operator's own (umask may be 002)
+        self.plan_path.chmod(0o600)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def run_burn(self, plan=None, **env):
-        e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", MAIL_SENTINEL_DATA=str(self.data),
+        e = dict(os.environ, PATH=str(self.bin), MAIL_SENTINEL_DATA=str(self.data),
                  FAKE_DRIVE=str(self.device), FAKE_CALLS=str(self.calls), REAL_VERIFY=str(HOST / "burn" / "verify.py"))
         e.update(env)
-        r = subprocess.run(["bash", str(self.burn_sh), str(plan or self.plan_path)], env=e, capture_output=True,
+        self.assertEqual(e["PATH"], str(self.bin), "PATH must be the stand-ins' bin only")
+        r = subprocess.run([str(self.bin / "bash"), str(self.burn_sh), str(plan or self.plan_path)], env=e,
+                           capture_output=True,
                            text=True, timeout=60, check=False)
         return r, r.stdout.splitlines()
 
@@ -222,6 +237,35 @@ class BurnShTest(unittest.TestCase):
         self.assertEqual(self.burns(), 1)
         self.assertFalse((self.plan_path.parent / f"{PLAN_ID}.d").exists())
 
+    def test_kept_work_dir_holds_no_plaintext(self):
+        self.run_burn(FAKE_NO_MEDIUM="1")
+        work = self.plan_path.parent / f"{PLAN_ID}.d"
+        self.assertTrue((work / "disc.iso").is_file())
+        for gone in ("root", "att", "graft.list"):
+            self.assertFalse((work / gone).exists(), gone)
+
+    def test_changed_iso_after_reinsert_is_not_verified(self):
+        self.run_burn(FAKE_NO_MEDIUM="1")
+        iso = self.plan_path.parent / f"{PLAN_ID}.d" / "disc.iso"
+        iso.write_bytes(self.device.read_bytes())   # what's on the disc, but not the ISO that was recorded...
+        with open(iso, "r+b") as f:
+            f.write(b"X")                             # ...after a change
+        _r, lines = self.run_burn()
+        self.assertEqual(lines[-1], "RESULT bad verify_failed")
+
+    def test_burn_dir_and_plan_must_be_the_operators_own(self):
+        burn = self.plan_path.parent
+        burn.chmod(0o775)   # group-writable: the mailsentinel user could swap plans in
+        _r, lines = self.run_burn()
+        self.assertEqual(lines[-1], "RESULT bad plan_invalid")
+        burn.chmod(0o700)
+        self.plan_path.chmod(0o664)
+        _r, lines = self.run_burn()
+        self.assertEqual(lines[-1], "RESULT bad plan_invalid")
+        self.plan_path.chmod(0o600)
+        _r, lines = self.run_burn()
+        self.assertEqual(lines[-1].split()[:2], ["RESULT", "ok"])
+
     def test_changed_plan_after_reinsert_starts_over(self):
         self.run_burn(FAKE_NO_MEDIUM="1")
         self.edit_plan(label="OTHER")
@@ -264,8 +308,8 @@ class BurnShTest(unittest.TestCase):
         self.assertIn("label", r.stderr)
 
     def test_plan_path_must_be_json(self):
-        r = subprocess.run(["bash", str(self.burn_sh), str(self.plan_path.parent)], capture_output=True, text=True,
-                           check=False)
+        r = subprocess.run([str(self.bin / "bash"), str(self.burn_sh), str(self.plan_path.parent)],
+                           env=dict(os.environ, PATH=str(self.bin)), capture_output=True, text=True, check=False)
         self.assertEqual(r.stdout.strip(), "RESULT bad plan_missing")
         self.assertTrue(self.plan_path.parent.exists())
 

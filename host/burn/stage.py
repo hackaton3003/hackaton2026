@@ -320,14 +320,25 @@ def stage(plan: dict, work: Path, data_dir: Path) -> int:
     return txt.stat().st_size + sum(ident[2] for _name, _src, ident, _sha in files)
 
 
-def plan_location_ok(plan_path: Path, plan: dict, data_dir: Path) -> bool:
-    """The plan is $DATA/app/burn/<its plan_id>.json, a regular file, not a symlink."""
+def private(st: os.stat_result) -> bool:
+    """Ours, with no group or other write bit: $DATA/app is group-writable for the mailsentinel user."""
+    return st.st_uid == os.getuid() and not st.st_mode & 0o022
+
+
+def plan_file_ok(plan_path: Path, data_dir: Path) -> bool:
+    """$DATA/app/burn/<name>.json, a regular file, not a symlink, and it and the burn dir are ours only."""
+    burn = data_dir / "app" / "burn"
     try:
-        st = os.lstat(plan_path)
+        st, dst = os.lstat(plan_path), os.lstat(burn)
     except OSError:
         return False
-    return (stat.S_ISREG(st.st_mode) and plan_path.name == f"{plan.get('plan_id')}.json"
-            and plan_path.parent.resolve() == (data_dir / "app" / "burn").resolve())
+    return (stat.S_ISREG(st.st_mode) and stat.S_ISDIR(dst.st_mode) and private(st) and private(dst)
+            and plan_path.suffix == ".json" and plan_path.parent.resolve() == burn.resolve())
+
+
+def plan_location_ok(plan_path: Path, plan: dict, data_dir: Path) -> bool:
+    """The plan is $DATA/app/burn/<its plan_id>.json (plan_file_ok), named after its own plan_id."""
+    return plan_file_ok(plan_path, data_dir) and plan_path.name == f"{plan.get('plan_id')}.json"
 
 
 def main(argv: list[str]) -> int:
@@ -340,9 +351,11 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         plan_path = Path(argv[1])
+        if not plan_file_ok(plan_path, data_dir):  # before reading it
+            raise PlanError("the plan must be $DATA/app/burn/<plan_id>.json, the operator's own")
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         if not isinstance(plan, dict) or not plan_location_ok(plan_path, plan, data_dir):
-            raise PlanError("the plan must be $DATA/app/burn/<plan_id>.json")
+            raise PlanError("the plan must be $DATA/app/burn/<plan_id>.json, the operator's own")
         print(stage(plan, Path(argv[2]), data_dir))
     except (PlanError, KeyError, TypeError, ValueError, OSError) as e:
         print(f"invalid plan: {e}", file=sys.stderr)
