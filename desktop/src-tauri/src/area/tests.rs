@@ -378,6 +378,15 @@ mod levels {
     }
 
     #[test]
+    fn a_future_internal_date_is_clamped_to_the_ingest_time() {
+        let c = setup();
+        let ms = (Local::now() + Duration::days(365)).timestamp_millis();
+        c.execute("UPDATE mail SET internal_date = ?1, ingested_at = ?2 WHERE gmail_id = 'm2'", rusqlite::params![ms, ago(30)]).unwrap();
+        let a2 = query_levels(&c, Local::now()).unwrap().into_iter().find(|l| l.id == "a2").unwrap();
+        assert_eq!((a2.level, a2.mail_count), (6, 2), "untrusted internal_date can't pin the area");
+    }
+
+    #[test]
     fn unknown_area_has_no_mails() {
         let c = setup();
         assert!(query_area_mails(&c, "a99", Local::now()).unwrap().is_empty());
@@ -416,6 +425,7 @@ fn ingest_keeps_only_hits_on_existing_areas_within_the_mark() {
     save_areas_db(&c, &[a("", "צפון", &[]), a("", "דרום", &[])]).unwrap();
     save_areas_db(&c, &[a("a1", "צפון", &[])]).unwrap(); // a2 removed; mark stays 2
     mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
+    assert!(!insert_hit(&c, "m1", "a1", "<script>not an alias</script>").unwrap(), "alias must be the area's");
     assert!(insert_hit(&c, "m1", "a1", "צפון").unwrap());
     assert!(!insert_hit(&c, "m1", "a2", "דרום").unwrap(), "removed area");
     assert!(!insert_hit(&c, "m1", "a3", "x").unwrap(), "above the mark: not created yet");

@@ -262,7 +262,8 @@ fn max_used_id(c: &Connection) -> rusqlite::Result<u64> {
 }
 
 /// Ingest (CONTRACT §6 step 1, B's code calls this): store a VM area hit only if its area
-/// exists now and its number is not above the `area_last_id` mark. Hits on other ids can't
+/// exists now, its number is not above the `area_last_id` mark, and its alias is one of the
+/// area's current aliases. Hits on other ids can't
 /// come from a match against the areas.json the app wrote, so a hostile run could otherwise
 /// plant them for areas created later. Returns whether the hit was stored.
 pub fn insert_hit(tx: &Connection, mail: &str, area_id: &str, alias: &str) -> rusqlite::Result<bool> {
@@ -276,7 +277,10 @@ pub fn insert_hit(tx: &Connection, mail: &str, area_id: &str, alias: &str) -> ru
         return Ok(false);
     }
     let n = tx.execute(
-        "INSERT OR IGNORE INTO area_hit(mail_gmail_id, area_id, alias) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM area WHERE id = ?2)",
+        // The alias must be one the area has now: the VM reports the alias it matched from the
+        // areas.json the app wrote, so anything else (or any other text) is not a real match.
+        "INSERT OR IGNORE INTO area_hit(mail_gmail_id, area_id, alias)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM area_alias WHERE area_id = ?2 AND alias = ?3)",
         params![mail, area_id, alias],
     )?;
     Ok(n > 0)
@@ -448,13 +452,12 @@ pub fn received_at(
     ingested_raw: &str,
     now: chrono::DateTime<chrono::Local>,
 ) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let now = now.fixed_offset();
+    let cap = chrono::DateTime::parse_from_rfc3339(ingested_raw).map_or(now, |i| i.min(now));
     match internal_ms {
-        Some(ms) => chrono::DateTime::from_timestamp_millis(ms).map(|d| d.fixed_offset()),
-        None => {
-            let now = now.fixed_offset();
-            let cap = chrono::DateTime::parse_from_rfc3339(ingested_raw).map_or(now, |i| i.min(now));
-            chrono::DateTime::parse_from_rfc3339(sent_raw).ok().map(|d| d.min(cap))
-        }
+        // internal_date comes through the run, which is untrusted: never later than the ingest.
+        Some(ms) => chrono::DateTime::from_timestamp_millis(ms).map(|d| d.fixed_offset().min(cap)),
+        None => chrono::DateTime::parse_from_rfc3339(sent_raw).ok().map(|d| d.min(cap)),
     }
 }
 

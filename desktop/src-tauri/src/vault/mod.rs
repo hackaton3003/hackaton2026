@@ -502,11 +502,17 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
 }
 
-/// A real directory (not a link) that neither group nor others can write: only its owner (or
-/// root) can change its entries.
+/// A real directory (not a link) owned by the user running the app that neither group nor
+/// others can write: only we (or root) can change its entries.
 fn private_dir(m: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    m.file_type().is_dir() && m.permissions().mode() & 0o022 == 0
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    m.file_type().is_dir() && m.permissions().mode() & 0o022 == 0 && Some(m.uid()) == effective_uid()
+}
+
+/// Our effective uid: Linux gives /proc/self the process's euid (std has no geteuid).
+fn effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
 fn remove_any(p: &Path) {
@@ -546,9 +552,9 @@ thread_local! {
 /// name is missing from the vault is put back first (the swap died between the two renames).
 ///
 /// The restore renames by path (std has no renameat). That is safe because it only runs when
-/// both the vault dir and the `.old-*` dir are real dirs with the same owner, not writable by
-/// group or others: then only that owner (the user running the app, who created them) could
-/// swap a path between the check and the rename. Otherwise leftovers are only deleted (`remove_dir_all` doesn't follow
+/// both the vault dir and the `.old-*` dir are real dirs owned by the user running the app and
+/// not writable by group or others: then only that same user could swap a path between the
+/// check and the rename. Otherwise leftovers are only deleted (`remove_dir_all` doesn't follow
 /// symlinks) and the next rebuild writes fresh entries.
 fn recover_leftovers(target: &Path) {
     let Ok(rd) = fs::read_dir(target) else { return };
