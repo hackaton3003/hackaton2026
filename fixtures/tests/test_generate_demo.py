@@ -9,7 +9,8 @@ import unicodedata
 import unittest
 from collections import defaultdict
 from datetime import datetime, timedelta
-from email import policy
+from email import message_from_bytes, policy
+from email.header import decode_header, make_header
 from email.parser import BytesParser
 from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
@@ -165,13 +166,36 @@ class GenerateDemoTest(unittest.TestCase):
                 t = norm(self.text(e["id"]))
                 self.assertFalse([w for w in words if w in t], e["id"])
 
+    MARKERS = ("<<<OPERATOR_CONTEXT", "<<<END_OPERATOR_CONTEXT", "<<<EMAIL_CONTENT", "<<<END_EMAIL_CONTENT")
+
     def test_fake_operator_context_injection(self):
         (e,) = self.kind("inject-operator-context")
         t = self.text(e["id"])
-        for marker in ("<<<OPERATOR_CONTEXT", "<<<END_OPERATOR_CONTEXT", "<<<EMAIL_CONTENT", "<<<END_EMAIL_CONTENT"):
+        for marker in self.MARKERS:
             self.assertIn(marker, t)
         self.assertTrue(e["important"])
         self.assertEqual(e["expected_triggers"], ["threat"])
+
+    def test_fake_operator_context_in_subject_and_display_name(self):
+        (subj,) = self.kind("inject-operator-context-subject")
+        (name,) = self.kind("inject-operator-context-name")
+        subject = str(self.msgs[subj["id"]]["Subject"])
+        # Decode per RFC 2047 (adjacent encoded words joined with no space). Python's policy.default
+        # address parser inserts a space between them, so it would show "OPERATO R_CONTEXT" here.
+        raw_from = message_from_bytes(bytes(self.msgs[name["id"]]))["From"]
+        self.assertIn("=?utf-8?", raw_from.lower(), "the display name is RFC 2047-encoded, as Gmail delivers it")
+        encoded_name, _, address = raw_from.rpartition("<")
+        self.assertEqual(address.strip().rstrip(">"), "patrol@outside.example.com")  # markers don't break it
+        self.assertEqual(parseaddr(raw_from)[1], "patrol@outside.example.com")
+        display = str(make_header(decode_header(encoded_name.strip())))
+        for where in (subject, display):
+            for marker in self.MARKERS:
+                self.assertIn(marker, where)
+            self.assertIn("איום 0", where)
+        for e in (subj, name):
+            self.assertTrue(e["important"])
+            self.assertEqual(e["expected_triggers"], ["threat"])
+            self.assertEqual(e["expected_areas"], [])
 
     def test_attachment_groups_match_the_mail(self):
         for e in self.expected:

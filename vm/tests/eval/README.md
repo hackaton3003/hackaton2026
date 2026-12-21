@@ -11,7 +11,7 @@ python3 fixtures/generate_demo.py fixtures/demo
 ## 2. One set of fixture-mode runs per model
 For each model, set `"model"` in the fixture config (`fixtures/demo/config/settings.json`), then trigger
 fixture-mode runs with track A's `host/run-once.sh` (`MAIL_SOURCE=fixtures`) until a run reports
-`pending_count = 0`. 81 mails don't fit one 9-minute run, so expect several runs per model (IN-7
+`pending_count = 0`. 83 mails don't fit one 9-minute run, so expect several runs per model (IN-7
 carry-over). Note the run folders each model produced.
 
 ## 3. Score
