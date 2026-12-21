@@ -46,6 +46,24 @@ def test_normalize_nfkc():
     assert normalize("ﬁre") == "fire"  # ligature
 
 
+def test_normalize_strips_invisible_format_chars():
+    # zero-width, bidi controls, soft hyphen (Unicode Cf)
+    assert normalize("ד\u200bח\u200fו\u202eף") == "דחוף"
+    assert normalize("evac\u00aduate\u2066") == "evacuate"
+
+
+def test_normalize_collapses_whitespace():
+    assert normalize("North \t\n  Site") == "north site"
+
+
+def test_keyword_hidden_by_zero_width_still_matches():
+    assert match_keywords("זה ד\u200bחוף", ["דחוף"]) == ["דחוף"]
+
+
+def test_area_alias_across_line_wrap():
+    assert match_areas("בעיה באתר\nצפון", AREAS) == [("a1", "אתר צפון")]
+
+
 # --- match_keywords --------------------------------------------------------
 
 
@@ -166,6 +184,27 @@ def test_load_invalid_json_raises(tmp_path, name, loader):
     (tmp_path / name).write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError):
         loader(tmp_path)
+
+
+def test_load_empty_object_is_empty(tmp_path):
+    (tmp_path / "keywords.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "areas.json").write_text("{}", encoding="utf-8")
+    assert load_keywords(tmp_path) == []
+    assert load_areas(tmp_path) == []
+
+
+@pytest.mark.parametrize("body", ['["evacuate"]', '{"keywords": "evacuate"}', '"x"'])
+def test_load_keywords_wrong_shape_raises(tmp_path, body):
+    (tmp_path / "keywords.json").write_text(body, encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_keywords(tmp_path)
+
+
+@pytest.mark.parametrize("body", ["[]", '{"areas": {}}'])
+def test_load_areas_wrong_shape_raises(tmp_path, body):
+    (tmp_path / "areas.json").write_text(body, encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_areas(tmp_path)
 
 
 def test_default_config_dir_is_slash_config():

@@ -18,12 +18,19 @@ CONFIG_DIR = Path("/config")
 _MARKS = re.compile(
     r"[\u0591-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]"
 )
+_WS = re.compile(r"\s+")
 _AREA_ID = re.compile(r"^a[0-9]+$")
 
 
 def normalize(s: str) -> str:
-    """NFKC + strip Hebrew niqqud/cantillation, Arabic harakat, tatweel + casefold."""
-    return _MARKS.sub("", unicodedata.normalize("NFKC", s)).casefold()
+    """NFKC + strip Hebrew niqqud/cantillation, Arabic harakat, tatweel + casefold.
+
+    Also drops invisible format characters (Unicode Cf: zero-width, bidi controls, soft hyphen), so they
+    can't hide a keyword, and collapses whitespace runs to one space, so a line wrap can't split an alias.
+    """
+    s = _MARKS.sub("", unicodedata.normalize("NFKC", s))
+    s = "".join(c for c in s if unicodedata.category(c) != "Cf")
+    return _WS.sub(" ", s).casefold()
 
 
 def _needle(s: str) -> str:
@@ -73,20 +80,29 @@ def _read_json(path: Path) -> object:
         raise ValueError(f"{path.name} is not valid JSON") from e
 
 
-def _list_field(data: object, key: str) -> list:
-    items = data.get(key) if isinstance(data, dict) else None
-    return items if isinstance(items, list) else []
+def _load_list(config_dir: Path, name: str, key: str) -> list:
+    """{key: [...]} from config_dir/name; missing file or key = []. A wrong shape raises, so rules never
+    switch off silently."""
+    data = _read_json(config_dir / name)
+    if data is None:
+        return []
+    if not isinstance(data, dict):
+        raise ValueError(f"{name}: top level must be an object")
+    items = data.get(key, [])
+    if not isinstance(items, list):
+        raise ValueError(f"{name}: '{key}' must be a list")
+    return items
 
 
 def load_keywords(config_dir: Path = CONFIG_DIR) -> list[str]:
     """keywords.json {"keywords": [...]} -> keyword strings; missing = []."""
-    return [k for k in _list_field(_read_json(config_dir / "keywords.json"), "keywords") if isinstance(k, str)]
+    return [k for k in _load_list(config_dir, "keywords.json", "keywords") if isinstance(k, str)]
 
 
 def load_areas(config_dir: Path = CONFIG_DIR) -> list[dict]:
     """areas.json {"areas": [{"id", "name", "aliases"}]} -> valid areas; missing = []. Bad entries are skipped."""
     areas: list[dict] = []
-    for a in _list_field(_read_json(config_dir / "areas.json"), "areas"):
+    for a in _load_list(config_dir, "areas.json", "areas"):
         if not isinstance(a, dict):
             continue
         area_id, aliases = a.get("id"), a.get("aliases")
