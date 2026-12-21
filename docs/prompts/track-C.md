@@ -29,7 +29,7 @@ Until B's skeleton is merged (~10:45), work only on the non-desktop parts.
      - a **fake operator context** injection: a mail containing `<<<OPERATOR_CONTEXT ...>>>` markers.
    - Write `config/areas.json` and `config/people-context.json` in the CONTRACT §3 format, and an `expected.json` extended with `expected_style_flag` and `expected_distress_min`.
    - Keep every case from the skill's generator.
-2. **Disc plan + text (BRN-*, §8.1):** in Rust `burn/`, `list_weeks`, `list_discs` and the disc plan (unburned mails of one week, split at 4.5 GB, whole mails kept together, `<Type><n>From<name>` names with counters across the whole disc, sanitizing, the Joliet length limit). `start_burn` validates the label `^[A-Za-z0-9_]{1,32}$`, asks once to confirm re-burns (BRN-5), writes the plan JSON and spawns `host/burn.sh <plan.json>` with **only a path** as argument.
+2. **Disc plan + text (BRN-*, §8.1):** in Rust `burn/`, `list_weeks`, `list_discs` and the disc plan (unburned mails of one week, split at 4.5 GB, whole mails kept together, `<Type><n>From<name>` names with counters across the whole disc, sanitizing, the Joliet length limit). `start_burn` validates the label `^[A-Za-z0-9_]{1,16}$`, asks once to confirm re-burns (BRN-5), writes the plan JSON and spawns `host/burn.sh <plan.json>` with **only a path** as argument.
 3. **`host/burn.sh` + `host/burn/stage.py`:**
    - Stage the files and write `MailsFrom<name>.txt` (**UTF-8 BOM, CRLF**, the exact block format in §8.1).
    - Build the ISO with xorriso (`-R -J -joliet-long`), burn with growisofs, verify by reading back and comparing sha256.
