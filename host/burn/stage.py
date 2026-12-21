@@ -36,14 +36,17 @@ Name rules (the app's planner makes them, this script re-checks them):
   - sanitize = drop / \\ : * ? " < > | ; and every Unicode "C*" (control, format, surrogate, private,
     unassigned) character, then trim spaces and dots at both ends;
   - attachment names are <Type><n>From<name>.<ext> (or without .<ext>), n counting each type from 1
-    in mail order across the disc; <ext> is [a-z0-9]{1,10} and never eml (no .eml files, §8.1);
+    in mail order across the disc; <ext> is [a-z0-9]{1,10} and never eml (no .eml files, §8.1); an
+    extension Windows acts on (BRN-11, WINDOWS_ACTIVE) must carry ".bin" after it, e.g. File3From<name>.url.bin;
   - every name is at most 103 UTF-16 units (Joliet with -joliet-long) and unique ignoring case
     (Windows and Joliet are case-insensitive).
 Attachment sources: src must be exactly $DATA/runs/<run_id>/attachments/<gmail_id>/<idx> for the mail
 it belongs to (CONTRACT §2), a regular file, with no symlink below runs/ and no control character. Its
 size and sha256 must match the plan, i.e. what the VM recorded in run.sqlite.
 Disc text: a header or body line that is exactly ========== or starts with "mail FROM:" gets one
-leading space (BRN-10), so mail content can't fake a block.
+leading space (BRN-10), so mail content can't fake a block. Lookalikes count too: invisible format
+characters (Unicode Cf) and leading or trailing whitespace are ignored for the check, and "mail FROM :"
+with spaces before the colon matches. The line itself is otherwise unchanged.
 Exit status: 0 = staged; 2 = the plan is invalid (message on stderr).
 """
 import hashlib
@@ -63,6 +66,10 @@ DEVICE_RE = re.compile(r"/dev/sr[0-9]{1,2}")              # optical drives only:
 PLAN_ID_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}")  # the app's <UTC time>-<n>
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 EXT_RE = re.compile(r"[a-z0-9]{1,10}")                     # §8.1: the original extension, lower-cased
+# BRN-11: extensions Windows acts on when a folder is browsed or a file clicked. Same list as plan.rs.
+WINDOWS_ACTIVE = frozenset({"url", "lnk", "scf", "exe", "hta", "js", "vbs", "bat", "cmd", "ps1", "scr", "pif",
+                            "com", "msi", "jar", "wsf", "reg", "cpl", "library-ms", "search-ms"})
+BLOCK_START_RE = re.compile(r"mail FROM *:")             # BRN-10: "mail FROM :" counts too
 TYPES = ("Image", "Video", "PDF", "File")
 COUNT_WORDS = {"Image": "pictures", "Video": "videos", "PDF": "PDFs", "File": "other files"}
 FORBIDDEN = set('/\\:*?"<>|;')         # Windows-forbidden, plus ';' which Joliet forbids
@@ -96,9 +103,16 @@ def crlf(s: str) -> list[str]:
     return s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
+def fakes_a_block(line: str) -> bool:
+    """BRN-10: would this line pass for a block boundary? Invisible format characters (Cf) and leading or
+    trailing whitespace don't count, and "mail FROM :" matches like "mail FROM:"."""
+    key = "".join(c for c in line if unicodedata.category(c) != "Cf").strip()
+    return key == SEPARATOR or BLOCK_START_RE.match(key) is not None
+
+
 def escape_content(lines: list[str]) -> list[str]:
     """BRN-10: a header or body line that could fake a block boundary gets one leading space."""
-    return [" " + ln if ln == SEPARATOR or ln.startswith(BLOCK_START) else ln for ln in lines]
+    return [" " + ln if fakes_a_block(ln) else ln for ln in lines]
 
 
 def count_line(groups: dict[str, int]) -> str:
@@ -238,9 +252,11 @@ def validate(plan: dict, data_dir: Path) -> list[tuple[str, Path, tuple, str]]:
             counters[t] += 1
             stem = f"{t}{counters[t]}From{person}"
             ext = name[len(stem) + 1:] if name.startswith(stem + ".") else None
-            if not (name == stem or (ext is not None and EXT_RE.fullmatch(ext) and ext != "eml")):
+            plain = ext is not None and EXT_RE.fullmatch(ext) and ext != "eml" and ext not in WINDOWS_ACTIVE
+            neutral = ext is not None and ext.endswith(".bin") and ext[:-4] in WINDOWS_ACTIVE   # BRN-11
+            if not (name == stem or plain or neutral):
                 raise PlanError(f"attachment name {name!r} should be {stem}[.ext] (numbered across the disc; "
-                                f"ext [a-z0-9]{{1,10}}, not eml)")
+                                f"ext [a-z0-9]{{1,10}}, not eml; Windows-active extensions end in .bin)")
             if sanitize(name) != name or has_control(name):
                 raise PlanError(f"attachment name {name!r} is not sanitized")
             if name.casefold() in names:

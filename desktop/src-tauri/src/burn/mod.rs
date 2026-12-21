@@ -198,14 +198,22 @@ mod stage_py_tests {
             }
         };
         // bodies chosen to blow up in the text: CRLF conversion and BRN-10 escapes
-        let hostile = "==========\nmail FROM: someone\n".repeat(200) + &"\r".repeat(300) + &"\n".repeat(300);
+        // (BRN-10 lookalikes too: an invisible character, spaces, "mail FROM :")
+        let hostile = "==========\nmail FROM: someone\n\u{200b}==========\nmail FROM :x\n \t==========\n".repeat(100)
+            + &"\r".repeat(300)
+            + &"\n".repeat(300);
         let mails = vec![
             SrcMail {
                 gmail_id: "m.2_b-x".into(),
                 original_sent_at: "2026-12-15T09:00:00+00:00".into(),
                 headers_text: hostile.clone(),
                 body_text: hostile.clone(),
-                attachments: vec![mk("m.2_b-x", 0, "a.ABCDEFGHIJ", "Image", b"xx"), mk("m.2_b-x", 1, "fwd.eml", "File", b"yyy")],
+                attachments: vec![
+                    mk("m.2_b-x", 0, "a.ABCDEFGHIJ", "Image", b"xx"),
+                    mk("m.2_b-x", 1, "fwd.eml", "File", b"yyy"),
+                    mk("m.2_b-x", 2, "launch.URL", "File", b"zzzz"), // BRN-11
+                    mk("m.2_b-x", 3, "f.library-ms", "File", b"q"),
+                ],
             },
             SrcMail {
                 gmail_id: "m1".into(),
@@ -248,5 +256,6 @@ mod stage_py_tests {
         assert!(names[0].starts_with("Image1From") && names[0].ends_with(".jpg"), "{names:?}"); // m1 first: earlier instant
         assert!(names[1].ends_with(".abcdefghij"), "{names:?}");
         assert!(!names[2].ends_with(".eml"), "{names:?}");
+        assert!(names[3].ends_with(".url.bin") && names[4].ends_with(".library-ms.bin"), "{names:?}"); // stage.py agreed
     }
 }
