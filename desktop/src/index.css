@@ -44,7 +44,14 @@
   --color-ok: #86efac;
 }
 
+/* The theme is dark: tell the webview, so native controls (the <select> popup list,
+   scrollbars) are drawn dark too, instead of white text on a light popup. */
+:root { color-scheme: dark; }
+
 html, body, #root { height: 100%; }
+
+/* WebKitGTK may still draw the option list light: give options the theme colours explicitly. */
+select option { background-color: var(--color-background); color: var(--color-foreground); }
 body {
   margin: 0;
   background: var(--color-background);

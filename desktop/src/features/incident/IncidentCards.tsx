@@ -105,7 +105,7 @@ function IncidentCard({ incident: inc, onOpenMail }: { incident: Incident; onOpe
                 <ShieldAlert className="size-3" aria-hidden />
                 {incidentHe.threat} <bdi>{m.threat}</bdi>
               </Badge>
-              {m.handled && <HandledBadge />}
+              {m.important && m.handled && <HandledBadge />}
               {onOpenMail && (
                 <Button
                   size="sm"
