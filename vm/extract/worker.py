@@ -149,7 +149,7 @@ def _eml(data: bytes) -> tuple[str, str]:
 
 
 def main(argv: list[str]) -> int:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # vm/ root, for forensics.*
+    sys.path[:0] = [str(Path(__file__).resolve().parents[1])]  # vm/ root, for forensics.*
     kind = argv[1]
     charset = argv[2] if len(argv) > 2 and argv[2] else None
     data = sys.stdin.buffer.read()
