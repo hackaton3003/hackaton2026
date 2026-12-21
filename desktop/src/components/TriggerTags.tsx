@@ -20,7 +20,8 @@ export function triggerLabel(t: Trigger): string {
 
 /**
  * Trigger tags (IMP-6). The `style` tag is drawn by track D's <StyleTag>.
- * With `withReasons`, each tag is followed by its reason (Important view, detail).
+ * With `withReasons`, each tag is followed by its reason (Important view, detail); without it
+ * (Inbox rows) the style tag is compact. `triggers` is passed on so <StyleTag> needs no IPC call.
  */
 export function TriggerTags({ mailId, triggers, withReasons = false }: { mailId: string; triggers: Trigger[]; withReasons?: boolean }) {
   const own = triggers.filter((t) => t.type !== "style");
@@ -37,7 +38,7 @@ export function TriggerTags({ mailId, triggers, withReasons = false }: { mailId:
             )}
           </div>
         ))}
-        <StyleTag mailId={mailId} />
+        <StyleTag mailId={mailId} triggers={triggers} />
       </div>
     );
   }
@@ -48,7 +49,7 @@ export function TriggerTags({ mailId, triggers, withReasons = false }: { mailId:
           {triggerLabel(t)}
         </Badge>
       ))}
-      <StyleTag mailId={mailId} />
+      <StyleTag mailId={mailId} triggers={triggers} compact />
     </div>
   );
 }
