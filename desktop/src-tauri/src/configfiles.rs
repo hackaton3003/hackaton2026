@@ -9,23 +9,35 @@ use std::path::Path;
 
 use crate::paths;
 
+/// Writes `value` to `path` atomically. The temp file has a random name and is created with
+/// `create_new` + `O_NOFOLLOW` (an existing file or a planted symlink is never written through),
+/// then fsynced and renamed. Mode 0644: the files hold no secrets, the host's service user must
+/// read them whatever the dir's group, and the VM mounts them read-only.
 pub fn write_json_atomic(path: &Path, value: &Value) -> std::io::Result<()> {
+    use rand::Rng;
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent dir"))?;
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
+    let suffix: String = rand::rng().sample_iter(rand::distr::Alphanumeric).take(12).map(char::from).collect();
+    let tmp = dir.join(format!(".{name}.tmp-{suffix}"));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
         let mut bytes = serde_json::to_vec_pretty(value)?;
         bytes.push(b'\n');
         f.write_all(&bytes)?;
         f.sync_all()?;
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(err);
     }
-    Ok(())
+    res
 }
 
 pub fn keywords_value(conn: &Connection) -> rusqlite::Result<Value> {
@@ -129,6 +141,8 @@ mod tests {
         assert_eq!(back, json!({"keywords": ["evacuate", "דחוף", "عاجل"]}));
         // No temp file left behind.
         assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777 & !0o022, 0o644 & !0o022);
 
         assert_eq!(settings_value_with(&conn, (10, 0)).unwrap(), json!({"model": "aya-expanse:8b", "distress_threshold": 6, "patrol_interval_min": 10, "patrol_jitter_min": 0}));
 

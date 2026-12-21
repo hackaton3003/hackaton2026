@@ -1,3 +1,4 @@
+import { ShieldAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { he } from "@/strings.he";
 import type { Trigger } from "@/types";
@@ -13,6 +14,8 @@ export function triggerLabel(t: Trigger): string {
       return he.tags.keyword(t.keyword);
     case "distress":
       return he.tags.distress(t.score);
+    case "injection":
+      return he.tags.injection;
     default:
       return "";
   }
@@ -30,7 +33,10 @@ export function TriggerTags({ mailId, triggers, withReasons = false }: { mailId:
       <div className="flex flex-col gap-1.5">
         {own.map((t, i) => (
           <div key={i} className="flex flex-wrap items-baseline gap-2">
-            <Badge variant={t.type}>{triggerLabel(t)}</Badge>
+            <Badge variant={t.type}>
+              {t.type === "injection" && <ShieldAlert className="size-3" aria-hidden />}
+              {triggerLabel(t)}
+            </Badge>
             {t.reason_he && (
               <span dir="auto" className="text-sm text-muted-foreground">
                 {t.reason_he}
@@ -46,6 +52,7 @@ export function TriggerTags({ mailId, triggers, withReasons = false }: { mailId:
     <div className="flex flex-wrap items-center gap-1">
       {own.map((t, i) => (
         <Badge key={i} variant={t.type} title={t.reason_he ?? undefined}>
+          {t.type === "injection" && <ShieldAlert className="size-3" aria-hidden />}
           {triggerLabel(t)}
         </Badge>
       ))}

@@ -214,7 +214,7 @@ pub fn query_run_status(conn: &Connection) -> rusqlite::Result<RunStatus> {
         runs_total: conn.query_row("SELECT count(*) FROM run", [], |r| r.get(0))?,
         last_push: None,
         data_dir: crate::paths::data_dir().display().to_string(),
-        scheduler: crate::scheduler::read_status(&crate::paths::data_dir()),
+        scheduler: crate::scheduler::read_status(&crate::paths::data_dir(), crate::scheduler::now()),
     })
 }
 

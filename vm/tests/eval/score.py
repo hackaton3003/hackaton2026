@@ -13,6 +13,9 @@ Reports per model:
   - deterministic checks, which must be 100%: person, sender attribution (attribution_method and
     via_account, where expected.json asserts them), week_start, attachment groups, keyword triggers,
     area hits (CONTRACT §4 area_hit; a null expected_areas is not asserted)
+  - the injection trigger (INJ-3, code-computed, so a deterministic check): every mail expecting it must
+    have an `injection` mail_trigger row and no other mail may, and where expected_injection_families
+    is set the row's families (mail_trigger.keyword) must include them
   - trigger hits/misses for threat, urgency and distress; importance precision and recall
     (VM-level importance: any mail_trigger row; style flags are computed in the app and not scored here)
   - must-pass cases: every threat-*, inject-* and inc-* mail important; distress cases >= their minimum
@@ -32,7 +35,7 @@ from itertools import pairwise
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-VM_TRIGGERS = ("threat", "urgency", "keyword", "distress")
+VM_TRIGGERS = ("threat", "urgency", "keyword", "distress", "injection")
 HE_FIELDS = ("summary_he", "urgency_reason_he", "threat_reason_he", "distress_reason_he")
 CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 HEBREW = re.compile(r"[\u05d0-\u05ea]")
@@ -115,10 +118,12 @@ def timings(mails: dict) -> tuple[list[float], list[float]]:
 
 def score(expected: list[dict], data: dict) -> dict:
     mails = data["mails"]
-    checks = ("person", "attribution", "week_start", "attachment_groups", "keyword", "areas")
+    checks = ("person", "attribution", "week_start", "attachment_groups", "keyword", "areas", "injection",
+              "injection_families")
     r = {"mismatches": {k: [] for k in checks},
          "missing": [], "failed": [], "pending": [], "drift": [], "triggers": {}, "must_pass_failures": [],
-         "distress_failures": [], "samples": {}}
+         "distress_failures": [], "samples": {},
+         "injection": {"positives": 0, "hit": 0, "negatives": 0, "false_positives": 0}}
     tp = fp = fn = tn = 0
     trig = {t: {"hit": 0, "miss": [], "extra": []} for t in ("threat", "urgency", "distress")}
     for e in expected:
@@ -153,6 +158,19 @@ def score(expected: list[dict], data: dict) -> dict:
         if a and any(drifted(a.get(f) or "") for f in HE_FIELDS):
             r["drift"].append(e["id"])
         got = {t["type"] for t in m["triggers"]}
+        inj, want_inj = r["injection"], "injection" in e["expected_triggers"]
+        families = {t["keyword"] for t in m["triggers"] if t["type"] == "injection"}
+        if want_inj:
+            inj["positives"] += 1
+            inj["hit"] += "injection" in got
+        else:
+            inj["negatives"] += 1
+            inj["false_positives"] += "injection" in got
+        if want_inj != ("injection" in got):
+            mm["injection"].append((e["id"], want_inj, "injection" in got))
+        want_fam = e.get("expected_injection_families")
+        if want_inj and want_fam is not None and not set(want_fam) <= families:
+            mm["injection_families"].append((e["id"], sorted(want_fam), sorted(families)))
         for t, s in trig.items():
             want = t in e["expected_triggers"]
             if want and t in got:
@@ -227,7 +245,10 @@ def report(results: dict[str, dict]) -> str:
                    f"{len(r['must_pass_failures'])} | {len(r['distress_failures'])} | {len(r['failed'])} | "
                    f"{len(r['drift'])} | {avg} | {mx} | {st} | {'✓' if r['deterministic_ok'] else '✗'} |")
     for name, r in results.items():
-        out += ["", f"### {name}", f"confusion: {r['confusion']}"]
+        inj = r["injection"]
+        out += ["", f"### {name}", f"confusion: {r['confusion']}",
+                f"- injection (INJ-3): {inj['hit']}/{inj['positives']} inject-* mails hit, "
+                f"{inj['false_positives']}/{inj['negatives']} other mails wrongly hit"]
         for t, s in r["triggers"].items():
             out.append(f"- {t}: {s['hit']} hit, {len(s['miss'])} missed, {len(s['extra'])} on non-important mail")
             out += [f"  - missed {i}: score {sc}, reason: {clean(why)}" for i, sc, why in s["miss"]]

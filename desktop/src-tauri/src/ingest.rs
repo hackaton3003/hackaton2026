@@ -158,6 +158,27 @@ const MAX_RUN_DB: u64 = 256 * 1024 * 1024;
 /// A run that fails the same transient way this many times in a row is recorded invalid and
 /// shown, instead of being retried forever.
 const MAX_ATTEMPTS: u32 = 5;
+/// ...and only once the first failure is at least this old, so a short disk or I/O problem
+/// never drops a run for good.
+const MIN_RETRY_SPAN: Duration = Duration::from_secs(10 * 60);
+
+/// A failed run is tried again at most this often (a big run.sqlite is not re-read every scan).
+const RETRY_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Failed attempts of one run: how many, when the first was, when the last was.
+pub type Attempts = HashMap<String, (u32, std::time::Instant, std::time::Instant)>;
+
+/// Whether a run that failed before may be tried again now.
+fn may_retry(attempts: &Attempts, run_id: &str, now: std::time::Instant) -> bool {
+    attempts.get(run_id).is_none_or(|e| now.duration_since(e.2) >= RETRY_BACKOFF)
+}
+
+fn give_up(attempts: &mut Attempts, run_id: &str, now: std::time::Instant) -> bool {
+    let e = attempts.entry(run_id.to_string()).or_insert((0, now, now));
+    e.0 += 1;
+    e.2 = now;
+    e.0 >= MAX_ATTEMPTS && now.duration_since(e.1) >= MIN_RETRY_SPAN
+}
 
 static AREA_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^a[0-9]+$").unwrap());
 
@@ -228,12 +249,25 @@ fn ok_email(e: &str) -> bool {
     !e.is_empty() && e.len() <= 320 && !e.chars().any(|c| c.is_control() || crate::people::is_format_char(c))
 }
 
-/// Bidi controls (U+202A..U+202E, U+2066..U+2069) are stripped from short display fields, so
-/// a subject or file name cannot reorder the text around it.
-fn strip_bidi(s: &str) -> String {
-    s.chars()
-        .filter(|c| !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
-        .collect()
+/// Invisible format characters (bidi controls, zero-width, BOM, soft hyphen; the same set the
+/// name rules refuse) are stripped from short display fields and the model's Hebrew texts, so
+/// they cannot reorder or hide the text around them.
+fn strip_invisible(s: &str) -> String {
+    s.chars().filter(|c| !crate::people::is_format_char(*c)).collect()
+}
+
+/// INJ-1/2: the injection families (CONTRACT §4). The reason shown is the app's own fixed text
+/// for the family, never the run's `reason_he`, so no mail text can reach the tag.
+pub const INJECTION_FAMILIES: [(&str, &str); 5] = [
+    ("override", "הוראה לעקוף או להתעלם מהכללים"),
+    ("score", "הוראה לגבי ציונים או חשיבות"),
+    ("role", "התחזות להוראות מערכת או לתפקיד"),
+    ("fence", "סימוני גבול או הקשר מזויפים"),
+    ("hidden", "טקסט מוסתר או תווי היפוך כיוון"),
+];
+
+pub fn injection_reason(family: &str) -> Option<&'static str> {
+    INJECTION_FAMILIES.iter().find(|(f, _)| *f == family).map(|(_, r)| *r)
 }
 
 fn check_mail(run_dir: &Path, m: &mut MailIn) -> Result<(), String> {
@@ -252,7 +286,7 @@ fn check_mail(run_dir: &Path, m: &mut MailIn) -> Result<(), String> {
     check(is_sunday(&m.week_start), "week_start", &m.week_start)?;
     check(ok_email(&m.person_email), "person_email", &m.person_email)?;
     m.raw_path = safe_file(run_dir, &format!("eml/{}.eml", m.gmail_id))?;
-    m.subject = strip_bidi(&m.subject);
+    m.subject = strip_invisible(&m.subject);
     Ok(())
 }
 
@@ -266,7 +300,7 @@ fn check_att(run_dir: &Path, a: &mut AttIn) -> Result<(), String> {
     check(a.idx >= 0 && a.size >= 0, "attachment idx/size", &a.idx.to_string())?;
     check(SHA256.is_match(&a.sha256), "sha256", &a.sha256)?;
     a.path = safe_file(run_dir, &format!("attachments/{}/{}", a.mail, a.idx))?;
-    a.original_name = strip_bidi(&a.original_name);
+    a.original_name = strip_invisible(&a.original_name);
     Ok(())
 }
 
@@ -280,7 +314,7 @@ fn validate(run_dir: &Path, d: &mut RunData) -> Result<Vec<String>, String> {
 
     d.people.retain(|(email, _)| ok_email(email));
     for (_, hint) in d.people.iter_mut() {
-        *hint = hint.as_deref().map(strip_bidi);
+        *hint = hint.as_deref().map(strip_invisible);
     }
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -313,11 +347,39 @@ fn validate(run_dir: &Path, d: &mut RunData) -> Result<Vec<String>, String> {
     });
     let mut ana_keys: HashSet<String> = HashSet::new();
     d.analyses.retain(|a| ok(&a.mail) && ana_keys.insert(a.mail.clone()));
+    for (_, kw) in d.keyword_hits.iter_mut() {
+        *kw = strip_invisible(kw);
+    }
     d.keyword_hits.retain(|(m, kw)| ok(m) && !kw.is_empty() && kw.chars().count() <= 100);
     d.area_hits.retain(|(m, area, _)| ok(m) && AREA_ID.is_match(area));
-    d.triggers.retain(|t| ok(&t.mail) && matches!(t.r#type.as_str(), "threat" | "urgency" | "keyword" | "distress"));
+    let mut inj_keys: HashSet<(String, String)> = HashSet::new();
+    d.triggers.retain(|t| {
+        ok(&t.mail)
+            && match t.r#type.as_str() {
+                "threat" | "urgency" | "keyword" | "distress" => true,
+                // INJ: keyword is the family id; anything else is dropped.
+                // One row per (mail, family).
+                "injection" => match t.keyword.as_deref() {
+                    Some(f) if injection_reason(f).is_some() => inj_keys.insert((t.mail.clone(), f.to_string())),
+                    _ => false,
+                },
+                _ => false,
+            }
+    });
     for t in d.triggers.iter_mut() {
-        t.score = t.score.map(|v| v.clamp(0, 10));
+        if t.r#type == "injection" {
+            t.score = None;
+            t.reason_he = t.keyword.as_deref().and_then(injection_reason).map(str::to_string);
+        } else {
+            t.score = t.score.map(|v| v.clamp(0, 10));
+            t.reason_he = t.reason_he.as_deref().map(strip_invisible);
+            t.keyword = t.keyword.as_deref().map(strip_invisible);
+        }
+    }
+    for a in d.analyses.iter_mut() {
+        for f in [&mut a.summary_he, &mut a.urgency_reason_he, &mut a.threat_reason_he, &mut a.distress_reason_he] {
+            *f = strip_invisible(f);
+        }
     }
     Ok(skipped)
 }
@@ -517,7 +579,7 @@ fn store_run(
     let (data, skipped) = match loaded {
         Ok(x) => x,
         Err(Fail::Invalid(msg)) => return invalid(conn, run_id, msg),
-        Err(Fail::Transient(msg)) if give_up => return invalid(conn, run_id, format!("{msg} (gave up after {MAX_ATTEMPTS} attempts)")),
+        Err(Fail::Transient(msg)) if give_up => return invalid(conn, run_id, format!("{msg} (gave up after repeated attempts)")),
         Err(Fail::Transient(msg)) => return Err(format!("ingest {run_id} (will retry): {msg}")),
     };
     for s in &skipped {
@@ -527,7 +589,7 @@ fn store_run(
         Ok(o) => Ok(o),
         // The transaction was rolled back.
         Err(Fail::Invalid(msg)) => invalid(conn, run_id, msg),
-        Err(Fail::Transient(msg)) if give_up => invalid(conn, run_id, format!("{msg} (gave up after {MAX_ATTEMPTS} attempts)")),
+        Err(Fail::Transient(msg)) if give_up => invalid(conn, run_id, format!("{msg} (gave up after repeated attempts)")),
         Err(Fail::Transient(msg)) => Err(format!("ingest {run_id} (will retry): {msg}")),
     }
 }
@@ -851,7 +913,7 @@ pub struct Ctx {
 
 /// Ingests every pending run. The DB lock is taken per step and never held while reading
 /// run.sqlite or during `after_commit`, so the UI's commands are not blocked by a long run.
-fn scan(app: &AppHandle, ctx: &Ctx, attempts: &mut HashMap<String, u32>) {
+fn scan(app: &AppHandle, ctx: &Ctx, attempts: &mut Attempts) {
     let runs = crate::paths::runs_dir();
     let dirs = match ctx.db.lock() {
         Ok(conn) => pending_run_dirs(&conn, &runs),
@@ -859,15 +921,18 @@ fn scan(app: &AppHandle, ctx: &Ctx, attempts: &mut HashMap<String, u32>) {
     };
     for dir in dirs {
         let Some(run_id) = is_ready(&dir) else { continue };
+        if !may_retry(attempts, &run_id, std::time::Instant::now()) {
+            continue;
+        }
         let loaded = load_run(&dir, &run_id);
         let res = {
             let Ok(mut conn) = ctx.db.lock() else { return };
             match already_ingested(&conn, &run_id) {
                 Ok(true) => continue,
                 Ok(false) => {
-                    let n = attempts.entry(run_id.clone()).or_insert(0);
-                    *n += 1;
-                    store_run(&mut conn, run_id, loaded, *n >= MAX_ATTEMPTS)
+                    // Counted before the attempt; cleared again on success below.
+                    let last_try = give_up(attempts, &run_id, std::time::Instant::now());
+                    store_run(&mut conn, run_id, loaded, last_try)
                 }
                 Err(e) => Err(e.to_string()),
             }
@@ -905,7 +970,7 @@ pub fn start_watcher(app: AppHandle, ctx: Ctx) {
             })
             .ok();
             let mut watching = false;
-            let mut attempts: HashMap<String, u32> = HashMap::new();
+            let mut attempts: Attempts = HashMap::new();
             loop {
                 if !watching {
                     if let Some(w) = watcher.as_mut() {
