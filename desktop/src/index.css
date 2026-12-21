@@ -8,27 +8,27 @@
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: block; }
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-Bold.ttf") format("truetype"); font-weight: 700; font-display: block; }
 
-/* Design tokens (ui-ux-pro-max: dark ops dashboard built on #003333 deep teal, light teal
-   accent). Severity colours keep their hues, in 300 shades so they stay >= 4.4:1 on cards and
-   selected rows; body text >= 11:1, muted text >= 5:1, input border >= 3.6:1. */
+/* Design tokens (ui-ux-pro-max: dark ops dashboard built on #001933 deep navy, light sky
+   accent). Severity colours in 300 shades: >= 6.7:1 on cards and selected rows; body text
+   >= 14:1, muted text >= 6.7:1, input border >= 3.7:1. */
 @theme {
   --font-sans: "Noto Sans Hebrew", "Noto Sans Arabic", "Noto Sans", sans-serif;
 
-  --color-background: #003333;
-  --color-foreground: #ecfeff;
-  --color-card: #0a3f3f;
-  --color-card-foreground: #ecfeff;
-  --color-muted: #0f4a4a;
-  --color-muted-foreground: #a7d1d1;
-  --color-border: #2a6b6b;
-  --color-input: #5b9999;
-  --color-ring: #a5f3fc;
-  --color-primary: #5eead4;
-  --color-primary-foreground: #003333;
-  --color-secondary: #124f4f;
-  --color-secondary-foreground: #ecfeff;
+  --color-background: #001933;
+  --color-foreground: #eef6ff;
+  --color-card: #0a2440;
+  --color-card-foreground: #eef6ff;
+  --color-muted: #0f2c4d;
+  --color-muted-foreground: #a9bfd6;
+  --color-border: #2a4a6e;
+  --color-input: #5d7fa3;
+  --color-ring: #bae6fd;
+  --color-primary: #7dd3fc;
+  --color-primary-foreground: #001933;
+  --color-secondary: #133357;
+  --color-secondary-foreground: #eef6ff;
   --color-accent: #22c55e;
-  --color-accent-foreground: #003333;
+  --color-accent-foreground: #001933;
   --color-destructive: #dc2626;
   --color-destructive-foreground: #ffffff;
 

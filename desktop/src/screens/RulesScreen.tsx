@@ -423,7 +423,7 @@ function TopicQr({ text }: { text: string }) {
   return (
     <svg role="img" aria-label={he.rules.pushQrAlt} viewBox={`0 0 ${path.size} ${path.size}`} width={176} height={176} className="rounded" shapeRendering="crispEdges">
       <rect width={path.size} height={path.size} fill="#ffffff" />
-      <path d={path.d} fill="#003333" />
+      <path d={path.d} fill="#001933" />
     </svg>
   );
 }
