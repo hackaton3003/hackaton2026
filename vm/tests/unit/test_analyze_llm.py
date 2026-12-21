@@ -246,6 +246,22 @@ def test_deadline_caps_request_timeout(tmp_path):
     assert 0 < seen[0] <= 30
 
 
+def test_request_timeouts_follow_sched8(tmp_path):
+    """SCHED-8: each Ollama call is capped at 120 s, the connect at 10 s, so an unreachable Ollama fails fast."""
+    from analyze.llm import CONNECT_TIMEOUT_S, TIMEOUT_S
+
+    seen = []
+
+    def handler(request):
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, json={"message": {"content": json.dumps(GOOD)}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://o")
+    analyze(make_mail(), None, client=client, config_dir=tmp_path)
+    assert (TIMEOUT_S, CONNECT_TIMEOUT_S) == (120.0, 10.0)
+    assert seen[0]["read"] == TIMEOUT_S and seen[0]["connect"] == CONNECT_TIMEOUT_S
+
+
 def test_http_404_model_missing_counts_as_unavailable(tmp_path):
     resp = httpx.Response(404, json={"error": "model 'x' not found"})
     client = httpx.Client(transport=httpx.MockTransport(lambda r: resp), base_url="http://o")

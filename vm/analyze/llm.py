@@ -32,7 +32,8 @@ if TYPE_CHECKING:
     from forensics.model import MailForAnalysis
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
-TIMEOUT_S = 90.0
+TIMEOUT_S = 120.0  # SCHED-8: each Ollama call at most 120 s
+CONNECT_TIMEOUT_S = 10.0  # an unreachable Ollama fails within 2 x 10 s (OLLAMA_DOWN)
 MIN_ATTEMPT_S = 5.0  # don't start an attempt with less time than this left before the deadline
 NUM_CTX = 8192
 NUM_PREDICT = 1200  # the reply is at most ~2000 Hebrew chars; a runaway reply ends as invalid JSON
@@ -193,7 +194,7 @@ def analyze(
                 resp = http.post(
                     "/api/chat",
                     json=_request(model, messages),
-                    timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
+                    timeout=httpx.Timeout(timeout, connect=min(CONNECT_TIMEOUT_S, timeout)),
                 )
                 resp.raise_for_status()
                 content = resp.json()["message"]["content"]
