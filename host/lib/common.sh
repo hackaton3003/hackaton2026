@@ -128,8 +128,9 @@ EOF
 
 # Load (or reload) the table for mailnet's current bridge. Idempotent; sets start empty, so call nft_refresh_sets
 # afterwards. If the bridge isn't known it still loads a fallback table that drops all mailnet traffic by address
-# (so an nftables restart never leaves a running Ollama with open egress), and returns 1: nft_table_ok fails on
-# it, so no VM starts and containerd's --check fails (D113).
+# and all IPv6 on nerdctl's bridges ("br-*", "nerdctl*"; D114) (so an nftables restart never leaves a running
+# Ollama with open egress), and returns 1: nft_table_ok fails on it, so no VM starts and containerd's --check
+# fails (D113).
 nft_apply_rules() {
   local br
   if ! br=$(mailnet_bridge); then
@@ -148,12 +149,18 @@ table $NFT_TABLE {
     type filter hook forward priority filter - 10; policy accept;
     meta nfproto ipv4 ip saddr $SUBNET counter drop
     meta nfproto ipv4 ip daddr $SUBNET counter drop
+    iifname "br-*" meta nfproto ipv6 counter drop
+    oifname "br-*" meta nfproto ipv6 counter drop
+    iifname "nerdctl*" meta nfproto ipv6 counter drop
+    oifname "nerdctl*" meta nfproto ipv6 counter drop
   }
 
   chain input {
     type filter hook input priority filter - 10; policy accept;
     ip saddr $SUBNET ct state established,related accept
     ip saddr $SUBNET counter drop
+    iifname "br-*" meta nfproto ipv6 ct state != established,related counter drop
+    iifname "nerdctl*" meta nfproto ipv6 ct state != established,related counter drop
   }
 }
 EOF

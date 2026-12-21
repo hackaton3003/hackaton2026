@@ -126,6 +126,10 @@ def test_unknown_bridge_loads_the_fallback_drops_and_fails(cni):
     assert "rc=1" in r.stdout and "NOT-OK" in r.stdout
     assert "ip saddr 10.89.0.0/24 counter packets 0 bytes 0 drop" in r.stdout
     assert "ip daddr 10.89.0.0/24 counter packets 0 bytes 0 drop" in r.stdout
+    # code review (D114): IPv6 on nerdctl's bridges is dropped too, as in the real table (D111)
+    for rule in ('iifname "br-*" meta nfproto ipv6 counter packets 0 bytes 0 drop',
+                 'oifname "nerdctl*" meta nfproto ipv6 counter packets 0 bytes 0 drop'):
+        assert rule in r.stdout
 
 
 def test_pull_refuses_without_upstream_dns(cni):
