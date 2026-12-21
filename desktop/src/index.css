@@ -8,37 +8,38 @@
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: block; }
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-Bold.ttf") format("truetype"); font-weight: 700; font-display: block; }
 
-/* Design tokens (ui-ux-pro-max: dark ops dashboard, near-black with a teal accent; semantic
-   severity colours unchanged). Contrast checked: text >= 6:1 on card, input border >= 3:1. */
+/* Design tokens (ui-ux-pro-max: dark ops dashboard built on #003333 deep teal, light teal
+   accent). Severity colours keep their hues, in 300 shades so they stay >= 4.4:1 on cards and
+   selected rows; body text >= 11:1, muted text >= 5:1, input border >= 3.6:1. */
 @theme {
   --font-sans: "Noto Sans Hebrew", "Noto Sans Arabic", "Noto Sans", sans-serif;
 
-  --color-background: #0a0e13;
-  --color-foreground: #f1f5f9;
-  --color-card: #121920;
-  --color-card-foreground: #f1f5f9;
-  --color-muted: #1a232c;
-  --color-muted-foreground: #94a3b8;
-  --color-border: #2a3742;
-  --color-input: #5b7080;
-  --color-ring: #5eead4;
-  --color-primary: #2dd4bf;
-  --color-primary-foreground: #042f2e;
-  --color-secondary: #1f2a33;
-  --color-secondary-foreground: #f1f5f9;
+  --color-background: #003333;
+  --color-foreground: #ecfeff;
+  --color-card: #0a3f3f;
+  --color-card-foreground: #ecfeff;
+  --color-muted: #0f4a4a;
+  --color-muted-foreground: #a7d1d1;
+  --color-border: #2a6b6b;
+  --color-input: #5b9999;
+  --color-ring: #a5f3fc;
+  --color-primary: #5eead4;
+  --color-primary-foreground: #003333;
+  --color-secondary: #124f4f;
+  --color-secondary-foreground: #ecfeff;
   --color-accent: #22c55e;
-  --color-accent-foreground: #0f172a;
+  --color-accent-foreground: #003333;
   --color-destructive: #dc2626;
   --color-destructive-foreground: #ffffff;
 
   /* Trigger / severity colours */
-  --color-threat: #f87171;
-  --color-urgency: #fbbf24;
-  --color-keyword: #60a5fa;
-  --color-distress: #c084fc;
+  --color-threat: #fca5a5;
+  --color-urgency: #fcd34d;
+  --color-keyword: #93c5fd;
+  --color-distress: #d8b4fe;
   --color-style: #f9a8d4;
-  --color-injection: #fb923c;
-  --color-ok: #4ade80;
+  --color-injection: #fdba74;
+  --color-ok: #86efac;
 }
 
 html, body, #root { height: 100%; }
