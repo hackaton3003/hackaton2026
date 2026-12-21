@@ -266,6 +266,14 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
   // start_burn said no: the form is still here with what the operator set (label, "include burned"); the
   // focus goes back to the button that was pressed, next to the error.
   const refused = mine && burn.status === "refused";
+  // start_burn never answers (a hung command): after a while the form says so and lets the operator go back
+  const [noAnswer, setNoAnswer] = useState(false);
+  useEffect(() => {
+    setNoAnswer(false);
+    if (!starting) return;
+    const t = window.setTimeout(() => setNoAnswer(true), 20_000);
+    return () => window.clearTimeout(t);
+  }, [starting]);
   useEffect(() => {
     if (refused) focus("submit");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -400,8 +408,30 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
           {busyElsewhere && <span className="text-sm text-muted-foreground">{burnHe.reasons.busy}</span>}
         </div>
       )}
+      {starting && noAnswer && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-urgency">
+          <AlertTriangle className="size-4 shrink-0" aria-hidden />
+          <span>{burnHe.noAnswer}</span>
+          <Button size="sm" variant="outline" onClick={() => burnStore.abandon()}>{burnHe.backToForm}</Button>
+        </div>
+      )}
       {mine && burn.status === "refused" && (
-        <ErrorState message={`${burnHe.startFailed}: ${errorText(burn.error)}`} />
+        <div className="flex flex-col gap-2">
+          <ErrorState message={`${burnHe.startFailed}: ${errorText(burn.error)}`} />
+          {burn.retrying && burn.verify_only && (
+            // a refused "verify again": the written disc still waits, and its button is gone with the panel
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span>{burnHe.stillUnverified}</span>
+              <Button
+                size="sm"
+                onClick={() => void burnStore.start(email, week.week_start, burn.label, burn.confirm_reburn, true, true)}
+              >
+                <RotateCcw aria-hidden />
+                {burnHe.verifyAgain}
+              </Button>
+            </div>
+          )}
+        </div>
       )}
     </form>
   );
@@ -562,13 +592,20 @@ function BurnProgress({ burn, onNext, onClose }: { burn: BurnState; onNext: () =
             {burnHe.reinsertTitle}
           </p>
           <p className="text-sm">{burnHe.reinsertHint}</p>
-          <p className="text-sm text-muted-foreground">{burnHe.closeUnverifiedNote}</p>
+          <p id="burn-close-note" className="text-sm text-muted-foreground">{burnHe.closeUnverifiedNote}</p>
           <div className="flex gap-2">
             <Button size="sm" onClick={() => retry(true)}>
               <RotateCcw aria-hidden />
               {burnHe.verifyAgain}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => void onCloseWaiting()}>{burnHe.closeUnverified}</Button>
+            <Button
+              size="sm"
+              variant="outline"
+              aria-describedby="burn-close-note"
+              onClick={() => void onCloseWaiting()}
+            >
+              {burnHe.closeUnverified}
+            </Button>
           </div>
           {cancelError && <ErrorState message={cancelError} />}
         </div>
