@@ -531,3 +531,50 @@ def test_comment_markers_inside_css_strings_are_text(css):
     from forensics.htmltext import _hidden_selectors
 
     assert _hidden_selectors(f"<style>{css}.x{{display:none}}</style>")[0] == {"x"}
+# ---------------------------------------------------------------- D124: the app's person_email rule
+
+@pytest.mark.parametrize("value", [
+    "Bob <bob\u200b@example.com>", "bo\u200bb@example.com", "Bob <bob@exa\u200bmple.com>", "x\x01y@example.com",
+    "Bob <bob@example.com\u202e>", "Bob <bob\ufeff@example.com>", "Bob <bob\U000e0041@example.com>",
+    "Bob <bob\u034f@example.com>", "a" * 309 + "@example.com", "x <\udcff@example.com>",
+])
+def test_sender_the_app_would_refuse_is_unknown(value):
+    """issue #20: the app's ok_email refused these and dropped the mail after UNREAD was removed. Now UNKNOWN, and
+    never a shorter address cut out of them (b@example.com would be another person)."""
+    assert parse_address(value)[0] == UNKNOWN
+
+
+def test_address_at_the_app_limit_and_ordinary_names_still_work():
+    assert parse_address("a" * 308 + "@example.com")[0] == "a" * 308 + "@example.com"  # 320 bytes
+    assert parse_address("B\u200bob <bob@example.com>")[0] == "bob@example.com"  # junk in the name only
+    assert parse_address("garbage text dana@example.com more") == ("dana@example.com", "garbage text")
+    assert parse_address("Dana [mailto:dana@example.com]")[0] == "dana@example.com"
+
+
+def test_forwarded_sender_with_an_invisible_char_is_unknown_not_dropped():
+    raw = _mail("Fwd <fwd@x.example>", "---------- Forwarded message ---------\nFrom: Bob <bob\u200b@example.com>\n"
+                "Date: Thu, 17 Dec 2026 09:00:00 +0200\nSubject: s\n\nI will hurt you tomorrow")
+    a = attribute(raw)
+    # as any inline forward whose sender can't be parsed: mail from the forwarder (existing rule, _inline_forward)
+    assert (a.person_email, a.method) == ("fwd@x.example", "direct")
+    assert "I will hurt you tomorrow" in a.body_text
+    assert attribute(_mail("Bob <bob\u200b@example.com>", "I will hurt you")).person_email == UNKNOWN
+
+
+def test_vm_refuses_every_char_the_app_refuses():
+    """Drift guard: the ranges in desktop/src-tauri/src/people.rs is_format_char are all in _APP_FORMAT_CHARS."""
+    import re
+    from pathlib import Path
+
+    from forensics.attribution import _bad_char
+
+    src = Path(__file__).resolve().parents[3] / "desktop" / "src-tauri" / "src" / "people.rs"
+    if not src.exists():
+        pytest.skip("desktop/ not in this checkout")
+    body = src.read_text(encoding="utf-8").split("fn is_format_char", 1)[1].split("\n}", 1)[0]
+    ranges = [(int(a, 16), int(b or a, 16)) for a, b in re.findall(r"0x([0-9A-Fa-f]+)(?:\s*\.\.=\s*0x([0-9A-Fa-f]+))?",
+                                                                  body)]
+    assert len(ranges) >= 10
+    for lo, hi in ranges:
+        assert all(_bad_char(chr(o)) for o in range(lo, hi + 1)), hex(lo)
+    assert all(_bad_char(chr(o)) for o in list(range(0x20)) + list(range(0x7F, 0xA0)))  # Rust is_control (Cc)
