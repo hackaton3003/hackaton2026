@@ -196,7 +196,7 @@ The product owner approved this section on 2026-12-20. It **adds to** §1–§11
 |---|---|
 | PUSH-1 | When IMP-4 fires, the desktop app (never the VM) sends one push through ntfy.sh to a random secret topic stored in Settings. |
 | PUSH-2 | The push contains only fixed Hebrew text and the count of new important mails: no names, addresses, subjects, summaries, scores, areas or keywords. |
-| PUSH-3 | The only outbound host allowed for the push is `ntfy.sh`. Settings shows the topic as a QR code and has a "test push" button. |
+| PUSH-3 | The only outbound host allowed for the push is `ntfy.sh`. Settings shows the topic as a QR code and has a "test push" button. **One fixed topic** (PO, 2026-12-21): the topic is stored exactly as the operator entered it, and every push goes to it. Input that doesn't match the allowed pattern (uppercase included) is rejected with an error, never silently rewritten. The body keeps the count (PUSH-2). |
 | PUSH-4 | A failed push is shown in run status and never blocks the banner, the notification or the sound. |
 
 ### 12.2 Threat by area (AREA)
@@ -204,7 +204,7 @@ The product owner approved this section on 2026-12-20. It **adds to** §1–§11
 |---|---|
 | AREA-1 | The operator manages areas in the Rules screen: a name plus aliases (Hebrew, English, Arabic). The demo's areas are chosen on the day. |
 | AREA-2 | A mail names an area when one of its aliases matches the same way as IMP-2 (case-insensitive substring over subject, body and attachment text, ignoring niqqud, harakat and tatweel). This is computed in code inside the VM, and the model can't override it. |
-| AREA-2b | A mail that names no area counts toward its sender's **current area** (PROF-1), and is shown as "from profile" rather than "from mail". |
+| AREA-2b | A mail that names no area counts toward its sender's **current area** (PROF-1), and is shown as "from profile" rather than "from mail". "Current" means **at arrival** (PO, 2026-12-21): the sender's area is stored on the mail when the app first ingests it, so moving a person to another area later changes only new mail, never past levels or incidents. |
 | AREA-3 | An area's level is the **maximum threat** among its mails in the last **24 h** (a setting), shown with the number of mails and of distinct people. **Time base** (PO, 2026-12-21): the window and the AREA-4 sort use when the mail reached the central inbox (Gmail `internal_date`), never the sender-controlled `Date:` header, which is for display only. In fixture mode, where `internal_date` is NULL, the send time is used, clamped to no later than the earlier of now and the time the app **first** ingested the mail (a re-ingest never moves that time). `internal_date` is also clamped to no later than now. |
 | AREA-4 | An Areas view lists the areas sorted by level, coloured in bands 0–4, 5–7 and 8–10, and opens each area's mails. |
 | AREA-5 | No map yet. Later, model-extracted place names and an offline map may be added, with no online geocoding or map tiles. |
@@ -212,7 +212,7 @@ The product owner approved this section on 2026-12-20. It **adds to** §1–§11
 ### 12.3 Incident correlation (INC)
 | ID | Requirement |
 |---|---|
-| INC-1 | Mails with threat ≥ **5** from at least **2** different people that belong to the same area (AREA-2/2b) within **6 h** form one incident. The grouping is deterministic and computed in the app. All three numbers are settings. The 6 h is measured **from the incident's first mail** (PO, 2026-12-21): there's no chaining, and a later mail starts a new group. |
+| INC-1 | Mails with threat ≥ **5** from at least **2** different people that belong to the same area (AREA-2/2b) within **6 h** form one incident. The grouping is deterministic and computed in the app. All three numbers are settings. The 6 h is measured **from the incident's first mail** (PO, 2026-12-21): there's no chaining, and a later mail starts a new group. **Time base** (PO, 2026-12-21): the same as AREA-3 (Gmail receive time with the same clamps); the `Date:` header is for display only. "Different people" are the attributed people (PER-1), as built: each worker has one mailbox of their own that forwards to the central inbox. |
 | INC-2 | The Important view shows each incident with its people, time span, maximum threat and the member mails' Hebrew summaries. |
 | INC-3 | No new model call is added for incidents. |
 
