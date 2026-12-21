@@ -9,7 +9,8 @@ Caller contract (main.py):
   on this mail): analysis_state 'failed', so one bad mail can't stay pending forever;
 - raises OllamaUnavailable -> Ollama can't be reached or rejects the request (connect error, HTTP 4xx such as a
   missing model) on the last attempt: error_code OLLAMA_DOWN, leave the mail 'pending_analysis';
-- raises BudgetExhausted -> the caller's deadline left no time for an attempt: leave it 'pending_analysis' (IN-7).
+- raises BudgetExhausted -> the caller's deadline left no time for an attempt, or an attempt that the deadline
+  cut short timed out: leave it 'pending_analysis' (IN-7).
 """
 
 from __future__ import annotations
@@ -38,7 +39,11 @@ MIN_ATTEMPT_S = 5.0  # don't start an attempt with less time than this left befo
 NUM_CTX = 8192
 NUM_PREDICT = 1200  # the reply is at most ~2000 Hebrew chars; a runaway reply ends as invalid JSON
 ATTEMPTS = 2  # one retry
-HEBREW_MIN_RATIO = 0.6
+HEBREW_MIN_RATIO = 0.6  # per field: Hebrew among the non-Latin letters (Arabic, Cyrillic... count against)
+HEBREW_MIN_JOINT = 0.5  # all text fields together: Hebrew among all letters, Latin included
+LATIN_MIN = 20  # a field with at least this many Latin letters, and more than
+LATIN_PER_HEBREW = 2  # this many per Hebrew letter, is an English sentence, not Hebrew with names
+LATIN_ALONE_MIN = 10  # a field with no Hebrew and this many Latin letters ("Attack expected"); "SOS", "N/A" pass
 
 
 class Analysis(BaseModel):  # also the Ollama `format` JSON schema
@@ -91,12 +96,40 @@ def _is_hebrew(c: str) -> bool:
     return "\u0590" <= c <= "\u05ff" or "\ufb1d" <= c <= "\ufb4f"
 
 
+def _is_latin(c: str) -> bool:
+    return c < "\u0250" or "\u1e00" <= c <= "\u1eff"
+
+
+def _letters(s: str) -> tuple[int, int, int]:
+    """(Hebrew, Latin, other) letter counts."""
+    h = lat = other = 0
+    for c in s:
+        if c.isalpha():
+            if _is_hebrew(c):
+                h += 1
+            elif _is_latin(c):
+                lat += 1
+            else:
+                other += 1
+    return h, lat, other
+
+
 def _drifted(s: str) -> bool:
-    """True if s has any CJK, or fewer than 60% of its letters are Hebrew."""
+    """One field: True if it has any CJK, if Hebrew is under 60% of its non-Latin letters, or if it is mostly a
+    Latin sentence. Latin names and acronyms inside Hebrew text are neutral (PR #12 item 7)."""
     if _CJK.search(s):
         return True
-    letters = [c for c in s if c.isalpha()]
-    return bool(letters) and sum(map(_is_hebrew, letters)) / len(letters) < HEBREW_MIN_RATIO
+    h, lat, other = _letters(s)
+    if other and h / (h + other) < HEBREW_MIN_RATIO:
+        return True
+    return (lat >= LATIN_MIN and lat > LATIN_PER_HEBREW * h) or (h == 0 and lat >= LATIN_ALONE_MIN)
+
+
+def _drifted_joint(fields: list[str]) -> bool:
+    """All text fields together: Hebrew under half of all letters means the answer isn't in Hebrew."""
+    h, lat, other = _letters("".join(fields))
+    total = h + lat + other
+    return bool(total) and h / total < HEBREW_MIN_JOINT
 
 
 def _score(v: object) -> int | None:
@@ -140,7 +173,7 @@ def parse_reply(raw: str) -> Analysis | None:
         if _drifted(v):
             return None
         out[name] = v
-    if not out["summary_he"]:
+    if not out["summary_he"] or _drifted_joint([out[name] for name in _STR_FIELDS]):
         return None
     return Analysis(**out)  # unknown fields dropped
 
@@ -187,6 +220,7 @@ def analyze(
                 timeout = min(TIMEOUT_S, deadline - time.monotonic())
                 if timeout < MIN_ATTEMPT_S:
                     raise BudgetExhausted
+            cut = timeout < TIMEOUT_S  # the run deadline, not SCHED-8's cap, set this attempt's timeout
             messages = build_messages(mail, operator_context)
             if attempt:
                 messages.append({"role": "system", "content": RETRY_REMINDER})
@@ -198,6 +232,11 @@ def analyze(
                 )
                 resp.raise_for_status()
                 content = resp.json()["message"]["content"]
+            except httpx.TimeoutException as e:
+                if cut:  # cut short by the run deadline: the mail stays pending, not failed (IN-7)
+                    raise BudgetExhausted from e
+                systemic = e if _systemic(e) else None
+                continue
             except httpx.HTTPError as e:
                 systemic = e if _systemic(e) else None
                 continue

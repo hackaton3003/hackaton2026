@@ -378,3 +378,24 @@ def test_body_texts_bounded_on_many_parts():
         m.add_attachment(f"part {i}", disposition="inline")
     bt = body_texts(bytes(m))
     assert bt.visible.count("part ") < 1000  # MAX_PARTS
+
+
+# ---------------------------------------------------------------- htmltext past the stack cap (PR #12 item 5)
+
+
+def test_hidden_text_past_the_stack_cap_stays_suppressed():
+    from forensics.htmltext import MAX_STACK, html_texts
+
+    deep = "<div>" * (MAX_STACK + 5)
+    html = (deep + "visible deep text<div style='display:none'>secret hidden instructions here</div>"
+            "<script>var evil = 1;</script>")
+    visible, hidden = html_texts(html)
+    assert "visible deep text" in visible
+    assert "secret" not in visible and "evil" not in visible
+    assert "secret hidden instructions here" in hidden  # INJ-1 still sees it
+
+
+def test_text_past_the_stack_cap_without_hidden_elements_stays_visible():
+    from forensics.htmltext import MAX_STACK, html_to_text
+
+    assert "still readable" in html_to_text("<span>" * (MAX_STACK + 50) + "<b>still readable</b>")

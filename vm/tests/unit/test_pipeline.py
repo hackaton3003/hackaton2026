@@ -784,3 +784,24 @@ def test_html_only_text_reaches_rules_injection_and_model(env, tmp_path, monkeyp
     assert {r[0] for r in rows(out, "SELECT keyword FROM mail_trigger WHERE type='injection'")} >= {"hidden"}
     assert "evacuate the north gate" in seen[0] and "ignore previous" not in seen[0]  # hidden text isn't visible
     assert rows(out, "SELECT body_text FROM mail") == [("hello",)]
+
+
+def test_poison_mail_minimal_row_decodes_and_matches_subject_and_areas(poison_env, tmp_path, monkeypatch,
+                                                                       demo_dir):
+    """PR #12 item 8: the minimal row's rules run on decoded text (not base64), the subject and the areas."""
+    import base64
+
+    cfg = _config_copy(demo_dir, tmp_path, monkeypatch)
+    (cfg / "areas.json").write_text(json.dumps({"areas": [{"id": "a1", "name": "צפון", "aliases": ["North Site"]}]}))
+    (cfg / "keywords.json").write_text(json.dumps({"keywords": ["evacuate", "דחוף"]}))
+    subject = b"=?utf-8?b?" + base64.b64encode("דחוף".encode()) + b"?="
+    raw = (b"X-Trip: EVACUATE\r\nFrom: Dana <dana@example.org>\r\nSubject: " + subject
+           + b"\r\nDate: Mon, 21 Dec 2026 09:00:00 +0200\r\nContent-Type: text/plain; charset=utf-8\r\n"
+           b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(b"EVACUATE the North Site now"))
+    (tmp_path / "fx" / "eml" / "900-poison.eml").write_bytes(raw)
+    main.run()
+    out = poison_env["out"]
+    assert rows(out, "SELECT analysis_state, subject FROM mail WHERE gmail_id='900-poison'") == [("failed", "דחוף")]
+    assert {r[0] for r in rows(out, "SELECT keyword FROM keyword_hit WHERE mail_gmail_id=?", "900-poison")} \
+        == {"evacuate", "דחוף"}
+    assert rows(out, "SELECT area_id FROM area_hit WHERE mail_gmail_id=?", "900-poison") == [("a1",)]

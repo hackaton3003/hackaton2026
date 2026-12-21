@@ -43,6 +43,7 @@ from forensics.attribution import (
     parse_date,
     week_start_of,
 )
+from forensics.fallback import fallback_texts
 from forensics.model import Attribution, MailForAnalysis
 from rules.injection import detect_injection
 from rules.match import load_areas, load_keywords, match_areas, match_keywords
@@ -256,7 +257,7 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             conn.rollback()
             log("mail processing failed, stored as failed", e, fm.gmail_id)
             try:
-                write_minimal(conn, fm, keywords=keywords, tz=tz, distress_threshold=distress_threshold)
+                write_minimal(conn, fm, keywords=keywords, areas=areas, tz=tz, distress_threshold=distress_threshold)
                 conn.commit()
                 out.done_ids.append(fm.gmail_id)  # seen only once its row is stored
             except Exception as e2:  # noqa: BLE001 - no row at all: carry it over, never mark it seen
@@ -291,14 +292,14 @@ def _style(attribution: Attribution) -> str | None:
         return None
 
 
-def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], tz: tzinfo | None,
+def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], areas: list[dict], tz: tzinfo | None,
                   distress_threshold: int) -> None:
-    """A mail that broke parsing: raw eml kept, top From if cheaply found, a bounded best-effort body,
-    analysis_state 'failed', keyword and injection rules still applied (IMP-3, INJ-1), so it is visible and can
-    still warn."""
+    """A mail that broke parsing: raw eml kept, top From if cheaply found, the subject and a bounded best-effort
+    decoded body (forensics/fallback.py, no email package), analysis_state 'failed', and the keyword, area and
+    injection rules still applied (IMP-3, AREA-2, INJ-1), so it is visible and can still warn."""
     raw = fm.raw
     m = re.search(rb"\r?\n\r?\n", raw[:1_000_000])
-    head, body = (raw[: m.start()], raw[m.end():]) if m else (raw[:1_000_000], b"")
+    head = raw[: m.start()] if m else raw[:1_000_000]
     fm_from = re.search(rb"(?im)^from:[^\r\n]{0,300}", head)
     person, name = parse_address(fm_from.group(0)[5:].decode("utf-8", "replace")) if fm_from else (UNKNOWN, None)
     # D4's fallbacks: Gmail internalDate, then the top Date header (fixture mode has no internalDate), then now
@@ -311,16 +312,17 @@ def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], tz: tzin
         date_source = "header" if when else "gmail_internal"
     when = when or datetime.now(UTC)
     local = when.astimezone(tz) if tz else when.astimezone()
-    text = body[:200_000].decode("utf-8", errors="replace")
+    ft = fallback_texts(raw)
+    text = "\n".join([ft.subject, ft.visible])
     attribution = Attribution(person_email=person, display_name_hint=name, via_account=None, method="direct",
                               original_sent_at=local, date_source=date_source, week_start=week_start_of(local),
-                              subject="", headers_text=headers_text(head), body_text=text)
+                              subject=ft.subject, headers_text=headers_text(head), body_text=ft.visible)
     raw_path, _ = write_files(OUT, fm.gmail_id, raw, [])
     write_mail(conn, gmail_id=fm.gmail_id, internal_date=fm.internal_date, attribution=attribution, attachments=[],
                raw_path=raw_path, attachment_paths=[], analysis_state="failed", analysis=None, model=None,
-               analyzed_at=None, style_features=None, keyword_hits=match_keywords(text, keywords), area_hits=[],
-               distress_threshold=distress_threshold,
-               injection_hits=detect_injection("", name or "", text, "", text, ""))  # INJ-1 on the minimal text
+               analyzed_at=None, style_features=None, keyword_hits=match_keywords(text, keywords),
+               area_hits=match_areas(text, areas), distress_threshold=distress_threshold,
+               injection_hits=detect_injection(ft.subject, name or "", ft.visible, ft.hidden, ft.raw, ""))
 
 
 if __name__ == "__main__":

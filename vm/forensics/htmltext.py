@@ -6,6 +6,9 @@ ids that a <style> block hides. Keeps line breaks at block elements. Never fetch
 
 Hostile-input bounds: input capped at MAX_HTML chars, open-element stack capped, every tag/text step O(1) amortized
 (suppression and dark-background are counters; end-tag and implied-close searches look at most SEARCH deep).
+Past the stack cap, elements are still classified: the first hidden or script-like one suppresses all the text
+after it (it can't be tracked to its end tag), and that text counts as hidden, so the cap never lets hidden text
+through to the model.
 """
 
 from __future__ import annotations
@@ -83,6 +86,7 @@ class _Text(HTMLParser):
         self.n_suppress = 0
         self.n_dark = 0
         self.n_skip = 0  # open script/style/head/... elements: not "hidden text" for INJ-1
+        self.overflow = False  # a hidden/skip element opened past MAX_STACK: everything after it is suppressed
         self.hidden: list[str] = []  # text a reader can't see (hidden by style/attribute), capped at MAX_HIDDEN
         self.n_hidden = 0
         self.hidden_classes = hidden_classes
@@ -137,11 +141,14 @@ class _Text(HTMLParser):
             i = self._find(closes, _SCOPE)
             if i is not None:
                 self._pop_to(i)
-        if tag in _BLOCK and not self.n_suppress:
+        if tag in _BLOCK and not self.n_suppress and not self.overflow:
             self.out.append("\n")
-        if tag in _VOID or len(self.stack) >= MAX_STACK:
+        if tag in _VOID:
             return
         hidden, dark = self._classify(tag, attrs)
+        if len(self.stack) >= MAX_STACK:
+            self.overflow |= hidden  # untracked: suppress from here to the end rather than leak hidden text
+            return
         skip = tag in _SKIP
         self.stack.append((tag, hidden, dark, skip))
         self.n_suppress += hidden
@@ -149,7 +156,7 @@ class _Text(HTMLParser):
         self.n_skip += skip
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in _BLOCK and not self.n_suppress:
+        if tag.lower() in _BLOCK and not self.n_suppress and not self.overflow:
             self.out.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
@@ -157,13 +164,13 @@ class _Text(HTMLParser):
         i = self._find({tag})
         if i is not None:
             self._pop_to(i)
-        if tag in _BLOCK and not self.n_suppress:
+        if tag in _BLOCK and not self.n_suppress and not self.overflow:
             self.out.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self.n_suppress:
+        if not self.n_suppress and not self.overflow:
             self.out.append(data)
-        elif not self.n_skip and self.n_hidden < MAX_HIDDEN:
+        elif (not self.n_skip or self.overflow) and self.n_hidden < MAX_HIDDEN:
             self.hidden.append(data[: MAX_HIDDEN - self.n_hidden])
             self.n_hidden += len(self.hidden[-1])
 
