@@ -30,6 +30,7 @@ pub struct WeekSummary {
     pub plan_error: Option<String>,
 }
 
+/// One burned disc, ok or bad (spec §5.6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscRow {
     pub id: i64,
@@ -38,6 +39,19 @@ pub struct DiscRow {
     pub status: String,
     pub burned_at: String,
     pub error: Option<String>,
+    pub iso_sha256: Option<String>,
+    pub mail_count: i64,
+}
+
+/// What start_burn returns once burn.sh is running (spec §5.4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BurnStarted {
+    pub plan_id: String,
+    /// 1-based: which disc of the week this is.
+    pub disc_no: i64,
+    pub discs_total: i64,
+    pub mail_count: i64,
+    pub bytes: i64,
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -54,7 +68,7 @@ pub async fn start_burn(
     week_start: String,
     label: String,
     confirm_reburn: bool,
-) -> Result<(), String> {
+) -> Result<BurnStarted, String> {
     let _ = (app, state, email, week_start, label, confirm_reburn);
     Err("not implemented".into())
 }
