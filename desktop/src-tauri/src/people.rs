@@ -142,6 +142,7 @@ pub async fn set_person_profile(
 ) -> Result<(), String> {
     let conn = state.conn()?;
     set_profile(&conn, &email, current_area_id.as_deref(), notes_he.as_deref())?;
+    crate::incident::recompute_all(&conn); // INC-1: who is in which area
     crate::configfiles::write_people_context(&conn)
 }
 

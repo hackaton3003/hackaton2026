@@ -1242,6 +1242,17 @@ mod tests {
         assert!(!old.exists() && !dir.join("20261221T101500Z-1.d").exists());
     }
 
+    /// Between fork and exec a child still shows its parent's command line in /proc, so under load
+    /// `plan_in_use` can be false for a moment after `spawn`. Wait for the exec before asserting
+    /// (this was the flakiness of the two tests that use it).
+    fn wait_until_in_use(plan: &Path) {
+        let t = Instant::now();
+        while !plan_in_use(plan) {
+            assert!(t.elapsed() < Duration::from_secs(10), "the stand-in burn.sh never showed in /proc");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn a_plan_a_burn_sh_still_runs_on_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1253,6 +1264,7 @@ mod tests {
         std::fs::write(&old, "{}").unwrap();
         let s = script(tmp.path(), "sleep 30");
         let mut child = spawn(&s, &plan, tmp.path()).unwrap(); // bash <script> <plan>, as burn.sh is
+        wait_until_in_use(&plan);
         assert!(plan_in_use(&plan) && !plan_in_use(&old));
         assert_eq!(running_plan(&dir), Some(plan.clone()));
         clean_stale(&dir, None);
@@ -1276,6 +1288,7 @@ mod tests {
         std::fs::write(&plan, "{}").unwrap();
         let s = script(r.tmp.path(), "sleep 30");
         let mut child = spawn(&s, &plan, r.tmp.path()).unwrap();
+        wait_until_in_use(&plan);
         let e = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap_err();
         assert!(e.starts_with("busy"), "{e}");
         child.kill().unwrap();
