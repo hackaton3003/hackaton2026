@@ -184,6 +184,7 @@ The product owner approved this section on 2026-12-20. It **adds to** §1–§11
 | DATA-1 | §9 gains: `config/people-context.json` (each person's current area and notes) and `config/areas.json` (areas and their aliases). Both are written by the app and mounted read-only into the VM. It also gains `$DATA/vault/` (12.5) and the tables listed in `docs/CONTRACT.md`. |
 | NG-1 | The non-goal "no remote access" still holds. The phone push (12.1) is a one-way, content-free alert, not remote access. |
 | IMP-5b | (PO, 2026-12-21) If a mail that is already **marked handled** gets a **new trigger type** in a later ingest (e.g. it was pending with a keyword hit, and its analysis now gives threat ≥ 5), it becomes unhandled again (`handled_at` cleared) and counts as new important: banner, notification, sound and push fire again. Re-ingesting the same trigger types doesn't re-warn. |
+| BRN-10 | (PO, 2026-12-21) In `MailsFrom<name>.txt`, a line inside `THE MAIL ITSELF` (or the headers) that is exactly `==========`, or that starts with `mail FROM:`, gets one leading space, so mail content can't fake a block. Everything else in §8.1 stays byte-exact. |
 
 ### 12.1 Phone alert (PUSH)
 | ID | Requirement |
@@ -231,3 +232,15 @@ The purpose is to notice when a worker writes unlike their usual self, or seems 
 | VAULT-2 | The vault holds **derived data only**: scores, style statistics, dates, operator-written names and notes. It never holds subjects, body text, attachment names, URLs or sender display names. The model's reasons appear only inside fenced code blocks. |
 | VAULT-3 | The vault ships with no community plugins and is opened in restricted mode. |
 | VAULT-4 | The vault is a convenience. A failure to write it never blocks ingestion or warnings. The vault isn't part of the demo script. |
+
+### 12.6 Patrol schedule and manual run (SCHED)
+Approved by the PO on 2026-12-21. It **replaces the fixed "every 10 minutes" in IN-3** (the rest of IN-3 stays: one fresh Kata VM per run, a lock so runs never overlap, a 9-minute timeout, 2 GB and 2 CPUs).
+
+| ID | Requirement |
+|---|---|
+| SCHED-1 | The operator sets the **patrol interval** in Settings: whole minutes from 2 to 240, default **10**. |
+| SCHED-2 | The operator sets a **jitter ("salt")** in minutes, from 0 to interval − 1, default **0**. Each next run is scheduled at a uniformly random time in **[interval − salt, interval + salt]** after the previous run **started**. For example, interval 10 and salt 5 means 5 to 15 minutes. |
+| SCHED-3 | Settings has a **"run now"** button, and the host has `host/run-now.sh` for the command line. A manual run starts within about 5 seconds if no run is active. The next scheduled run is then counted from the manual run's start. |
+| SCHED-4 | **No flooding:** at most one run at a time, and at most **one** request waits. Pressing "run now" while a run is active, or while a request already waits, adds nothing new; the waiting request runs once, after the active run ends. Any run starts at least **60 seconds** after the previous run ended. The button is disabled, with its reason shown, while a run is active or a request waits. |
+| SCHED-5 | Run status shows: running or idle (with the start time), whether a request waits, and the next scheduled time. A schedule change takes effect from the next scheduling decision, with no restart. Bad values are rejected in the UI, and the host falls back to the defaults if the file is invalid. |
+| SCHED-6 | The app never gets root or systemd rights for this. It only writes a request file that the host acts on. |
