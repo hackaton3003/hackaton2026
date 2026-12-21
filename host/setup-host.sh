@@ -5,6 +5,8 @@
 #   sudo host/setup-host.sh                 service user, $DATA perms, mailnet + allowlist, Ollama on mailnet, VM image
 #   sudo host/setup-host.sh --pull MODEL    also pull MODEL into Ollama (egress opened for Ollama only, then closed)
 #   sudo host/setup-host.sh --no-build      skip building the mailvm image
+#   sudo host/setup-host.sh --fixtures DIR  copy DIR/eml/*.eml to $DATA/fixtures (MAIL_SOURCE=fixtures backup, IN-8)
+#   sudo host/setup-host.sh --enable        also start the patrol (mailvm.timer + mailvm-request.path)
 #
 # Env: OPERATOR=<login>  (default: $SUDO_USER) the desktop operator, who owns config/, app/ and vault/.
 set -euo pipefail
@@ -14,12 +16,14 @@ REPO=$(cd "$HERE/.." && pwd)
 # shellcheck source=lib/common.sh
 . "$HERE/lib/common.sh"
 
-PULL=""; BUILD=1
+PULL=""; BUILD=1; FIXTURES=""; ENABLE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pull) PULL=${2:?--pull needs a model name}; shift 2 ;;
     --no-build) BUILD=0; shift ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    --fixtures) FIXTURES=${2:?--fixtures needs a dir with eml/}; shift 2 ;;
+    --enable) ENABLE=1; shift ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -68,6 +72,10 @@ else
   nerdctl network create --subnet "$SUBNET" "$NET" >/dev/null
   log "created network $NET ($SUBNET)"
 fi
+# Wait for an active run (run-once.sh holds the lock), so the reload never empties the sets under a running VM.
+mkdir -p "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+flock -w 600 9 || die "a run still holds $LOCK_FILE after 10 min"
 nft_apply_rules
 nft_refresh_sets >/dev/null || log "warning: Google allowlist empty (offline?); run-once.sh refreshes it every run"
 log "nftables allowlist loaded (table $NFT_TABLE)"
@@ -111,4 +119,36 @@ if [[ $BUILD == 1 ]]; then
   log "built $VM_IMAGE"
 fi
 
-log "setup-host done. Next: host/run-once.sh (MAIL_SOURCE=fixtures for the offline backup)."
+# --- 6. fixtures for the offline backup (IN-8) ---------------------------------------------------------------
+if [[ -n $FIXTURES ]]; then
+  [[ -d $FIXTURES/eml ]] || die "--fixtures: $FIXTURES/eml not found"
+  mkd "$SVC_USER" 0750 "$DATA/fixtures"
+  mkd "$SVC_USER" 0750 "$DATA/fixtures/eml"
+  find "$DATA/fixtures/eml" -mindepth 1 -maxdepth 1 -delete
+  find "$FIXTURES/eml" -maxdepth 1 -type f -name '*.eml' \
+    -exec install -o "$SVC_USER" -g "$SVC_USER" -m 0640 -t "$DATA/fixtures/eml" {} +
+  log "fixtures copied to $DATA/fixtures ($(find "$DATA/fixtures/eml" -type f | wc -l) mails)"
+fi
+
+# --- 7. host scripts + systemd units (SCHED, CONTRACT §3.1) -------------------------------------------------
+# The units run a root-owned copy in $INSTALL_DIR, never the repo: root must not execute files the operator can edit.
+install -d -o root -g root -m 0755 "$INSTALL_DIR" "$INSTALL_DIR/lib"
+install -o root -g root -m 0755 -t "$INSTALL_DIR" "$HERE/run-once.sh" "$HERE/run-now.sh" "$HERE/firewall-up.sh"
+install -o root -g root -m 0644 -t "$INSTALL_DIR/lib" "$HERE/lib/common.sh" "$HERE/lib/patrol.py"
+for unit in mailvm.service mailvm.timer mailvm-request.path mailsentinel-firewall.service; do
+  sed -e "s|@INSTALL_DIR@|$INSTALL_DIR|g" -e "s|@DATA@|$DATA|g" "$HERE/systemd/$unit" > "/etc/systemd/system/$unit.tmp"
+  chmod 0644 "/etc/systemd/system/$unit.tmp"
+  mv -f "/etc/systemd/system/$unit.tmp" "/etc/systemd/system/$unit"
+done
+systemctl daemon-reload
+systemctl enable mailsentinel-firewall.service >/dev/null 2>&1
+systemctl start mailsentinel-firewall.service   # reloads the table (empty sets); run-once.sh refreshes them per run
+log "installed $INSTALL_DIR and the systemd units; firewall unit enabled for boot"
+if [[ $ENABLE == 1 ]]; then
+  systemctl enable --now mailvm.timer mailvm-request.path >/dev/null 2>&1
+  log "patrol enabled (mailvm.timer, mailvm-request.path)"
+else
+  log "patrol not enabled; start it with: sudo systemctl enable --now mailvm.timer mailvm-request.path"
+fi
+
+log "setup-host done. Next: sudo $INSTALL_DIR/run-once.sh (MAIL_SOURCE=fixtures for the offline backup)."

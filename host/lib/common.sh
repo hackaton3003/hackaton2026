@@ -15,6 +15,8 @@ VM_IMAGE=mailvm:latest
 # bundled static discovery document, so www.googleapis.com is not needed).
 GOOGLE_HOSTS=(oauth2.googleapis.com gmail.googleapis.com)
 NFT_TABLE="inet mailsentinel"
+LOCK_FILE=${LOCK_FILE:-/run/lock/mailsentinel-run.lock}   # run-once.sh holds it for a whole run; setup-host.sh waits for it
+INSTALL_DIR=/usr/local/lib/mail-sentinel    # root-owned copy of host/ that the systemd units run
 
 log() { printf '%s %s\n' "$(date -Is)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -74,6 +76,18 @@ EOF
 nft_apply_rules() { nft_ruleset | nft -f -; }
 
 nft_table_present() { nft list table $NFT_TABLE >/dev/null 2>&1; }
+
+# True only if the allowlist is really in force: both base chains exist and each ends mailnet traffic with its
+# drop rule. run-once.sh starts no VM otherwise (fail closed): after a reboot or a `nft flush ruleset` the table
+# is gone, and mailnet would have open egress.
+nft_table_ok() {
+  local chain listing drop
+  drop="ip saddr ${SUBNET} counter packets [0-9]+ bytes [0-9]+ drop"
+  for chain in forward input; do
+    listing=$(nft list chain $NFT_TABLE "$chain" 2>/dev/null) || return 1
+    grep -Eq "^[[:space:]]*${drop//./\\.}[[:space:]]*\$" <<<"$listing" || return 1
+  done
+}
 
 # Refresh google4 and dns4 in one atomic transaction. Prints "--add-host=<name>:<ip>" lines on stdout so
 # run-once.sh can pin each Google name to an address that is in the set (DNS round-robin can't pick another).

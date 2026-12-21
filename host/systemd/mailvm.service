@@ -1,0 +1,16 @@
+# Mail Sentinel patrol (PRD IN-3, §12.6 SCHED; CONTRACT §3.1). Installed by host/setup-host.sh.
+# Started every minute by mailvm.timer and on each "run now" by mailvm-request.path. Type=oneshot: systemd never
+# runs two at once, and run-once.sh also holds a flock. Most starts only decide "not due" and exit.
+[Unit]
+Description=Mail Sentinel patrol decision and Kata VM run
+Requires=mailsentinel-firewall.service containerd.service
+After=mailsentinel-firewall.service containerd.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Optional: MAIL_SOURCE=fixtures for the offline demo backup (IN-8).
+EnvironmentFile=-/etc/default/mail-sentinel
+ExecStart=@INSTALL_DIR@/run-once.sh
+# run-once.sh kills the VM after 540 s (+20 s); this is only a backstop.
+TimeoutStartSec=12min
