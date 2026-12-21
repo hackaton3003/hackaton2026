@@ -1,12 +1,11 @@
-# Track A host status (`track-a-host-run`, PR #25)
+# Track A host status (PR #25 merged; rest in `track-a-gate1`)
 
 **As of 2026-12-21 ~16:20.** Replace this file each session, don't append. One session does all of track A;
 `STATUS.md` (main tree) covers PR #12. Worktree: `~/Desktop/hackathon/hackaton2026-flow2`.
 
 ## Branch
-`track-a-host-run` → PR #25, stacked on `track-a-runout` (PR #12). Retarget it to main once #12 is merged.
-It holds `setup-host.sh`, `lib/common.sh`, `lib/patrol.py`, `run-once.sh`, `run-now.sh`, `firewall-up.sh`, the
-systemd units, `host/tests/`, and decisions D47–D50 and D100–D114.
+PR #25 (`track-a-host-run`) was merged to main at e81bc7e. Its later commits (D110–D114: SCHED-7 hardening, the
+bridge-keyed allowlist, the D113/D114 fallback table) reach main through `track-a-gate1`, the Gate 1 PR.
 
 ## Checks (from the repo root, system `/usr/bin/python3`)
 | What | Result |
