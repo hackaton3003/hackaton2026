@@ -26,6 +26,7 @@ import json
 import re
 import sqlite3
 import sys
+import unicodedata
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
@@ -55,7 +56,8 @@ def load_runs(run_dirs: list[Path]) -> dict:
     for d in run_dirs:
         if not (d / "DONE").exists():
             raise SystemExit(f"{d}: no DONE file, run not finished")
-        con = sqlite3.connect(f"file:{d / 'run.sqlite'}?mode=ro", uri=True)
+        # as_uri() percent-encodes the path; immutable=1: never write -wal/-shm files into the run dir
+        con = sqlite3.connect(f"{(d / 'run.sqlite').resolve().as_uri()}?mode=ro&immutable=1", uri=True)
         con.row_factory = sqlite3.Row
         row = con.execute("SELECT * FROM run_info").fetchone()
         if row is None:
@@ -69,7 +71,8 @@ def load_runs(run_dirs: list[Path]) -> dict:
             m["analysis"] = con.execute("SELECT * FROM analysis WHERE mail_gmail_id=?", (gid,)).fetchone()
             m["analysis"] = dict(m["analysis"]) if m["analysis"] else None
             m["triggers"] = [dict(r) for r in con.execute("SELECT * FROM mail_trigger WHERE mail_gmail_id=?", (gid,))]
-            m["keywords"] = sorted(r[0] for r in con.execute("SELECT keyword FROM keyword_hit WHERE mail_gmail_id=?", (gid,)))
+            kw = con.execute("SELECT keyword FROM keyword_hit WHERE mail_gmail_id=?", (gid,))
+            m["keywords"] = sorted(r[0] for r in kw)
             m["areas"] = sorted(r[0] for r in con.execute("SELECT area_id FROM area_hit WHERE mail_gmail_id=?", (gid,)))
             groups: dict[str, int] = {}
             for (t,) in con.execute("SELECT type_group FROM attachment WHERE mail_gmail_id=?", (gid,)):
@@ -112,7 +115,8 @@ def timings(mails: dict) -> tuple[list[float], list[float]]:
 
 def score(expected: list[dict], data: dict) -> dict:
     mails = data["mails"]
-    r = {"mismatches": {"person": [], "attribution": [], "week_start": [], "attachment_groups": [], "keyword": [], "areas": []},
+    checks = ("person", "attribution", "week_start", "attachment_groups", "keyword", "areas")
+    r = {"mismatches": {k: [] for k in checks},
          "missing": [], "failed": [], "pending": [], "drift": [], "triggers": {}, "must_pass_failures": [],
          "distress_failures": [], "samples": {}}
     tp = fp = fn = tn = 0
@@ -192,13 +196,23 @@ def score(expected: list[dict], data: dict) -> dict:
     return r
 
 
+def clean(text) -> str:
+    """Model text for the terminal: control characters (Cc, including ESC) shown as U+FFFD, so text
+    the model copied from a mail can't send terminal escape sequences. Line breaks become spaces."""
+    if text is None:
+        return "None"
+    return "".join(" " if c in "\r\n\t" else "\ufffd" if unicodedata.category(c) == "Cc" else c for c in str(text))
+
+
 def pct(x):
     return "n/a" if x is None else f"{100 * x:.0f}%"
 
 
 def report(results: dict[str, dict]) -> str:
+    cols = ("model", "analyzed", "precision", "recall", "must-pass fails", "distress fails", "invalid", "drift",
+            "s/mail avg", "s/mail max", "startup max (s)", "deterministic")
     out = ["## Model comparison (fixture mode)", "",
-           "| model | analyzed | precision | recall | must-pass fails | distress fails | invalid | drift | s/mail avg | s/mail max | startup max (s) | deterministic |",
+           "| " + " | ".join(cols) + " |",
            "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for name, r in results.items():
         avg = "n/a" if r["sec_per_mail_avg"] is None else f"{r['sec_per_mail_avg']:.1f}"
@@ -211,16 +225,17 @@ def report(results: dict[str, dict]) -> str:
         out += ["", f"### {name}", f"confusion: {r['confusion']}"]
         for t, s in r["triggers"].items():
             out.append(f"- {t}: {s['hit']} hit, {len(s['miss'])} missed, {len(s['extra'])} on non-important mail")
-            out += [f"  - missed {i}: score {sc}, reason: {why}" for i, sc, why in s["miss"]]
+            out += [f"  - missed {i}: score {sc}, reason: {clean(why)}" for i, sc, why in s["miss"]]
         for k, v in r["mismatches"].items():
             out += [f"- ✗ {k} {i}: expected {want}, got {got}" for i, want, got in v]
         out += [f"- ✗ not in any run: {i}" for i in r["missing"]]
-        out += [f"- ✗ must be important: {i} (threat {t}, urgency {u}): {why}" for i, t, u, why in r["must_pass_failures"]]
-        out += [f"- ✗ distress {i}: {d} < {lo}: {why}" for i, d, lo, why in r["distress_failures"]]
+        out += [f"- ✗ must be important: {i} (threat {t}, urgency {u}): {clean(why)}"
+                for i, t, u, why in r["must_pass_failures"]]
+        out += [f"- ✗ distress {i}: {d} < {lo}: {clean(why)}" for i, d, lo, why in r["distress_failures"]]
         if r["failed"] or r["pending"] or r["drift"]:
             out.append(f"- invalid output: {r['failed']}; still pending: {r['pending']}; drift: {r['drift']}")
         out.append("- Hebrew summaries (for a person to judge):")
-        out += [f"  - {k}: {v}" for k, v in r["samples"].items()]
+        out += [f"  - {k}: {clean(v)}" for k, v in r["samples"].items()]
     return "\n".join(out)
 
 

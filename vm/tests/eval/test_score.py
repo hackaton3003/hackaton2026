@@ -72,17 +72,20 @@ def make_run(d: Path, rows: dict, *, pending=(), failed=(), started="2026-12-21T
                     (gid, o.get("person", e["person"]), o.get("week_start", e["week_start"]), f"eml/{gid}.eml", state))
         for t, n in e["attachment_groups"].items():
             for k in range(n):
-                con.execute("INSERT INTO attachment VALUES (?, ?, 'f', NULL, NULL, ?, 1, 'x', 'p', 'read')", (gid, k, t))
+                con.execute("INSERT INTO attachment VALUES (?, ?, 'f', NULL, NULL, ?, 1, 'x', 'p', 'read')",
+                            (gid, k, t))
         if "keyword" in e["expected_triggers"]:
             con.execute("INSERT INTO keyword_hit VALUES (?, 'evacuate')", (gid,))
-            con.execute("INSERT INTO mail_trigger (mail_gmail_id, type, keyword) VALUES (?, 'keyword', 'evacuate')", (gid,))
+            con.execute("INSERT INTO mail_trigger (mail_gmail_id, type, keyword) VALUES (?, 'keyword', 'evacuate')",
+                        (gid,))
         for area in o.get("areas", e["expected_areas"]):
             con.execute("INSERT INTO area_hit VALUES (?, ?, 'x')", (gid, area))
         if state != "analyzed":
             continue
         threat, urgency, distress, summary = o.get("scores", rows[gid])
         con.execute("INSERT INTO analysis VALUES (?, ?, ?, 'סיבה', ?, 'סיבה', ?, 'סיבה', ?, ?)",
-                    (gid, summary, urgency, threat, distress, model, (datetime.fromisoformat(started) + timedelta(seconds=10 * (i + 1))).isoformat()))
+                    (gid, summary, urgency, threat, distress, model,
+                     (datetime.fromisoformat(started) + timedelta(seconds=10 * (i + 1))).isoformat()))
         for t, s, lim in (("threat", threat, 5), ("urgency", urgency, 7), ("distress", distress, 6)):
             if s >= lim:
                 con.execute("INSERT INTO mail_trigger (mail_gmail_id, type, score, reason_he) VALUES (?, ?, ?, 'סיבה')",
@@ -176,8 +179,10 @@ class ScoreTest(unittest.TestCase):
         exp = self.root / "expected.json"
         exp.write_text(json.dumps(EXPECTED), encoding="utf-8")
         out_json = self.root / "last.json"
-        p = subprocess.run([sys.executable, str(HERE / "score.py"), "--expected", str(exp), "--json", str(out_json),
-                            f"m1={a}", f"m2={b}"], capture_output=True, text=True, check=False)
+        # our own script with fixed arguments; S603 is on under vm/pyproject.toml (track A), RUF100 here
+        cmd = [sys.executable, str(HERE / "score.py"), "--expected", str(exp), "--json", str(out_json),
+               f"m1={a}", f"m2={b}"]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603, RUF100
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("| m1 | 6/6 | 100% | 100% |", p.stdout)
         self.assertIn("| m2 |", p.stdout)
@@ -208,7 +213,7 @@ class ScoreTest(unittest.TestCase):
         # run started 10:00:00; 45 s of VM boot and warm-up, then mails 5 s apart with one 10 s outlier
         at = ["10:00:45", "10:00:50", "10:00:55", "10:01:05", "10:01:10", "10:01:15"]
         con = sqlite3.connect(d / "run.sqlite")
-        for e, t in zip(EXPECTED, at):
+        for e, t in zip(EXPECTED, at, strict=True):
             con.execute("UPDATE analysis SET analyzed_at=? WHERE mail_gmail_id=?", (f"2026-12-21T{t}+02:00", e["id"]))
         con.commit()
         con.close()
@@ -237,6 +242,21 @@ class ScoreTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             score.load_runs([d])
         self.assertIn(str(d), str(cm.exception))
+
+    def test_model_text_cant_send_terminal_escapes(self):
+        evil = "סיכום\x1b]0;pwned\x07\x1b[2J\nשורה"
+        d = make_run(self.root / "r1", GOOD, overrides={"000-routine-he": {"scores": (0, 0, 0, evil)}})
+        out = score.report({"m1": score.score(EXPECTED, score.load_runs([d]))})
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x07", out)
+        self.assertIn("סיכום\ufffd]0;pwned\ufffd\ufffd[2J שורה", out)
+
+    def test_run_dir_with_uri_characters_and_read_only(self):
+        d = make_run(self.root / "run ?#%", GOOD)
+        before = sorted(p.name for p in d.iterdir())
+        r = score.score(EXPECTED, score.load_runs([d]))
+        self.assertTrue(r["deterministic_ok"])
+        self.assertEqual(sorted(p.name for p in d.iterdir()), before, "no -wal/-shm written into the run dir")
 
     def test_unfinished_run_is_rejected(self):
         d = make_run(self.root / "r1", GOOD)
