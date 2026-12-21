@@ -22,8 +22,10 @@ pub fn mail(c: &Connection, id: &str, email: &str, sent_at: &str, features: &str
     c.execute(
         "INSERT INTO mail(gmail_id, run_id, person_email, attribution_method, original_sent_at, date_source, week_start,
            subject, raw_path, headers_text, body_text, analysis_state, style_features, ingested_at)
-         VALUES (?1,'r1',?2,'direct',?3,'header','2026-12-20','subj','/x','h','body','analyzed',?4,'2026-12-21T10:00:00+02:00')",
-        rusqlite::params![id, email, sent_at, features],
+         VALUES (?1,'r1',?2,'direct',?3,'header','2026-12-20','subj','/x','h','body','analyzed',?4,?5)",
+        // Ingested now: fixture-mode receive times are clamped to the ingest time (AREA-3),
+        // so a fixed date here would make time-window tests fail on later days.
+        rusqlite::params![id, email, sent_at, features, chrono::Local::now().fixed_offset().to_rfc3339()],
     )
     .unwrap();
     c.execute(

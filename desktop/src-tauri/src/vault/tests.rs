@@ -372,16 +372,37 @@ fn failed_swap_puts_every_entry_back() {
 
 #[test]
 fn crashed_swap_is_recovered_not_deleted() {
+    use std::os::unix::fs::PermissionsExt;
     let c = setup();
     let (_d, v) = build(&c);
+    fs::set_permissions(&v, fs::Permissions::from_mode(0o750)).unwrap(); // private vault dir
     mark(&v);
     // A crash between "move People aside" and "move the new People in".
     let old = v.join(format!("{OLD_PREFIX}crash"));
     fs::create_dir(&old).unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
     fs::rename(v.join("People"), old.join("People")).unwrap();
     recover_leftovers(&v);
     assert_eq!(fs::read_to_string(v.join("People/marker.md")).unwrap(), "People");
     assert!(!old.exists());
+}
+
+#[test]
+fn leftovers_in_a_shared_vault_dir_are_deleted_not_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = setup();
+    let (_d, v) = build(&c);
+    mark(&v);
+    let old = v.join(format!("{OLD_PREFIX}crash"));
+    fs::create_dir(&old).unwrap();
+    fs::rename(v.join("People"), old.join("People")).unwrap();
+    fs::set_permissions(&v, fs::Permissions::from_mode(0o770)).unwrap(); // group could race renames
+    recover_leftovers(&v);
+    fs::set_permissions(&v, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(!v.join("People").exists(), "not restored by path in a group-writable dir");
+    assert!(!old.exists(), "but cleaned up");
+    rebuild_into(&c, &v).unwrap();
+    assert!(v.join("People").is_dir(), "the next rebuild writes it again");
 }
 
 #[test]

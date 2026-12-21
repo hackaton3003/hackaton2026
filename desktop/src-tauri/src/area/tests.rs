@@ -5,6 +5,13 @@ fn a(id: &str, name: &str, aliases: &[&str]) -> Area {
     Area { id: id.into(), name: name.into(), aliases: aliases.iter().map(|s| s.to_string()).collect() }
 }
 
+/// The error starts with `code` (messages go on to name the alias and area).
+#[track_caller]
+fn assert_err<T: std::fmt::Debug>(r: Result<T, String>, code: &str, why: impl std::fmt::Display) {
+    let e = r.unwrap_err();
+    assert!(e.starts_with(code), "{e:?} is not {code:?}: {why}");
+}
+
 fn read_json(p: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
@@ -101,10 +108,10 @@ fn removing_an_area_removes_its_hits() {
 #[test]
 fn an_alias_belongs_to_one_area_only() {
     let c = db();
-    assert_eq!(save_areas_db(&c, &[a("", "נמל צפוני", &["נמל"]), a("", "נמל", &[])]).unwrap_err(), err::SHARED_ALIAS);
-    assert_eq!(save_areas_db(&c, &[a("", "North", &["Port"]), a("", "South", &["port"])]).unwrap_err(), err::SHARED_ALIAS);
+    assert_err(save_areas_db(&c, &[a("", "נמל צפוני", &["נמל"]), a("", "נמל", &[])]), err::SHARED_ALIAS, "");
+    assert_err(save_areas_db(&c, &[a("", "North", &["Port"]), a("", "South", &["port"])]), err::SHARED_ALIAS, "");
     // with niqqud it is still the same text for AREA-2
-    assert_eq!(save_areas_db(&c, &[a("", "נמל", &[]), a("", "דרום", &["נָמָל"])]).unwrap_err(), err::SHARED_ALIAS);
+    assert_err(save_areas_db(&c, &[a("", "נמל", &[]), a("", "דרום", &["נָמָל"])]), err::SHARED_ALIAS, "");
     assert!(query_areas(&c).unwrap().is_empty());
 }
 
@@ -112,9 +119,9 @@ fn an_alias_belongs_to_one_area_only() {
 fn alias_of_only_marks_is_rejected() {
     let c = db();
     for bad in ["\u{0640}", "\u{05B4}", "\u{064E}\u{0640}", "\u{0301}", "\u{FE71}"] {
-        assert_eq!(save_areas_db(&c, &[a("", "צפון", &[bad])]).unwrap_err(), err::EMPTY_ALIAS, "{bad:?}");
+        assert_err(save_areas_db(&c, &[a("", "צפון", &[bad])]), err::EMPTY_ALIAS, "{bad:?}");
     }
-    assert_eq!(save_areas_db(&c, &[a("", "\u{05B4}\u{05B4}", &[])]).unwrap_err(), err::EMPTY_ALIAS);
+    assert_err(save_areas_db(&c, &[a("", "\u{05B4}\u{05B4}", &[])]), err::EMPTY_ALIAS, "");
     assert_eq!(match_form("נָמָל ـ Port"), "נמל port");
 }
 
@@ -135,25 +142,25 @@ fn area_with_incidents_cannot_be_removed() {
     let c = db();
     save_areas_db(&c, &[a("", "צפון", &[])]).unwrap();
     c.execute("INSERT INTO incident VALUES (1, 'a1', 't', 't', 8, 2, 't')", []).unwrap();
-    assert_eq!(save_areas_db(&c, &[]).unwrap_err(), err::HAS_INCIDENTS);
+    assert_err(save_areas_db(&c, &[]), err::HAS_INCIDENTS, "");
     assert_eq!(query_areas(&c).unwrap().len(), 1, "nothing changed");
 }
 
 #[test]
 fn validation() {
     let c = db();
-    assert_eq!(save_areas_db(&c, &[a("", "  ", &[])]).unwrap_err(), err::EMPTY_NAME);
-    assert_eq!(save_areas_db(&c, &[a("", "צפון", &[]), a("", " צפון ", &[])]).unwrap_err(), err::DUP_NAME);
-    assert_eq!(save_areas_db(&c, &[a("", "North", &[]), a("", "north", &[])]).unwrap_err(), err::DUP_NAME);
-    assert_eq!(save_areas_db(&c, &[a("../x", "צפון", &[])]).unwrap_err(), err::BAD_ID);
-    assert_eq!(save_areas_db(&c, &[a("a7", "צפון", &[])]).unwrap_err(), err::BAD_ID, "the app hands out ids");
-    assert_eq!(save_areas_db(&c, &[a("", &"x".repeat(101), &[])]).unwrap_err(), err::LONG_NAME);
-    assert_eq!(save_areas_db(&c, &[a("", "xx", &[&"y".repeat(101)])]).unwrap_err(), err::LONG_ALIAS);
+    assert_err(save_areas_db(&c, &[a("", "  ", &[])]), err::EMPTY_NAME, "");
+    assert_err(save_areas_db(&c, &[a("", "צפון", &[]), a("", " צפון ", &[])]), err::DUP_NAME, "");
+    assert_err(save_areas_db(&c, &[a("", "North", &[]), a("", "north", &[])]), err::DUP_NAME, "");
+    assert_err(save_areas_db(&c, &[a("../x", "צפון", &[])]), err::BAD_ID, "");
+    assert_err(save_areas_db(&c, &[a("a7", "צפון", &[])]), err::BAD_ID, "the app hands out ids");
+    assert_err(save_areas_db(&c, &[a("", &"x".repeat(101), &[])]), err::LONG_NAME, "");
+    assert_err(save_areas_db(&c, &[a("", "xx", &[&"y".repeat(101)])]), err::LONG_ALIAS, "");
     let many: Vec<String> = (0..31).map(|i| format!("al{i}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
-    assert_eq!(save_areas_db(&c, &[a("", "xx", &many)]).unwrap_err(), err::TOO_MANY_ALIASES);
+    assert_err(save_areas_db(&c, &[a("", "xx", &many)]), err::TOO_MANY_ALIASES, "");
     save_areas_db(&c, &[a("", "xx", &[])]).unwrap();
-    assert_eq!(save_areas_db(&c, &[a("a1", "xx", &[]), a("a1", "yy", &[])]).unwrap_err(), err::DUP_ID);
+    assert_err(save_areas_db(&c, &[a("a1", "xx", &[]), a("a1", "yy", &[])]), err::DUP_ID, "");
     assert!(query_areas(&c).unwrap().len() == 1, "a failed save changes nothing");
 }
 
@@ -184,7 +191,7 @@ fn area_hit_ids_never_move_new_ids() {
 fn the_id_limit_is_an_error_not_a_wrap() {
     let c = db();
     c.execute("INSERT OR REPLACE INTO settings VALUES ('area_last_id', '999999999')", []).unwrap();
-    assert_eq!(save_areas_db(&c, &[a("", "אלף", &[])]).unwrap_err(), err::TOO_MANY_AREAS);
+    assert_err(save_areas_db(&c, &[a("", "אלף", &[])]), err::TOO_MANY_AREAS, "");
     assert!(query_areas(&c).unwrap().is_empty());
 }
 
@@ -205,29 +212,29 @@ fn match_form_is_the_vms_normalize() {
 fn aliases_need_two_letters() {
     let c = db();
     for bad in ["א", "x", "5", "12", "א-", "\u{0640}x"] {
-        assert_eq!(save_areas_db(&c, &[a("", "צפון", &[bad])]).unwrap_err(), err::SHORT_ALIAS, "{bad:?}");
+        assert_err(save_areas_db(&c, &[a("", "צפון", &[bad])]), err::SHORT_ALIAS, "{bad:?}");
     }
-    assert_eq!(save_areas_db(&c, &[a("", "א", &[])]).unwrap_err(), err::SHORT_ALIAS, "the name is an alias too");
+    assert_err(save_areas_db(&c, &[a("", "א", &[])]), err::SHORT_ALIAS, "the name is an alias too");
     save_areas_db(&c, &[a("", "צפון", &["אב", "NE1", "الم"])]).unwrap();
 }
 
 #[test]
 fn shared_aliases_compare_in_match_form() {
     let c = db();
-    assert_eq!(save_areas_db(&c, &[a("", "Port", &[]), a("", "דרום", &["ＰＯＲＴ"])]).unwrap_err(), err::SHARED_ALIAS);
-    assert_eq!(save_areas_db(&c, &[a("", "Strasse", &[]), a("", "דרום", &["STRAßE"])]).unwrap_err(), err::SHARED_ALIAS);
+    assert_err(save_areas_db(&c, &[a("", "Port", &[]), a("", "דרום", &["ＰＯＲＴ"])]), err::SHARED_ALIAS, "");
+    assert_err(save_areas_db(&c, &[a("", "Strasse", &[]), a("", "דרום", &["STRAßE"])]), err::SHARED_ALIAS, "");
 }
 
 #[test]
 fn db_errors_are_hebrew() {
     let c = db();
     c.execute_batch("DROP TABLE area_alias;").unwrap();
-    assert_eq!(save_areas_db(&c, &[a("", "צפון", &[])]).unwrap_err(), err::DB);
+    assert_err(save_areas_db(&c, &[a("", "צפון", &[])]), err::DB, "");
     let dir = tempfile::tempdir().unwrap();
     let blocker = dir.path().join("config");
     std::fs::write(&blocker, "x").unwrap(); // config "dir" is a file: writes fail
     let c = db();
-    assert_eq!(save_areas(&c, &[a("", "צפון", &[])], &blocker).unwrap_err(), err::FILE);
+    assert_err(save_areas(&c, &[a("", "צפון", &[])], &blocker), err::FILE, "");
 }
 
 #[test]
@@ -334,10 +341,106 @@ mod levels {
         assert_eq!(query_area_mails(&c, "a2", Local::now()).unwrap().iter().find(|m| m.gmail_id == "m2").unwrap().threat, Some(10));
     }
 
+    fn set_internal(c: &Connection, id: &str, hours_ago: i64) {
+        let ms = (Local::now() - Duration::hours(hours_ago)).timestamp_millis();
+        c.execute("UPDATE mail SET internal_date = ?2 WHERE gmail_id = ?1", rusqlite::params![id, ms]).unwrap();
+    }
+
+    #[test]
+    fn window_and_order_use_internal_date_not_the_date_header() {
+        let c = setup();
+        // Date header says 1 h ago, Gmail received it 30 h ago: out of the window.
+        set_internal(&c, "m2", 30);
+        // Date header says 30 h ago (backdated), Gmail received it 1 h ago: in the window.
+        set_internal(&c, "old", 1);
+        let lv = query_levels(&c, Local::now()).unwrap();
+        let a2 = lv.iter().find(|l| l.id == "a2").unwrap();
+        assert_eq!((a2.level, a2.mail_count), (6, 2), "m2 (8) no longer counts");
+        let a1 = lv.iter().find(|l| l.id == "a1").unwrap();
+        assert_eq!(a1.level, 10, "the backdated threat is not hidden");
+        let ids: Vec<String> = query_area_mails(&c, "a1", Local::now()).unwrap().into_iter().map(|m| m.gmail_id).collect();
+        assert_eq!(ids[0], "old", "newest by receive time");
+    }
+
+    #[test]
+    fn a_future_date_header_cannot_pin_an_area() {
+        let c = setup();
+        // Fixture mode (no internal_date): Date header 1 year ahead, ingested 30 h ago.
+        let future = (Local::now() + Duration::days(365)).fixed_offset().to_rfc3339();
+        c.execute("UPDATE mail SET original_sent_at = ?1, ingested_at = ?2 WHERE gmail_id = 'm2'", rusqlite::params![future, ago(30)]).unwrap();
+        let a2 = query_levels(&c, Local::now()).unwrap().into_iter().find(|l| l.id == "a2").unwrap();
+        assert_eq!((a2.level, a2.mail_count), (6, 2), "clamped to its ingest time, so out of the window");
+        // ...and with an ingest time of now it counts, but only as "now", never later.
+        c.execute("UPDATE mail SET ingested_at = ?1 WHERE gmail_id = 'm2'", [Local::now().fixed_offset().to_rfc3339()]).unwrap();
+        let ids: Vec<String> = query_area_mails(&c, "a2", Local::now()).unwrap().into_iter().map(|m| m.gmail_id).collect();
+        assert_eq!(ids[0], "m2");
+        assert_eq!(query_levels(&c, Local::now() + Duration::hours(25)).unwrap().into_iter().find(|l| l.id == "a2").unwrap().mail_count, 0, "it ages out");
+    }
+
     #[test]
     fn unknown_area_has_no_mails() {
         let c = setup();
         assert!(query_area_mails(&c, "a99", Local::now()).unwrap().is_empty());
         assert!(query_area_mails(&c, "' OR 1=1 --", Local::now()).unwrap().is_empty());
     }
+}
+
+#[test]
+fn rows_saved_under_old_rules_never_block_a_save() {
+    let c = db();
+    // Written before the 2-letter and one-area-per-alias rules existed.
+    c.execute_batch(
+        "INSERT INTO area VALUES ('a1','צפון'),('a2','דרום');
+         INSERT INTO area_alias VALUES ('a1','צפון'),('a1','N'),('a1','נמל'),('a2','דרום'),('a2','נמל');",
+    )
+    .unwrap();
+    let mut list = query_areas(&c).unwrap();
+    list.push(a("", "מערב", &["West"]));
+    let got = save_areas_db(&c, &list).unwrap().areas;
+    assert_eq!(got[0].aliases, vec!["צפון", "N", "נמל"], "old aliases kept as they were");
+    assert_eq!(got[1].aliases, vec!["דרום", "נמל"]);
+    // ...but a new alias still follows the rules, and the error names it and its area.
+    let mut list = got.clone();
+    list[2].aliases.push("W".into());
+    let e = save_areas_db(&c, &list).unwrap_err();
+    assert_eq!(e, format!("{}: W (מערב)", err::SHORT_ALIAS));
+    let mut list = got;
+    list[2].aliases.push("נמל".into());
+    let e = save_areas_db(&c, &list).unwrap_err();
+    assert_eq!(e, format!("{}: נמל (צפון)", err::SHARED_ALIAS));
+}
+
+#[test]
+fn ingest_keeps_only_hits_on_existing_areas_within_the_mark() {
+    let c = db();
+    save_areas_db(&c, &[a("", "צפון", &[]), a("", "דרום", &[])]).unwrap();
+    save_areas_db(&c, &[a("a1", "צפון", &[])]).unwrap(); // a2 removed; mark stays 2
+    mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
+    assert!(insert_hit(&c, "m1", "a1", "צפון").unwrap());
+    assert!(!insert_hit(&c, "m1", "a2", "דרום").unwrap(), "removed area");
+    assert!(!insert_hit(&c, "m1", "a3", "x").unwrap(), "above the mark: not created yet");
+    assert!(!insert_hit(&c, "m1", "a99999999999", "x").unwrap());
+    assert!(!insert_hit(&c, "m1", "../x", "x").unwrap());
+    // a3 created later starts without the planted hit
+    let got = save_areas_db(&c, &[a("a1", "צפון", &[]), a("", "מערב", &[])]).unwrap().areas;
+    assert_eq!(got[1].id, "a3");
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM area_hit", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn match_form_equals_the_vms_normalize_on_generated_vectors() {
+    // Generated by vm/sty/gen_area_vectors.py from the VM's rules.match.normalize().
+    let v: serde_json::Value = serde_json::from_str(include_str!("match_vectors.json")).unwrap();
+    let vectors = v["vectors"].as_array().unwrap();
+    assert!(vectors.len() > 4000);
+    let bad: Vec<String> = vectors
+        .iter()
+        .filter_map(|p| {
+            let (inp, want) = (p[0].as_str().unwrap(), p[1].as_str().unwrap());
+            let got = match_form(inp);
+            (got != want).then(|| format!("{:?} {:?}: app {:?}, VM {:?}", inp, inp.chars().map(|c| format!("U+{:04X}", c as u32)).collect::<Vec<_>>(), got, want))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{} of {} differ:\n{}", bad.len(), vectors.len(), bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }
