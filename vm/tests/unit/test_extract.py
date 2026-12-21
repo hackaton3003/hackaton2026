@@ -115,7 +115,7 @@ def test_text_budget_per_mail(monkeypatch):
         m.add_attachment(b"a" * 60, maintype="text", subtype="plain", filename=f"{i}.txt")
     atts = collect(bytes(m))
     assert [len(a.text) for a in atts] == [60, 40, 0]
-    assert [a.text_status for a in atts] == ["read", "read", "not_read_too_large"]
+    assert [a.text_status for a in atts] == ["read", "not_read_too_large", "not_read_too_large"]  # cut = not fully read
 
 
 # ---------------------------------------------------------------- formats
@@ -202,6 +202,66 @@ def test_sanitize_long_name_keeps_extension():
 )
 def test_type_group(declared, sniffed, group):
     assert type_group(declared, sniffed) == group
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def test_nul_in_charset_does_not_crash():
+    raw = _with(b"hello", "text", "plain", "a.txt").replace(b'charset="utf-8"', b'charset="ut\x00f8"')
+    raw = raw.replace(b"Content-Type: text/plain", b'Content-Type: text/plain; charset="ut\x00f8"', 1)
+    atts = collect(raw)
+    assert len(atts) == 1 and atts[0].text_status in ("read", "error")
+    assert ex.run_worker("text", b"x", "ut\x00f8")[0] == "read"  # bad charset dropped, not passed on
+
+
+def test_calendar_part_is_kept_as_file():
+    m = _mail("body")
+    m.add_attachment("BEGIN:VCALENDAR\nSUMMARY:attack tonight\nEND:VCALENDAR", subtype="calendar",
+                     disposition="inline")
+    del m.get_payload()[1]["Content-Disposition"]
+    (a,) = collect(bytes(m), extract_text=False)
+    assert (a.mime_declared, a.type_group) == ("text/calendar", "File") and b"attack" in a.data
+
+
+def test_per_mail_extraction_cap(monkeypatch):
+    monkeypatch.setattr(ex, "MAX_EXTRACT_PER_MAIL", 2)
+    m = _mail("x")
+    for i in range(4):
+        m.add_attachment(b"t", maintype="text", subtype="plain", filename=f"{i}.txt")
+    atts = collect(bytes(m))
+    assert [a.text_status for a in atts] == ["read", "read", "not_read_too_large", "not_read_too_large"]
+    assert all(a.size == 1 for a in atts)
+
+
+def test_per_mail_time_budget(monkeypatch):
+    t = iter([0.0, 0.0, 100.0, 100.0, 100.0])
+    m = _mail("x")
+    for i in range(2):
+        m.add_attachment(b"t", maintype="text", subtype="plain", filename=f"{i}.txt")
+    atts = collect(bytes(m), extract_text=False)
+    ex.extract_all(atts, clock=lambda: next(t))
+    assert [a.text_status for a in atts] == ["read", "not_read_too_large"]
+
+
+def test_docx_without_page_count_is_estimated(monkeypatch):
+    import docx
+
+    d = docx.Document()
+    d.add_paragraph("word " * 30)
+    buf = io.BytesIO()
+    d.save(buf)
+    monkeypatch.setattr(ex, "WORKER", ex.WORKER)
+    (a,) = collect(_with(buf.getvalue(), "application",
+                         "vnd.openxmlformats-officedocument.wordprocessingml.document", "a.docx"))
+    assert a.text_status == "read"  # 30 words, python-docx writes no <Pages>: well under 50 x 500
+
+
+def test_sanitize_line_separators_and_bytes():
+    assert sanitize_name("invoice\u2028From: boss@x.pdf", None, 0) == "invoiceFrom_ boss@x.pdf"
+    assert sanitize_name("-rf.txt", None, 0) == "rf.txt"
+    n = sanitize_name("א" * 300 + ".pdf", None, 0)
+    assert len(n.encode()) <= 240 and n.endswith(".pdf")
 
 
 # ---------------------------------------------------------------- helpers

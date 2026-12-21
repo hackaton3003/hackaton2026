@@ -14,6 +14,8 @@ from pathlib import Path
 
 MAX_PAGES = 50
 MAX_CHARS = 200_000
+WORDS_PER_PAGE = 500  # DOCX without a page count
+MAX_XLSX_ROWS = MAX_PAGES * 50  # XLSX has no pages: about 50 rows per printed page
 
 
 def _pdf_raw(data: bytes) -> tuple[str, str]:
@@ -57,18 +59,23 @@ def _pdf(data: bytes) -> tuple[str, str]:
 
     try:
         reader = PdfReader(io.BytesIO(data))
-    except PdfReadError:
+        n_pages = len(reader.pages)
+    except (PdfReadError, Exception):  # noqa: BLE001 - any broken PDF: raw fallback (still in the sandbox)
         return _pdf_raw(data)
-    if len(reader.pages) > MAX_PAGES:
+    if n_pages > MAX_PAGES:
         return "too_large", ""
     out: list[str] = []
     size = 0
-    for page in reader.pages:
-        t = page.extract_text() or ""
-        out.append(t)
-        size += len(t)
-        if size >= MAX_CHARS:
-            break
+    try:
+        for page in reader.pages:
+            t = page.extract_text() or ""
+            out.append(t)
+            size += len(t)
+            if size >= MAX_CHARS:
+                break
+    except Exception:  # noqa: BLE001
+        raw_status, raw_text = _pdf_raw(data)
+        return raw_status, ("\n".join(out) + "\n" + raw_text).strip()
     return "read", "\n".join(out)
 
 
@@ -76,6 +83,7 @@ def _docx(data: bytes) -> tuple[str, str]:
     import re
     import zipfile
 
+    m = None
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         if "docProps/app.xml" in z.namelist():
             m = re.search(rb"<Pages>(\d+)</Pages>", z.read("docProps/app.xml")[:65536])
@@ -83,12 +91,16 @@ def _docx(data: bytes) -> tuple[str, str]:
                 return "too_large", ""
     from docx import Document
 
+    has_pages = bool(m)
     doc = Document(io.BytesIO(data))
     out = [p.text for p in doc.paragraphs]
     for table in doc.tables:
         for row in table.rows:
             out.append("\t".join(cell.text for cell in row.cells))
-    return "read", "\n".join(out)
+    text = "\n".join(out)
+    if not has_pages and len(text.split()) > MAX_PAGES * WORDS_PER_PAGE:
+        return "too_large", ""  # no <Pages> in app.xml: estimate pages from the word count
+    return "read", text
 
 
 def _xlsx(data: bytes) -> tuple[str, str]:
@@ -96,11 +108,14 @@ def _xlsx(data: bytes) -> tuple[str, str]:
 
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     out: list[str] = []
-    size = 0
+    size = rows = 0
     try:
         for ws in wb.worksheets:
             out.append(f"# {ws.title}")
             for row in ws.iter_rows(values_only=True):
+                rows += 1
+                if rows > MAX_XLSX_ROWS:
+                    return "too_large", ""
                 line = "\t".join("" if v is None else str(v) for v in row).rstrip("\t")
                 if line:
                     out.append(line)
@@ -167,6 +182,8 @@ def main(argv: list[str]) -> int:
         status, text = _eml(data)
     else:
         return 2
+    if status == "read" and len(text) > MAX_CHARS:
+        status = "truncated"
     sys.stdout.write(json.dumps({"status": status, "text": text[:MAX_CHARS]}))
     return 0
 

@@ -16,11 +16,12 @@ import re
 import resource
 import subprocess
 import sys
+import time
 import unicodedata
-from email import message_from_bytes, policy
 from email.message import Message
 from pathlib import Path
 
+from forensics.attribution import iter_parts, parse_message
 from forensics.model import AttachmentInfo, TextStatus, TypeGroup
 
 MAX_BYTES = 25 * 1024 * 1024
@@ -28,6 +29,9 @@ MAX_PAGES = 50
 TIMEOUT_S = 20
 MAX_TEXT_PER_MAIL = 200_000
 MEM_LIMIT = 768 * 1024 * 1024  # the VM has 2 GB
+MAIL_BUDGET_S = 60.0  # extraction wall time per mail; the rest -> not_read_too_large (bytes still kept)
+MAX_EXTRACT_PER_MAIL = 20  # worker runs per mail
+_CHARSET = re.compile(r"^[A-Za-z0-9._:-]{1,40}$")
 WORKER = Path(__file__).with_name("worker.py")
 
 _BAD_NAME_CHARS = re.compile(r'[/\\:*?"<>|]')
@@ -47,16 +51,24 @@ _MIME_KIND = {
 
 
 def sanitize_name(name: str | None, mime: str | None, idx: int) -> str:
-    """Base name only; no control/format chars (incl. bidi overrides) or / \\ : * ? \" < > |; at most 200 chars."""
-    name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    name = "".join(c for c in name if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn"))
-    name = _BAD_NAME_CHARS.sub("_", name).strip(" .")
+    """Base name only: no control/format/line-separator chars (incl. bidi overrides), no / \\ : * ? \" < > |,
+    other whitespace as a plain space, no leading '-' or '.', at most 200 chars and 240 UTF-8 bytes."""
+    name = (name or "")[:1000].replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(
+        " " if unicodedata.category(c) == "Zs" else c
+        for c in name
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+    )
+    name = _BAD_NAME_CHARS.sub("_", name).strip(" .-")
     if not name:
         ext = (mimetypes.guess_extension(mime or "") or "") if mime else ""
         name = f"attachment{idx}{ext}"
-    if len(name) > 200:
-        stem, dot, ext = name.rpartition(".")
-        name = (stem[: 200 - len(ext) - 1] + "." + ext) if dot and len(ext) <= 10 else name[:200]
+    stem, dot, ext = name.rpartition(".")
+    if not dot or len(ext) > 10:
+        stem, ext = name, ""
+    while len(name) > 200 or len(name.encode("utf-8")) > 240:
+        stem = stem[:-1]
+        name = f"{stem}.{ext}" if ext else stem
     return name
 
 
@@ -106,21 +118,24 @@ def _is_attachment(part: Message) -> bool:
     if part.is_multipart() or ctype == "message/rfc822":
         return False
     try:
-        filename = part.get_filename()
+        disposition = (part.get_content_disposition() or "").lower()
     except Exception:  # noqa: BLE001
-        filename = None
-    disposition = (part.get_content_disposition() or "").lower()
-    if filename or disposition == "attachment":
+        disposition = ""
+    if _filename(part) or disposition == "attachment":
         return True
-    return part.get_content_maintype() not in ("text", "multipart", "message")
+    # Body text is text/plain or text/html; any other part (text/calendar, vcard, images...) is a file to keep.
+    return ctype not in ("text/plain", "text/html")
 
 
 def _filename(part: Message) -> str | None:
     try:
         return part.get_filename()
-    except Exception:  # noqa: BLE001
-        params = part.get_params(header="content-disposition") or part.get_params() or []
-        return next((str(v) for k, v in params if k in ("filename", "name")), None)
+    except Exception:  # noqa: BLE001 - malformed parameter: try the raw params, else no name
+        try:
+            params = part.get_params(header="content-disposition") or part.get_params() or []
+            return next((str(v) for k, v in params if k in ("filename", "name")), None)
+        except Exception:  # noqa: BLE001
+            return None
 
 
 # ---------------------------------------------------------------- collection
@@ -128,10 +143,10 @@ def _filename(part: Message) -> str | None:
 
 def collect(raw: bytes, extract_text: bool = True) -> list[AttachmentInfo]:
     """All attachments in MIME order (forwarded originals' attachments included), bytes kept, text extracted."""
-    msg = message_from_bytes(raw, policy=policy.default)
+    msg, full = parse_message(raw)
     out: list[AttachmentInfo] = []
     charsets: list[str | None] = []
-    for part in msg.walk():
+    for part in (iter_parts(msg) if full else []):
         if not _is_attachment(part):
             continue
         try:
@@ -140,7 +155,10 @@ def collect(raw: bytes, extract_text: bool = True) -> list[AttachmentInfo]:
             data = None
         if not isinstance(data, bytes):
             data = b""
-        declared = part.get_content_type().lower() if part.get("Content-Type") else None
+        try:
+            declared = part.get_content_type().lower()[:200] if part.get("Content-Type") else None
+        except Exception:  # noqa: BLE001
+            declared = None
         sniffed = sniff(data)
         idx = len(out)
         out.append(
@@ -156,27 +174,38 @@ def collect(raw: bytes, extract_text: bool = True) -> list[AttachmentInfo]:
                 text_status="not_read_type",
             )
         )
-        charsets.append(part.get_content_charset())
+        try:
+            cs = part.get_content_charset()
+        except Exception:  # noqa: BLE001
+            cs = None
+        charsets.append(cs if cs and _CHARSET.match(cs) else None)
     if extract_text:
         extract_all(out, charsets)
     return out
 
 
-def extract_all(atts: list[AttachmentInfo], charsets: list[str | None] | None = None) -> None:
-    """Fill text_status/text in place, sharing the 200k-character budget across the mail."""
+def extract_all(atts: list[AttachmentInfo], charsets: list[str | None] | None = None,
+                clock=time.monotonic) -> None:
+    """Fill text_status/text in place. Per mail: 200k characters, MAIL_BUDGET_S seconds, MAX_EXTRACT_PER_MAIL
+    worker runs. Text cut at a limit is kept for the analysis but marked not_read_too_large (not fully read)."""
     budget = MAX_TEXT_PER_MAIL
+    start, runs = clock(), 0
     for i, a in enumerate(atts):
         kind = text_kind(a)
         if kind is None:
             a.text_status = "not_read_type"
             continue
-        if a.size > MAX_BYTES or budget <= 0:
+        if a.size > MAX_BYTES or budget <= 0 or runs >= MAX_EXTRACT_PER_MAIL or clock() - start > MAIL_BUDGET_S:
             a.text_status = "not_read_too_large"
             continue
+        runs += 1
         status, text = run_worker(kind, a.data, charsets[i] if charsets else None)
         a.text_status = status
-        a.text = text[:budget] if status == "read" else ""
-        budget -= len(a.text)
+        if status in ("read", "not_read_too_large") and text:
+            if len(text) > budget:
+                text, a.text_status = text[:budget], "not_read_too_large"
+            a.text = text
+            budget -= len(text)
 
 
 def text_kind(a: AttachmentInfo) -> str | None:
@@ -199,6 +228,8 @@ def _limits() -> None:  # pragma: no cover - runs in the child
 def run_worker(kind: str, data: bytes, charset: str | None = None) -> tuple[TextStatus, str]:
     """Run extract/worker.py under rlimits with a wall-clock timeout. Never raises."""
     env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
+    if charset and not _CHARSET.match(charset):
+        charset = None
     cmd = [sys.executable, "-E", "-P", str(WORKER), kind, charset or ""]
     try:
         p = subprocess.run(  # noqa: S603 - fixed argv, no shell; data goes through stdin
@@ -206,7 +237,7 @@ def run_worker(kind: str, data: bytes, charset: str | None = None) -> tuple[Text
         )
     except subprocess.TimeoutExpired:
         return "not_read_too_large", ""
-    except OSError:
+    except (OSError, ValueError):
         return "error", ""
     if p.returncode != 0:
         # Killed by the CPU limit (SIGXCPU/SIGKILL) or out of memory counts as over the limit.
@@ -219,6 +250,8 @@ def run_worker(kind: str, data: bytes, charset: str | None = None) -> tuple[Text
         return "error", ""
     if res.get("status") == "too_large":
         return "not_read_too_large", ""
+    if res.get("status") == "truncated" and isinstance(res.get("text"), str):
+        return "not_read_too_large", res["text"]  # partial text still goes to the analysis
     if res.get("status") != "read" or not isinstance(res.get("text"), str):
         return "error", ""
     return "read", res["text"]
