@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ from test_schema import contract_ddl, describe
 
 import fetch.gmail
 import main
-from analyze.llm import Analysis, AnalysisFailed, OllamaUnavailable
+from analyze.llm import Analysis, AnalysisFailed, BudgetExhausted, OllamaUnavailable
 from fetch.source import GmailReauthError
 
 
@@ -40,7 +41,7 @@ def env(tmp_path, monkeypatch, demo_dir):
     monkeypatch.setenv("FIXTURES_DIR", str(demo_dir))
     calls: list[str] = []
 
-    def analyze(mail, ctx):
+    def analyze(mail, ctx, **kw):
         calls.append(mail.gmail_id)
         return fake_analysis(mail.gmail_id.split("-", 1)[1])
 
@@ -146,7 +147,7 @@ def test_distress_threshold_from_settings(env, tmp_path, monkeypatch, demo_dir):
 def test_budget_newest_first_rest_pending(env, monkeypatch, demo_dir):
     t = [0.0]
 
-    def analyze(mail, ctx):
+    def analyze(mail, ctx, **kw):
         env["calls"].append(mail.gmail_id)
         t[0] += 100  # each analysis "takes" 100 s
         return fake_analysis("routine")
@@ -193,7 +194,7 @@ def test_write_deadline_carries_over_without_rows(env, monkeypatch):
 
 
 def test_ollama_down_is_error_run_mails_pending(env, monkeypatch):
-    def down(mail, ctx):
+    def down(mail, ctx, **kw):
         raise OllamaUnavailable("ConnectError")
 
     monkeypatch.setattr(main, "analyze", down)
@@ -206,7 +207,7 @@ def test_ollama_down_is_error_run_mails_pending(env, monkeypatch):
 
 
 def test_failed_analysis(env, monkeypatch):
-    def bad(mail, ctx):
+    def bad(mail, ctx, **kw):
         raise AnalysisFailed("no valid analysis after retry")
 
     monkeypatch.setattr(main, "analyze", bad)
@@ -217,6 +218,85 @@ def test_failed_analysis(env, monkeypatch):
     assert rows(out, "SELECT count(*) FROM mail WHERE style_features IS NOT NULL") == [(0,)]
     state = json.loads((out / "state.json").read_text())
     assert state["pending_ids"] == [] and len(state["seen_ids"]) == rows(out, "SELECT count(*) FROM mail")[0][0]
+
+
+def test_budget_exhausted_is_pending_not_failed(env, monkeypatch, capsys, demo_dir):
+    """IN-7: analyze() found no time left before the deadline: pending, never the poison-mail handler."""
+    def out_of_time(mail, ctx, **kw):
+        env["calls"].append(mail.gmail_id)
+        raise BudgetExhausted
+
+    monkeypatch.setattr(main, "analyze", out_of_time)
+    main.run()
+    out = env["out"]
+    n = len(list((demo_dir / "eml").glob("*.eml")))
+    assert rows(out, "SELECT result, error_code, pending_count FROM run_info") == [("ok", None, n)]
+    assert {r[0] for r in rows(out, "SELECT analysis_state FROM mail")} == {"pending_analysis"}
+    assert len(env["calls"]) == 1  # no further attempts once the budget is gone
+    state = json.loads((out / "state.json").read_text())
+    assert len(state["pending_ids"]) == n and not set(state["pending_ids"]) & set(state["seen_ids"])
+    assert "mail processing failed" not in capsys.readouterr().err
+    assert_done_last(out)
+
+
+def test_analyze_gets_monotonic_deadline(env, monkeypatch):
+    """The 480 s budget is passed to analyze() on time.monotonic(), whatever clock run() was given."""
+    t = [1000.0]
+    seen: list[tuple[float, float, float]] = []
+
+    def analyze(mail, ctx, *, deadline):
+        seen.append((deadline, time.monotonic(), t[0]))
+        t[0] += 50
+        return fake_analysis("routine")
+
+    monkeypatch.setattr(main, "analyze", analyze)
+    main.run(clock=lambda: t[0])
+    assert len(seen) >= 2
+    for deadline, mono, fake in seen:
+        assert abs(deadline - (mono + main.ANALYZE_DEADLINE_S - (fake - 1000.0))) < 1.0
+
+
+def test_create_db_failure_is_internal_run_with_done(env, monkeypatch):
+    """CONTRACT §2: a failing create_db still ends with run_info + DONE; a fresh file is used for run_info."""
+    real, calls = main.create_db, []
+
+    def flaky(out):
+        calls.append(out)
+        if len(calls) == 1:
+            (out / "run.sqlite").write_bytes(b"half-written")
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(out)
+
+    monkeypatch.setattr(main, "create_db", flaky)
+    main.run()
+    out = env["out"]
+    assert len(calls) == 2
+    assert rows(out, "SELECT result, error_code FROM run_info") == [("error", "INTERNAL")]
+    assert rows(out, "SELECT count(*) FROM mail") == [(0,)]
+    assert not (out / "state.json").exists()
+    assert_done_last(out)
+
+
+def test_create_db_failing_twice_still_writes_done(env, monkeypatch, capsys):
+    def broken(out):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(main, "create_db", broken)
+    assert main.run() == 0
+    out = env["out"]
+    assert (out / "DONE").exists() and not (out / "state.json").exists()
+    assert "run_info not written (OperationalError)" in capsys.readouterr().err
+
+
+def test_run_info_failure_never_promotes_state(env, monkeypatch, capsys):
+    def broken(conn, **kw):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(main, "write_run_info", broken)
+    main.run()
+    out = env["out"]
+    assert (out / "DONE").exists() and not (out / "state.json").exists()
+    assert "run_info not written" in capsys.readouterr().err
 
 
 def test_bad_config_is_internal_error(env, tmp_path, monkeypatch):
@@ -271,7 +351,7 @@ def gmail_env(env, monkeypatch, demo_dir):
 
     svc._get, svc._modify = get, modify
     monkeypatch.setattr(fetch.gmail, "build_gmail", lambda p: svc)
-    monkeypatch.setattr(main, "analyze", lambda mail, ctx: fake_analysis("routine"))
+    monkeypatch.setattr(main, "analyze", lambda mail, ctx, **kw: fake_analysis("routine"))
     return {**env, "svc": svc, "ids": list(raws), "marked_after_store": marked_after_store}
 
 
@@ -396,7 +476,7 @@ def test_poison_mail_minimal_row_fails_too(poison_env, monkeypatch, capsys):
 def test_run_timeout_is_not_swallowed(env, monkeypatch):
     assert issubclass(main.RunTimeout, BaseException) and not issubclass(main.RunTimeout, Exception)
 
-    def killed(mail, ctx):
+    def killed(mail, ctx, **kw):
         raise main.RunTimeout()
 
     monkeypatch.setattr(main, "analyze", killed)

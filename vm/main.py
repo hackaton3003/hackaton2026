@@ -23,7 +23,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from analyze.config import load_operator_context, load_settings
-from analyze.llm import AnalysisFailed, OllamaUnavailable, analyze
+from analyze.llm import AnalysisFailed, BudgetExhausted, OllamaUnavailable, analyze
 from extract.attachments import collect
 from fetch.source import STATE_FILE, GmailReauthError, MailSource, load_state, make_source
 from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, week_start_of
@@ -77,10 +77,11 @@ def run(clock=time.monotonic) -> int:
     source_name = "fixtures" if os.environ.get("MAIL_SOURCE") == "fixtures" else "gmail"
     started = now_local(tz)
     signal.signal(signal.SIGTERM, _on_term)
-    conn = create_db(OUT)
+    conn: sqlite3.Connection | None = None
     result, code, message, model = "ok", None, None, None
     first_run, pending_count, state = False, 0, None
     try:
+        conn = create_db(OUT)  # inside the try: a failure here is still an INTERNAL run with DONE (CONTRACT §2)
         settings = load_settings(CONFIG)
         model = settings.model
         keywords = load_keywords(CONFIG)
@@ -104,15 +105,25 @@ def run(clock=time.monotonic) -> int:
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
     try:
-        conn.rollback()
-        write_run_info(conn, run_id=run_id, source=source_name, started_at=started, finished_at=now_local(tz),
-                       result=result, error_code=code, error_message=message, model=model, first_run=first_run,
-                       pending_count=pending_count)
+        try:
+            if conn is None:  # create_db failed: one attempt on a fresh file, so the app can still show the error
+                for p in OUT.glob("run.sqlite*"):
+                    p.unlink(missing_ok=True)
+                conn = create_db(OUT)
+            conn.rollback()
+            write_run_info(conn, run_id=run_id, source=source_name, started_at=started, finished_at=now_local(tz),
+                           result=result, error_code=code, error_message=message, model=model,
+                           first_run=first_run, pending_count=pending_count)
+        except Exception as e:  # noqa: BLE001 - no run_info: never promote state, but still write DONE
+            log("run_info not written", e)
+            result = "error"
+        finally:
+            if conn is not None:
+                conn.close()
+        if result == "ok" and state is not None:
+            write_state(OUT, state)
     finally:
-        conn.close()
-    if result == "ok" and state is not None:
-        write_state(OUT, state)
-    write_done(OUT)
+        write_done(OUT)  # always last (CONTRACT §2)
     return 0
 
 
@@ -121,6 +132,7 @@ class Outcome:
         self.done_ids: list[str] = []  # analyzed or failed: never fetched again
         self.pending_ids: list[str] = []  # carried over (IN-7)
         self.ollama_down = False
+        self.budget_out = False  # analyze() hit the deadline: the rest stays pending (IN-7)
 
 
 def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: list[str], areas: list[dict],
@@ -141,12 +153,17 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
                                    internal_date=fm.internal_date)
 
             analysis, state, analyzed_at, style = None, "pending_analysis", None, None
-            if not out.ollama_down and clock() - t0 + slowest < ANALYZE_DEADLINE_S:
+            if not (out.ollama_down or out.budget_out) and clock() - t0 + slowest < ANALYZE_DEADLINE_S:
                 started = clock()
+                # analyze() measures its deadline on time.monotonic(); map the budget left on our clock onto it
+                deadline = time.monotonic() + ANALYZE_DEADLINE_S - (started - t0)
                 try:
-                    analysis = analyze(mail, load_operator_context(attribution.person_email, CONFIG))
+                    analysis = analyze(mail, load_operator_context(attribution.person_email, CONFIG),
+                                       deadline=deadline)
                     state, analyzed_at = "analyzed", now_local(tz)
                     style = json.dumps(compute_style(attribution.body_text, attribution.original_sent_at))
+                except BudgetExhausted:  # IN-7: pending, not failed; must not reach the poison-mail handler
+                    out.budget_out = True
                 except AnalysisFailed:
                     state = "failed"
                 except OllamaUnavailable:
