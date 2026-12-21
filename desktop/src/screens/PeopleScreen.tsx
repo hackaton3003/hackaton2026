@@ -145,7 +145,7 @@ function ProfileForm({ person }: { person: PersonRow }) {
         </div>
         <Textarea
           id="person-notes"
-          dir="auto"
+          dir="rtl"
           value={notes}
           onChange={(e) => setNotes(e.target.value)}
           aria-invalid={tooLong}
