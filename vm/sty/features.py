@@ -101,14 +101,22 @@ _SIGNOFF_WEAK_RE = _phrase_re(_SIGNOFFS_WEAK)
 # A dash signature such as "-d" or "~Dan": no space after the dash, at the end of the
 # last line ("10 - noon" and a "- Milk" bullet are not signatures).
 _DASH_SIG_RE = re.compile(r"(?:^|\s)[-\u2013\u2014~][^\W\d_]{1,20}\.?\s*$")
+# A whole last line that is a dash plus 1-2 name words: "- Dan", "-d", "~ Maya Cohen".
+_DASH_LINE_RE = re.compile(r"^[-\u2013\u2014~]\s?[^\W\d_]{1,20}(?:\s[^\W\d_]{1,20})?\.?$")
 _BULLET_RE = re.compile(r"^\s*(?:[-\u2013\u2014~*\u2022]|\d+[.)])")
 _SENT_END_RE = re.compile(r"[.!?\u061F:;]")
 _NAME_MAX_WORDS = 4
 # Signature block lines after the closing: name, title, company, email, phone.
 _ABBREV_RE = re.compile(r"(?<![^\W\d_])(?:dr|mr|mrs|ms|prof|eng|adv|ltd|inc|co|corp|jr|sr|st|ph\.d|m\.d|b\.sc|m\.sc)\.", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
-_PHONE_RE = re.compile(r"^(?:[^\W\d_]{1,8}\s*[:.]?\s*)?[+(]?\d[\d\s().-]{5,}$")
-_SIG_SCAN_LINES = 6  # the closing line plus up to 5 signature lines
+# A phone line: a phone label, or at least 9 digits ("Total: 1500.00" and "10.30 - 12.00" aren't).
+_PHONE_RE = re.compile(
+    r"^(?:(tel|phone|mobile|cell|fax|טל|טלפון|נייד|פקס|هاتف|جوال|موبايل)\.?\s*[:.]?\s*)?[+(]?\d[\d\s().-]{5,}$",
+    re.IGNORECASE,
+)
+_PHONE_MIN_DIGITS = 9
+_SIG_LINES_STRONG = 5  # after a formal closing: name, title, company, email, phone
+_SIG_LINES_WEAK = 2  # after an everyday closing ("תודה", "thanks"): name, phone/email
 _TRAILING_PUNCT = ",\u060C.!"
 
 
@@ -123,23 +131,31 @@ def _is_name_like(rest: str) -> bool:
     return len(_WORD_RE.findall(rest)) <= _NAME_MAX_WORDS and not _SENT_END_RE.search(rest)
 
 
+def _is_phone(s: str) -> bool:
+    m = _PHONE_RE.match(s)
+    return bool(m) and (m.group(1) is not None or sum(ch.isdigit() for ch in s) >= _PHONE_MIN_DIGITS)
+
+
 def _is_sig_line(line: str) -> bool:
     s = line.strip()
-    return _is_name_like(s) or bool(_EMAIL_RE.match(s)) or bool(_PHONE_RE.match(s))
+    return _is_name_like(s) or bool(_EMAIL_RE.match(s)) or _is_phone(s)
 
 
-def _is_signoff_line(line: str, last: bool) -> bool:
+def _signoff_kind(line: str, last: bool) -> str | None:
+    """'strong' for a formal closing, 'weak' for an everyday one, else None."""
     n = _norm_line(line)
     m = _SIGNOFF_WEAK_RE.match(n)
     if m:
         rest = n[m.end():]
         if not _WORD_RE.search(rest):
-            return True  # the phrase alone: "Thanks,", "תודה", "best!"
+            return "weak"  # the phrase alone: "Thanks,", "תודה", "best!"
         if last and rest.lstrip()[:1] in (",", "\u060C") and _is_name_like(rest.lstrip()[1:]):
-            return True  # "Thanks, Dan" / "תודה, נועה" as the very last line
+            return "weak"  # "Thanks, Dan" / "תודה, נועה" as the very last line
     m = _SIGNOFF_STRONG_RE.match(n)
     # "Best regards,", "Cheers!", "Regards.", "בברכה, נועה"
-    return bool(m) and _is_name_like(n[m.end():].strip().strip(_TRAILING_PUNCT))
+    if m and _is_name_like(n[m.end():].strip().strip(_TRAILING_PUNCT)):
+        return "strong"
+    return None
 
 
 def _nl(s: str) -> str:
@@ -194,16 +210,28 @@ def compute_style(text: str, sent_at: datetime) -> dict[str, float]:
     # Sign-off: scanning back over the last lines, a closing line followed only by
     # signature lines ("Best regards," / "Dr. Maya Cohen" / "Ops Manager" / an email
     # or phone), or a dash signature at the end.
+    # A closing needs some body before it, and only a few signature lines after it.
     signoff_at = None  # index into tail_lines where the sign-off block starts
-    for i in range(len(tail_lines) - 1, max(-1, len(tail_lines) - 1 - _SIG_SCAN_LINES), -1):
-        if _is_signoff_line(tail_lines[i], last=i == len(tail_lines) - 1):
-            signoff_at = i
+    last_i = len(tail_lines) - 1
+    for i in range(last_i, max(-1, last_i - 1 - _SIG_LINES_STRONG), -1):
+        kind = _signoff_kind(tail_lines[i], last=i == last_i)
+        if kind:
+            limit = _SIG_LINES_WEAK if kind == "weak" else _SIG_LINES_STRONG
+            if last_i - i <= limit and i >= 1:
+                signoff_at = i
             break
         if not _is_sig_line(tail_lines[i]):
             break
-    dash_sig = bool(tail_lines) and bool(_DASH_SIG_RE.search(tail_lines[-1]))
-    if dash_sig and _DASH_SIG_RE.fullmatch(tail_lines[-1].strip()) and len(tail_lines) > 1:
-        dash_sig = not _BULLET_RE.match(tail_lines[-2])  # "-Milk" after a bullet is a list item
+    dash_line = False  # the whole last line is the dash signature
+    dash_sig = False
+    if tail_lines:
+        last = tail_lines[-1].strip()
+        if _DASH_LINE_RE.match(last):
+            prev = tail_lines[-2].strip() if len(tail_lines) > 1 else ""
+            # "- Milk" under a bullet or under a "Shopping list:" header is a list item
+            dash_line = dash_sig = not (_BULLET_RE.match(prev) or prev.endswith((":", "\u061B")))
+        else:
+            dash_sig = bool(_DASH_SIG_RE.search(last))  # "... folder. -d"
     has_signoff = signoff_at is not None or dash_sig
 
     # Text for sentence statistics: without greeting line and sign-off block.
@@ -211,6 +239,8 @@ def compute_style(text: str, sent_at: datetime) -> dict[str, float]:
     if whole:
         if signoff_at is not None:
             sent_lines = sent_lines[:signoff_at]
+        elif dash_line:
+            sent_lines = sent_lines[:-1]
         elif dash_sig:
             sent_lines = [*sent_lines[:-1], _DASH_SIG_RE.sub("", sent_lines[-1])]
     if has_greeting and len(sent_lines) > 1:

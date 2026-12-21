@@ -62,15 +62,22 @@ export function describeSignal(s: StyleSignal): string {
   }
   if (f in g.langs) return g.lang(more, g.langs[f], v, m);
   if (f in g.rates) return g.rate(more, g.rates[f], v, m);
-  return g.other(styHe.features[f] ?? f, v, m);
+  return g.other(styHe.features[f] ?? styHe.otherFeature, v, m);
 }
 
-/** Style signals (no distress entry), strongest first. */
+/** Style signals (no distress entry), strongest first; any without a z go last. */
 export function topSignals(signals: StyleSignal[], n = 3): StyleSignal[] {
+  const az = (s: StyleSignal) => (s.z === undefined ? -1 : Math.abs(s.z));
   return signals
-    .filter((s) => s.feature !== "distress" && s.z !== undefined)
-    .sort((a, b) => Math.abs(b.z ?? 0) - Math.abs(a.z ?? 0))
+    .filter((s) => s.feature !== "distress")
+    .sort((a, b) => az(b) - az(a))
     .slice(0, n);
+}
+
+/** Spread as the operator reads it: one decimal for whole-number features, so ±0.3 isn't ±0. */
+export function spreadText(feature: string, std: number): string {
+  if (WHOLE.has(feature)) return round(std);
+  return valueText(feature, std);
 }
 
 /** signals_json from a `style` trigger; tolerant of bad input. */

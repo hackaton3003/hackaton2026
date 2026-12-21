@@ -267,6 +267,35 @@ def test_formal_signature_blocks():
     assert out["avg_sentence_len"] == 5.0
 
 
+def test_weak_closing_does_not_swallow_short_messages():
+    out = style("תודה\nאני לא בטוח\nתתקשר אליי\nדחוף")
+    assert out["has_signoff"] == 0.0 and out["avg_sentence_len"] > 0
+    assert style("ok.\nThanks\nhere is the list\nmore\nstuff")["has_signoff"] == 0.0
+    assert style("done.\nthanks\nDan\n050-1234567")["has_signoff"] == 1.0  # weak + 2 sig lines
+    assert style("Thanks!")["has_signoff"] == 0.0  # a closing needs a body before it
+
+
+def test_phone_lines_need_label_or_nine_digits():
+    assert style("done.\nBest regards,\nMaya\nTotal: 1500.00")["has_signoff"] == 0.0
+    assert style("done.\nBest regards,\nMaya\n10.30 - 12.00")["has_signoff"] == 0.0
+    assert style("done.\nBest regards,\nMaya\ntel: 03-555")["has_signoff"] == 1.0
+    assert style("done.\nBest regards,\nMaya\n+972 50 123 4567")["has_signoff"] == 1.0
+
+
+def test_dash_name_with_one_space():
+    assert style("on my way\n- Dan")["has_signoff"] == 1.0
+    assert style("on my way\n- Maya Cohen")["has_signoff"] == 1.0
+    assert style("on my way\n- Dan")["avg_sentence_len"] == 3.0
+    assert style("Shopping list:\n- Milk")["has_signoff"] == 0.0
+    assert style("to buy\n- milk\n- eggs")["has_signoff"] == 0.0
+    assert style("We moved it from 10 - noon")["has_signoff"] == 0.0
+
+
+def test_abbreviations_are_an_explicit_list():
+    assert style("ok.\nThanks, got it.")["has_signoff"] == 0.0
+    assert style("done.\nRegards,\nAbc. Def")["has_signoff"] == 0.0
+
+
 def test_bidi_controls_ignored():
     rle = "\u202b" + NOA.replace("\n", "\n\u202b") + "\u202c"
     out = style(rle)

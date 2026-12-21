@@ -8,9 +8,11 @@
 //!   inside a fenced code block whose fence is longer than any backtick run inside it.
 //! - Operator text is Markdown-escaped. File names are sanitized.
 //! - `.obsidian/community-plugins.json` is `[]`; `.obsidian/plugins/` is never created.
-//! - The vault is built in a fresh generation dir and swapped in atomically: `$DATA/vault`
-//!   is a symlink to `.vault-gen-<n>`, replaced with one rename(2). Errors are logged by the
-//!   caller and never block ingest (VAULT-4).
+//! - `$DATA/vault` is a stable real directory (the operator's, created by bootstrap; `$DATA`
+//!   itself isn't writable by the app). Notes are built in `$DATA/vault/.staging-<n>/`, then
+//!   each top-level entry (Index.md, People/, Areas/, Flags/) is renamed into place and the
+//!   old one removed. `.obsidian/` stays in place. Errors are logged by the caller and never
+//!   block ingest (VAULT-4).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -388,7 +390,6 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
         let _ = writeln!(idx, "- [[Areas/{}]]", a.file);
     }
     files.insert(PathBuf::from("Index.md"), idx);
-    files.insert(PathBuf::from(".obsidian/community-plugins.json"), "[]".into());
     Ok((files, stats))
 }
 
@@ -416,12 +417,14 @@ impl std::fmt::Display for VaultError {
     }
 }
 
-const GEN_PREFIX: &str = ".vault-gen-";
-/// Generations kept on disk: the live one and the one before it.
-const KEEP_GENERATIONS: usize = 2;
-/// Owner rw, group r, nothing for others: the vault is never world-writable (or readable).
+/// Owner rw, group r, nothing for others: what we write is never world-writable (or readable).
 const DIR_MODE: u32 = 0o750;
 const FILE_MODE: u32 = 0o640;
+const STAGING_PREFIX: &str = ".staging-";
+const OLD_PREFIX: &str = ".old-";
+/// The top-level entries the app owns inside the vault. Anything else (e.g. the operator's
+/// own notes, `.obsidian/` settings) is left alone.
+const ENTRIES: [&str; 4] = ["Index.md", "People", "Areas", "Flags"];
 
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -437,117 +440,100 @@ fn stamp() -> String {
     format!("{}-{}", std::process::id(), Local::now().timestamp_nanos_opt().unwrap_or(0))
 }
 
-/// Write `files` into a new generation dir next to `target`, then point `target` at it.
+fn is_real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn remove_any(p: &Path) {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_dir() => {
+            let _ = fs::remove_dir_all(p);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(p);
+        }
+        Err(_) => {}
+    }
+}
+
+/// VAULT-3: `.obsidian/community-plugins.json` = `[]`, written atomically in place. The rest of
+/// `.obsidian/` (the operator's workspace and graph settings) is kept; `plugins/` is never created.
+fn ensure_obsidian(target: &Path) -> std::io::Result<()> {
+    let dir = target.join(".obsidian");
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => return Err(std::io::Error::other(".obsidian is not a directory")),
+        Err(_) => mkdir(&dir)?,
+    }
+    let tmp = dir.join(format!(".community-plugins.json.{}", stamp()));
+    fs::write(&tmp, "[]")?;
+    set_mode(&tmp, FILE_MODE)?;
+    fs::rename(&tmp, dir.join("community-plugins.json")).inspect_err(|_| remove_any(&tmp))
+}
+
+/// Write `files` (paths relative to the vault) into `target`, which must be an existing
+/// real directory: build in a staging dir inside it, then move each top-level entry in.
 fn write_and_swap(files: &BTreeMap<PathBuf, String>, target: &Path) -> std::io::Result<()> {
-    let parent = target.parent().ok_or_else(|| std::io::Error::other("vault path has no parent"))?;
-    let base = target.file_name().ok_or_else(|| std::io::Error::other("vault path has no name"))?.to_string_lossy().to_string();
-    fs::create_dir_all(parent)?;
-    let gen_name = format!("{GEN_PREFIX}{}", stamp());
-    let gen = parent.join(&gen_name);
-    let link_tmp = parent.join(format!(".{base}-link-{}", stamp()));
-    let result = (|| -> std::io::Result<()> {
-        mkdir(&gen)?;
-        for (rel, content) in files {
-            let path = gen.join(rel);
-            // Every relative path is ours (fixed folders + sanitized names): no `..`, no root.
-            debug_assert!(rel.components().all(|c| matches!(c, std::path::Component::Normal(_))));
-            let mut dir = gen.clone();
-            for comp in rel.parent().into_iter().flat_map(|p| p.components()) {
-                dir.push(comp);
-                if !dir.exists() {
-                    mkdir(&dir)?;
-                }
+    if !is_real_dir(target) {
+        return Err(std::io::Error::other(format!("vault dir {} is missing or not a directory", target.display())));
+    }
+    // Leftovers from a crash.
+    if let Ok(rd) = fs::read_dir(target) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(STAGING_PREFIX) || n.starts_with(OLD_PREFIX) {
+                remove_any(&e.path());
             }
+        }
+    }
+    let st = stamp();
+    let staging = target.join(format!("{STAGING_PREFIX}{st}"));
+    let old = target.join(format!("{OLD_PREFIX}{st}"));
+    let built = (|| -> std::io::Result<()> {
+        mkdir(&staging)?;
+        for name in ENTRIES.iter().filter(|n| !n.ends_with(".md")) {
+            mkdir(&staging.join(name))?;
+        }
+        for (rel, content) in files {
+            // Every relative path is ours: a fixed top-level entry plus a sanitized name.
+            let top = rel.components().next().and_then(|c| c.as_os_str().to_str()).unwrap_or("");
+            if !ENTRIES.contains(&top) || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return Err(std::io::Error::other(format!("unexpected vault path {}", rel.display())));
+            }
+            let path = staging.join(rel);
             fs::write(&path, content)?;
             set_mode(&path, FILE_MODE)?;
         }
-        carry_obsidian_settings(target, &gen);
-        std::os::unix::fs::symlink(&gen_name, &link_tmp)?;
-        let meta = fs::symlink_metadata(target);
-        if meta.as_ref().is_ok_and(|m| m.is_dir()) {
-            // A real directory from an older layout: move it aside once (not atomic, one time only).
-            let old = parent.join(format!(".{base}-old-{}", stamp()));
-            fs::rename(target, &old)?;
-            fs::rename(&link_tmp, target)?;
-            let _ = fs::remove_dir_all(&old);
-        } else {
-            fs::rename(&link_tmp, target)?; // atomic replace of the symlink
-        }
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&link_tmp);
-        let _ = fs::remove_dir_all(&gen);
-        return result;
+    if let Err(e) = built {
+        remove_any(&staging);
+        return Err(e);
     }
-    // Keep the generation the link points to now (ours, unless a racing writer swapped since).
-    let current = fs::read_link(target).ok().map(|p| p.to_string_lossy().to_string());
-    prune_generations(parent, &gen_name, current.as_deref());
-    Ok(())
-}
-
-/// Carry the operator's Obsidian settings (workspace, graph, appearance) into the new
-/// generation, so a rebuild doesn't reset them. Regular files only (no symlinks), never
-/// `plugins/` or `community-plugins.json` (VAULT-3), at most 2 levels deep, best effort.
-fn carry_obsidian_settings(target: &Path, gen: &Path) {
-    fn copy_dir(src: &Path, dst: &Path, depth: usize) {
-        let Ok(rd) = fs::read_dir(src) else { return };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if name_s == "plugins" || name_s == "community-plugins.json" {
+    let swapped = (|| -> std::io::Result<()> {
+        mkdir(&old)?;
+        for name in ENTRIES {
+            let new = staging.join(name);
+            let dst = target.join(name);
+            if !new.exists() {
                 continue;
             }
-            let Ok(ft) = entry.file_type() else { continue }; // lstat: symlinks are not followed
-            let to = dst.join(&name);
-            if ft.is_file() {
-                if !to.exists() && fs::copy(entry.path(), &to).is_ok() {
-                    let _ = set_mode(&to, FILE_MODE);
+            if name.ends_with(".md") {
+                fs::rename(&new, &dst)?; // atomic replace of a file
+            } else {
+                if fs::symlink_metadata(&dst).is_ok() {
+                    fs::rename(&dst, old.join(name))?; // move the old dir (or a planted link) aside
                 }
-            } else if ft.is_dir() && depth > 0 && (to.exists() || mkdir(&to).is_ok()) {
-                copy_dir(&entry.path(), &to, depth - 1);
+                fs::rename(&new, &dst)?;
             }
         }
-    }
-    let Ok(meta) = fs::symlink_metadata(target) else { return };
-    let old = if meta.file_type().is_symlink() {
-        match fs::read_link(target) {
-            Ok(l) if l.components().count() == 1 => target.with_file_name(l), // our own `.vault-gen-*`
-            _ => return,
-        }
-    } else if meta.is_dir() {
-        target.to_path_buf()
-    } else {
-        return;
-    };
-    let src = old.join(".obsidian");
-    let dst = gen.join(".obsidian");
-    if fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) && (dst.exists() || mkdir(&dst).is_ok()) {
-        copy_dir(&src, &dst, 2);
-    }
+        ensure_obsidian(target)
+    })();
+    remove_any(&staging);
+    remove_any(&old);
+    swapped
 }
 
-/// Keep the newest `KEEP_GENERATIONS` generation dirs (the live one always), remove the rest,
-/// including leftovers from a crash. Generation names sort by creation time.
-fn prune_generations(parent: &Path, live: &str, current: Option<&str>) {
-    let Ok(rd) = fs::read_dir(parent) else { return };
-    let mut gens: Vec<(std::time::SystemTime, String)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let meta = e.metadata().ok()?;
-            (name.starts_with(GEN_PREFIX) && meta.is_dir() && name != live && Some(name.as_str()) != current).then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), name))
-        })
-        .collect();
-    gens.sort();
-    let keep_old = KEEP_GENERATIONS.saturating_sub(1);
-    let drop_n = gens.len().saturating_sub(keep_old);
-    for (_, name) in gens.into_iter().take(drop_n) {
-        let _ = fs::remove_dir_all(parent.join(name));
-    }
-}
-
-/// Build the vault into `target` (e.g. `$DATA/vault`). Returns what was written.
 /// One rebuild at a time: render, write and swap happen under this lock, so a manual
 /// rebuild can't swap in older data after an ingest rebuild, or prune a dir being written.
 static VAULT_LOCK: Mutex<()> = Mutex::new(());

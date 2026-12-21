@@ -65,9 +65,16 @@ fn setup() -> Connection {
     c
 }
 
-fn build(c: &Connection) -> (tempfile::TempDir, PathBuf) {
+/// A $DATA-like temp dir with an existing vault dir (bootstrap creates $DATA/vault).
+fn vault_dir() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let v = d.path().join("vault");
+    fs::create_dir(&v).unwrap();
+    (d, v)
+}
+
+fn build(c: &Connection) -> (tempfile::TempDir, PathBuf) {
+    let (d, v) = vault_dir();
     rebuild_into(c, &v).unwrap();
     (d, v)
 }
@@ -169,50 +176,6 @@ fn area_level_uses_window_and_profile_fallback() {
 }
 
 #[test]
-fn rebuild_is_idempotent_and_swaps() {
-    let c = setup();
-    let d = tempfile::tempdir().unwrap();
-    let v = d.path().join("vault");
-    rebuild_into(&c, &v).unwrap();
-    fs::write(v.join("People/stale.md"), "old").unwrap();
-    let first = all_files(&v);
-    rebuild_into(&c, &v).unwrap();
-    assert!(!v.join("People/stale.md").exists(), "old tree replaced");
-    let second = all_files(&v);
-    let strip = |f: Vec<(PathBuf, String)>| f.into_iter().map(|(p, s)| (p, s.lines().filter(|l| !l.starts_with("updated:") && !l.starts_with("עודכן:")).collect::<Vec<_>>().join("\n"))).filter(|(p, _)| !p.ends_with("stale.md")).collect::<Vec<_>>();
-    assert_eq!(strip(first), strip(second));
-    assert!(fs::symlink_metadata(&v).unwrap().file_type().is_symlink(), "vault is a symlink to a generation");
-    let gens = |dir: &Path| {
-        let mut g: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n != "vault").collect();
-        g.sort();
-        g
-    };
-    assert_eq!(gens(d.path()).len(), 2, "live + previous generation kept");
-    for _ in 0..3 {
-        rebuild_into(&c, &v).unwrap();
-    }
-    let g = gens(d.path());
-    assert_eq!(g.len(), 2, "{g:?}");
-    assert!(g.iter().all(|n| n.starts_with(GEN_PREFIX)), "no temp links left: {g:?}");
-    let live = fs::read_link(&v).unwrap().to_string_lossy().to_string();
-    assert!(g.contains(&live));
-}
-
-#[test]
-fn failing_write_does_not_panic_or_block() {
-    let c = setup();
-    let d = tempfile::tempdir().unwrap();
-    let blocker = d.path().join("file");
-    fs::write(&blocker, "x").unwrap();
-    let target = blocker.join("vault"); // parent is a file
-    assert!(rebuild_into(&c, &target).is_err());
-    // broken db: missing tables
-    let empty = Connection::open_in_memory().unwrap();
-    assert!(rebuild_into(&empty, &d.path().join("v2")).is_err());
-    assert!(!d.path().join("v2").exists());
-}
-
-#[test]
 fn code_block_cannot_be_closed_by_content() {
     let b = code_block("a\n````\n[[x]]");
     assert!(b.starts_with("`````text\n"));
@@ -232,42 +195,9 @@ fn duplicate_names_get_unique_files() {
 }
 
 #[test]
-fn replaces_an_old_real_directory_once() {
-    let c = setup();
-    let d = tempfile::tempdir().unwrap();
-    let v = d.path().join("vault");
-    fs::create_dir_all(v.join("People")).unwrap();
-    fs::write(v.join("People/old.md"), "x").unwrap();
-    rebuild_into(&c, &v).unwrap();
-    assert!(fs::symlink_metadata(&v).unwrap().file_type().is_symlink());
-    assert!(!v.join("People/old.md").exists());
-    assert!(v.join("Index.md").exists());
-}
-
-#[test]
 fn rebuild_uses_data_dir_and_returns_string_error() {
     let c = rusqlite::Connection::open_in_memory().unwrap();
     assert!(rebuild(&c).is_err()); // no tables: an error string, no panic
-}
-
-#[test]
-fn nothing_world_writable() {
-    use std::os::unix::fs::PermissionsExt;
-    let c = setup();
-    let (_d, v) = build(&c);
-    let root = fs::canonicalize(&v).unwrap();
-    let mut stack = vec![root.clone()];
-    let mut seen = 0;
-    while let Some(p) = stack.pop() {
-        let mode = fs::metadata(&p).unwrap().permissions().mode();
-        assert_eq!(mode & 0o002, 0, "{p:?} is world-writable ({mode:o})");
-        assert_eq!(mode & 0o007, 0, "{p:?} is open to others ({mode:o})");
-        seen += 1;
-        if p.is_dir() {
-            stack.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
-        }
-    }
-    assert!(seen > 5);
 }
 
 #[test]
@@ -305,20 +235,105 @@ fn same_minute_flags_get_separate_notes() {
     assert_eq!(fs::read_dir(v.join("Flags")).unwrap().count(), 1 + 3 + 2);
 }
 
+
 #[test]
-fn obsidian_settings_carried_but_never_plugins() {
+fn rebuild_is_idempotent_and_replaces_entries() {
     let c = setup();
-    let d = tempfile::tempdir().unwrap();
-    let v = d.path().join("vault");
+    let (_d, v) = vault_dir();
+    fs::write(v.join("My own note.md"), "operator").unwrap(); // not ours: left alone
     rebuild_into(&c, &v).unwrap();
+    fs::write(v.join("People/stale.md"), "old").unwrap();
+    let first = all_files(&v);
+    rebuild_into(&c, &v).unwrap();
+    assert!(!v.join("People/stale.md").exists(), "old People/ replaced");
+    assert_eq!(fs::read_to_string(v.join("My own note.md")).unwrap(), "operator");
+    let second = all_files(&v);
+    let strip = |f: Vec<(PathBuf, String)>| {
+        f.into_iter()
+            .filter(|(p, _)| !p.ends_with("stale.md"))
+            .map(|(p, s)| (p, s.lines().filter(|l| !l.starts_with("updated:") && !l.starts_with("עודכן:")).collect::<Vec<_>>().join("\n")))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strip(first), strip(second));
+    let mut top: Vec<String> = fs::read_dir(&v).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    top.sort();
+    assert_eq!(top, vec![".obsidian", "Areas", "Flags", "Index.md", "My own note.md", "People"], "no staging/old leftovers");
+    assert!(fs::symlink_metadata(&v).unwrap().file_type().is_dir(), "stable real directory");
+}
+
+#[test]
+fn works_when_parent_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = setup();
+    let (d, v) = vault_dir();
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o555)).unwrap(); // like $DATA on the demo PC
+    let r1 = rebuild_into(&c, &v);
+    let r2 = rebuild_into(&c, &v);
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    r1.unwrap();
+    r2.unwrap();
+    assert!(v.join("Index.md").exists());
+}
+
+#[test]
+fn nothing_we_write_is_world_accessible() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = setup();
+    let (_d, v) = build(&c);
+    let mut stack: Vec<PathBuf> = fs::read_dir(&v).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut seen = 0;
+    while let Some(p) = stack.pop() {
+        let mode = fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o007, 0, "{p:?} is open to others ({mode:o})");
+        seen += 1;
+        if p.is_dir() {
+            stack.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+    assert!(seen > 5);
+}
+
+#[test]
+fn obsidian_settings_kept_and_plugins_disabled() {
+    let c = setup();
+    let (_d, v) = build(&c);
     fs::write(v.join(".obsidian/workspace.json"), "{\"w\":1}").unwrap();
     fs::write(v.join(".obsidian/community-plugins.json"), "[\"evil\"]").unwrap();
-    fs::create_dir_all(v.join(".obsidian/plugins/evil")).unwrap();
-    fs::write(v.join(".obsidian/plugins/evil/main.js"), "x").unwrap();
-    std::os::unix::fs::symlink("/etc/passwd", v.join(".obsidian/link.json")).unwrap();
     rebuild_into(&c, &v).unwrap();
     assert_eq!(fs::read_to_string(v.join(".obsidian/workspace.json")).unwrap(), "{\"w\":1}");
     assert_eq!(fs::read_to_string(v.join(".obsidian/community-plugins.json")).unwrap(), "[]");
-    assert!(!v.join(".obsidian/plugins").exists());
-    assert!(fs::symlink_metadata(v.join(".obsidian/link.json")).is_err(), "symlinks are not carried");
+    assert!(!v.join(".obsidian/plugins").exists(), "never created");
+}
+
+#[test]
+fn planted_symlinks_are_replaced_not_followed() {
+    let c = setup();
+    let (d, v) = vault_dir();
+    let outside = d.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, v.join("People")).unwrap();
+    std::os::unix::fs::symlink(outside.join("x.md"), v.join("Index.md")).unwrap();
+    rebuild_into(&c, &v).unwrap();
+    assert!(fs::symlink_metadata(v.join("People")).unwrap().file_type().is_dir());
+    assert!(fs::symlink_metadata(v.join("Index.md")).unwrap().file_type().is_file());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "nothing written outside the vault");
+    // a symlinked .obsidian is refused rather than written through
+    let (_d2, v2) = vault_dir();
+    std::os::unix::fs::symlink(&outside, v2.join(".obsidian")).unwrap();
+    assert!(rebuild_into(&c, &v2).is_err());
+    assert!(!outside.join("community-plugins.json").exists());
+}
+
+#[test]
+fn failing_write_does_not_panic_or_block() {
+    let c = setup();
+    let d = tempfile::tempdir().unwrap();
+    assert!(rebuild_into(&c, &d.path().join("missing")).is_err(), "vault dir must exist");
+    let blocker = d.path().join("file");
+    fs::write(&blocker, "x").unwrap();
+    assert!(rebuild_into(&c, &blocker).is_err(), "not a directory");
+    let empty = Connection::open_in_memory().unwrap(); // missing tables
+    let (_d2, v2) = vault_dir();
+    assert!(rebuild_into(&empty, &v2).is_err());
+    assert_eq!(fs::read_dir(&v2).unwrap().count(), 0, "nothing half-written");
 }

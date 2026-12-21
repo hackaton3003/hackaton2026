@@ -15,6 +15,7 @@ export const styHe = {
   colStd: "טווח רגיל (±)",
   recentFlags: "דגלים אחרונים",
   noFlags: "אין דגלים",
+  otherFeature: "מאפיין אחר",
   loadError: "לא ניתן לטעון את נתוני דפוס הכתיבה",
   ofMails: (pct: string) => `${pct} מהמיילים`,
   features: {

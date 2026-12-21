@@ -7,19 +7,22 @@ import { EmptyState, ErrorState, LoadingState } from "@/components/ui/states";
 import { useAsync } from "@/hooks/useAsync";
 import { formatDateTime } from "@/lib/utils";
 import { styApi } from "./api";
-import { BOOL_FEATURES, describeSignal, topSignals, valueText } from "./signals";
+import { BOOL_FEATURES, describeSignal, spreadText, topSignals, valueText } from "./signals";
 import { styHe } from "./strings.he";
 import { useIngestTick } from "./useIngestTick";
 
 function rangeText(feature: string, std: number): string {
   if (BOOL_FEATURES.has(feature)) return "—";
   if (feature === "send_hour") return `±${Math.round(std * 10) / 10} ${styHe.hoursShort}`;
-  return `±${valueText(feature, std)}`;
+  return `±${spreadText(feature, std)}`;
 }
 
 export function PersonStylePanel({ email }: { email: string }) {
   const tick = useIngestTick();
-  const { data, error, loading, reload } = useAsync(() => styApi.getPersonStyle(email), [email, tick]);
+  const res = useAsync(() => styApi.getPersonStyle(email), [email, tick]);
+  const { error, loading, reload } = res;
+  // After switching person, never show the previous person's baseline while the new one loads.
+  const data = res.data?.email === email ? res.data : undefined;
 
   return (
     <Card>
@@ -28,10 +31,10 @@ export function PersonStylePanel({ email }: { email: string }) {
       </CardHeader>
       <CardContent className="space-y-3">
         {loading && !data && <LoadingState label={styHe.loading} />}
-        {error && (
+        {error && !loading && (
           <div className="space-y-2">
             <ErrorState message={styHe.loadError} />
-            <Button variant="outline" size="sm" onClick={() => void reload()}>
+            <Button variant="outline" size="sm" disabled={loading} onClick={() => void reload()}>
               {styHe.retry}
             </Button>
           </div>
@@ -59,7 +62,7 @@ export function PersonStylePanel({ email }: { email: string }) {
               <tbody>
                 {data.features.map((f) => (
                   <tr key={f.feature} className="border-b border-border/50">
-                    <td className="py-1">{styHe.features[f.feature] ?? f.feature}</td>
+                    <td className="py-1">{styHe.features[f.feature] ?? styHe.otherFeature}</td>
                     <td className="py-1 text-start tabular-nums">
                       <bdi>{valueText(f.feature, f.mean)}</bdi>
                     </td>

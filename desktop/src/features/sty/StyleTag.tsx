@@ -36,7 +36,8 @@ function StyleTagFetched({ mailId, compact }: { mailId: string; compact: boolean
 function StyleTagView({ signals, compact }: { signals: StyleSignal[]; compact: boolean }) {
   const all = topSignals(signals, 99);
   const lines = all.map(describeSignal);
-  const shown = lines.slice(0, compact ? 1 : 3);
+  // Full view lists every signal (STY-4: all reachable without hovering); compact shows one.
+  const shown = compact ? lines.slice(0, 1) : lines;
   const badge = (
     <Badge variant="style" title={lines.join("\n") || undefined}>
       <PenLine className="size-3" aria-hidden />
@@ -51,7 +52,6 @@ function StyleTagView({ signals, compact }: { signals: StyleSignal[]; compact: b
       {shown.length > 0 && (
         <span className="text-sm text-muted-foreground">
           {shown.join(" · ")}
-          {lines.length > shown.length && ` · ${styHe.moreSignals(lines.length - shown.length)}`}
         </span>
       )}
     </span>
