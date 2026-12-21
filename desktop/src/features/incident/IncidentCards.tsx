@@ -1,7 +1,9 @@
 // Track C: incident cards at the top of the Important view (INC-2). Several people reported danger in
 // the same area within a few hours: one card with who, when, how bad, and what each of them wrote.
 // The grouping is done by the app (src-tauri/src/incident), never by the model (INC-3).
-import { CheckCircle2, Siren } from "lucide-react";
+import { CheckCircle2, ShieldAlert, Siren } from "lucide-react";
+import { useId } from "react";
+import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ErrorState } from "@/components/ui/states";
 import { PersonLabel } from "@/components/PersonLabel";
@@ -15,16 +17,26 @@ import type { Incident } from "./types";
 /** `onOpenMail`: the Important screen can open a member mail in its detail pane. */
 export function IncidentCards({ onOpenMail }: { onOpenMail?: (gmailId: string) => void }) {
   const { dataVersion } = useAppStatus();
-  const { data, error } = useAsync(() => incidentApi.listIncidents(), [dataVersion]);
-  if (error) return <ErrorState className="m-3" message={`${incidentHe.loadFailed}: ${error}`} />;
+  const { data, error, reload } = useAsync(() => incidentApi.listIncidents(), [dataVersion]);
+  if (error) {
+    return (
+      <div className="m-3 flex flex-col items-start gap-2">
+        <ErrorState className="self-stretch" message={`${incidentHe.loadFailed}: ${error}`} />
+        <Button size="sm" variant="outline" onClick={() => void reload()}>{incidentHe.retry}</Button>
+      </div>
+    );
+  }
   if (!data?.length) return null;
   return (
-    <section aria-label={incidentHe.title} className="flex flex-col gap-3 border-b border-border p-3">
-      <h2 className="flex items-center gap-2 text-sm font-bold">
-        <Siren className="size-4 text-threat" aria-hidden />
-        {incidentHe.title}
-        <span className="text-xs font-normal text-muted-foreground">{incidentHe.explain}</span>
-      </h2>
+    // capped, so a few incidents never push the Important list out of reach; it scrolls inside
+    <section aria-label={incidentHe.title} className="flex max-h-[45vh] flex-col gap-3 overflow-y-auto border-b border-border p-3">
+      <div className="flex flex-col gap-0.5">
+        <h2 className="flex items-center gap-2 text-sm font-bold">
+          <Siren className="size-4 text-threat" aria-hidden />
+          {incidentHe.title}
+        </h2>
+        <p className="text-xs text-muted-foreground">{incidentHe.explain}</p>
+      </div>
       {data.map((inc) => (
         <IncidentCard key={inc.id} incident={inc} onOpenMail={onOpenMail} />
       ))}
@@ -33,16 +45,20 @@ export function IncidentCards({ onOpenMail }: { onOpenMail?: (gmailId: string) =
 }
 
 function IncidentCard({ incident: inc, onOpenMail }: { incident: Incident; onOpenMail?: (id: string) => void }) {
+  const titleId = useId();
   return (
     <article
-      aria-label={incidentHe.incident(inc.area_name)}
+      aria-labelledby={titleId}
       className={cn(
         "flex flex-col gap-2 rounded-md border border-s-4 p-3",
-        inc.all_handled ? "border-border border-s-ok bg-muted/40 opacity-80" : "border-threat/40 border-s-threat bg-threat/5",
+        inc.all_handled ? "border-border border-s-ok bg-muted/40" : "border-threat/40 border-s-threat bg-threat/5",
       )}
     >
       <header className="flex flex-wrap items-center gap-2">
-        <h3 dir="auto" className="font-semibold">{incidentHe.incident(inc.area_name)}</h3>
+        {/* the area name is the operator's own text, in any script: isolated from the Hebrew around it */}
+        <h3 id={titleId} className="font-semibold">
+          {incidentHe.incidentIn} <bdi>{inc.area_name}</bdi>
+        </h3>
         <Badge variant="threat">{incidentHe.maxThreat(inc.max_threat)}</Badge>
         <Badge variant="outline">{incidentHe.people(inc.person_count)}</Badge>
         {inc.all_handled && (
@@ -68,19 +84,24 @@ function IncidentCard({ incident: inc, onOpenMail }: { incident: Incident; onOpe
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <PersonLabel name={m.person_name} email={m.person_email} className="min-w-0 truncate font-semibold" />
               <bdi className="text-xs tabular-nums text-muted-foreground">{formatDateTime(m.sent_at)}</bdi>
-              <Badge variant="threat">{m.threat}</Badge>
+              <Badge variant="threat">
+                <ShieldAlert className="size-3" aria-hidden />
+                <span className="sr-only">{incidentHe.threat} </span>
+                <bdi>{m.threat}</bdi>
+              </Badge>
               {m.handled && <Badge variant="ok">{incidentHe.handled}</Badge>}
               {onOpenMail && (
                 <button
                   type="button"
-                  className="ms-auto cursor-pointer text-xs text-primary underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                  aria-label={`${incidentHe.open}: ${m.person_name ?? m.person_email}`}
+                  className="ms-auto cursor-pointer rounded px-1 py-1 text-sm text-primary underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
                   onClick={() => onOpenMail(m.gmail_id)}
                 >
                   {incidentHe.open}
                 </button>
               )}
             </div>
-            <p dir="auto" className="text-sm text-muted-foreground">
+            <p dir="auto" title={m.summary_he?.trim() || undefined} className="line-clamp-3 text-sm text-muted-foreground">
               {m.summary_he?.trim() || incidentHe.noSummary}
             </p>
           </li>
