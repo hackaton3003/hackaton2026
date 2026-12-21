@@ -37,12 +37,21 @@ finish() {  # finish ok <sha> | finish bad <reason>
   if [[ $1 == ok ]]; then echo "RESULT ok $2"; exit 0; fi
   echo "RESULT bad $2"; exit 1
 }
-trap 'finish bad cancelled' TERM INT
+# A cancel after growisofs finished must not throw a written disc away: keep the ISO, so the same plan
+# can be verified again (reinsert_disc). Before that, it is a plain cancel.
+on_term() {
+  if [[ -n $WORK && -f $WORK/burned ]]; then KEEP_WORK=1; finish bad reinsert_disc; fi
+  finish bad cancelled
+}
+trap on_term TERM INT
 
 # Turn "12.3% done" (xorriso) and "( 12.3%)" (growisofs) into "PROGRESS <phase> 12"; other lines to stderr.
+# GNU tr block-buffers into a pipe: stdbuf -oL makes each line arrive at once, or the bar would freeze.
+LINEBUF=()
+command -v stdbuf >/dev/null 2>&1 && LINEBUF=(stdbuf -oL)
 progress() {
   local phase=$1 last=-1 line p
-  tr '\r' '\n' | while IFS= read -r line; do
+  "${LINEBUF[@]}" tr '\r' '\n' | while IFS= read -r line; do
     if [[ $line =~ \(\ *([0-9]+)(\.[0-9]+)?%\) || $line =~ ([0-9]+)(\.[0-9]+)?%\ done ]]; then
       p=${BASH_REMATCH[1]}
       if (( p != last && p <= 100 )); then echo "PROGRESS $phase $p"; last=$p; fi

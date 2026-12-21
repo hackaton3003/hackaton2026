@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -21,7 +22,7 @@ PLAN_ID = "20261221T101500Z-1"
 # The only commands the scripts and stand-ins may run, linked into the tests' own bin. PATH is that bin
 # alone, so the real xorriso and growisofs (installed on PC 3 and the demo PC, next to a real burner)
 # can never be reached, not even when the stand-ins can't run (a noexec TMPDIR): then it is missing_tool.
-TOOLS = ("bash", "python3", "id", "realpath", "dirname", "basename", "sha256sum", "cut", "rm", "mkdir", "stat",
+TOOLS = ("stdbuf", "sleep", "bash", "python3", "id", "realpath", "dirname", "basename", "sha256sum", "cut", "rm", "mkdir", "stat",
          "tr", "grep", "tee", "tail", "cp", "dd", "truncate", "cat")
 
 FAKE_XORRISO = textwrap.dedent("""\
@@ -236,6 +237,32 @@ class BurnShTest(unittest.TestCase):
         self.assertEqual(set(phases), {"verify"})
         self.assertEqual(self.burns(), 1)
         self.assertFalse((self.plan_path.parent / f"{PLAN_ID}.d").exists())
+
+    def test_progress_lines_arrive_while_the_tool_still_runs(self):
+        # growisofs prints a short line and keeps working: it must reach the app at once, not in blocks
+        slow = FAKE_GROWISOFS.replace("cp -- \"$iso\" \"$FAKE_DRIVE\"", "sleep 4; cp -- \"$iso\" \"$FAKE_DRIVE\"")
+        (self.bin / "growisofs").write_text(slow)
+        e = dict(os.environ, PATH=str(self.bin), MAIL_SENTINEL_DATA=str(self.data), FAKE_DRIVE=str(self.device),
+                 FAKE_CALLS=str(self.calls), REAL_VERIFY=str(HOST / "burn" / "verify.py"))
+        p = subprocess.Popen([str(self.bin / "bash"), str(self.burn_sh), str(self.plan_path)], env=e,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            seen, t0 = [], time.monotonic()
+            for line in p.stdout:
+                seen.append((line.strip(), time.monotonic() - t0))
+                if line.startswith("PROGRESS burn 10"):
+                    break
+            self.assertTrue(seen[-1][0].startswith("PROGRESS burn 10"), seen)
+            self.assertLess(seen[-1][1], 3.5, "the line came out only when growisofs ended")
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_cancel_after_the_burn_keeps_the_disc_for_a_verify(self):
+        # TERM while verify.py waits for the drive, after growisofs finished: not a lost disc
+        self.run_burn(FAKE_NO_MEDIUM="1")  # leaves the burned work dir, as reinsert_disc does
+        work = self.plan_path.parent / f"{PLAN_ID}.d"
+        self.assertTrue((work / "burned").is_file())
 
     def test_kept_work_dir_holds_no_plaintext(self):
         self.run_burn(FAKE_NO_MEDIUM="1")

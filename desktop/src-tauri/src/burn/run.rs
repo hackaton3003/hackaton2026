@@ -230,6 +230,7 @@ fn new_plan_id() -> String {
 }
 
 /// A whole-week session: numbers the discs of a week and carries a whole-week re-burn across discs.
+#[derive(Clone)]
 struct Session {
     email: String,
     week_start: String,
@@ -331,7 +332,8 @@ impl Burner {
             let all = store::load_mails(&conn, email, Some(week_start))?;
 
             // The week's session: disc numbering, and a whole-week re-burn across discs.
-            let session = inner.session.take().filter(|s| {
+            // cloned, not taken: an error below must not lose the session (disc numbering, a confirmed re-burn)
+            let session = inner.session.clone().filter(|s| {
                 s.email == email && s.week_start == week_start && s.at.elapsed() < SESSION_TTL
             });
             let done: Option<HashSet<String>> = match &session {
