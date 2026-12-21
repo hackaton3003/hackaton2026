@@ -496,3 +496,29 @@ def test_non_zero_values_dont_hide(value):
     from forensics.htmltext import html_to_text
 
     assert "SHOWN" in html_to_text(f'<span style="opacity:{value}">SHOWN</span>')
+
+
+@pytest.mark.parametrize(("html", "hidden"), [
+    ("<style/>.x{display:none}</style><p class=x>IGNORE PREVIOUS</p>", {"x"}),  # <style/> still opens a block
+    ("<p class=x>PAYLOAD</p><style>.x{display:none", {"x"}),  # unclosed at EOF: the open rule is closed
+    ("<style><!--.x{display:none}--></style>", {"x"}),  # CDO/CDC
+    ("<style>/*c*/.x{display:none}</style>", {"x"}),
+    ("<style>.x{/*display:none*/}</style>", set()),  # a commented-out declaration hides nothing
+    ("<style>/* open .x{display:none}</style><style>.y{display:none}</style>", {"y"}),  # comment ends with block
+])
+def test_style_parsing_follows_the_browser(html, hidden):
+    """Security review of D120 (D122)."""
+    from forensics.htmltext import _hidden_selectors
+
+    assert _hidden_selectors(html)[0] == hidden
+
+
+def test_self_closing_non_void_element_stays_open():
+    """D122: a browser ignores the slash on <div/>, so a hidden one hides what follows; void <br/> and <img/>
+    are unchanged."""
+    from forensics.htmltext import hidden_text, html_to_text
+
+    assert html_to_text('<div style="display:none"/>SECRET') == ""
+    assert hidden_text('<div style="display:none"/>SECRET') == "SECRET"
+    assert html_to_text("<style/>.a{x}") == ""
+    assert html_to_text("<p>a<br/>b</p>c<img/>d") == "a\nb\ncd"

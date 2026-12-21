@@ -70,25 +70,54 @@ _SCOPE = {"table", "ul", "ol", "dl", "select", "html", "body", "td", "th"}  # im
 class _StyleText(HTMLParser):
     """First pass: the text of every <style> element, as the tokenizer _Text uses splits it, so a block starts and
     ends where the parser (and a browser) says, not where a regex guesses (comments, attribute values, `</style/>`).
-    No block or size cap below MAX_HTML: a hiding rule after many empty blocks still counts (D119)."""
+    No block or size cap below MAX_HTML: a hiding rule after many empty blocks still counts (D119, D120).
+    `<style/>` opens a block too (a browser ignores the slash on a non-void element), and each block's CSS
+    comments and `<!--`/`-->` are dropped before its rules are read (D122)."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.css: list[str] = []
-        self.in_style = False
+        self.block: list[str] | None = None  # the open <style> element's text
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "style" and self.block is None:
+            self.block = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() == "style":
-            self.in_style = True
+            self.handle_starttag(tag, attrs)
+            self.set_cdata_mode("style")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "style" and self.in_style:
-            self.in_style = False
-            self.css.append("}")  # a block boundary: a rule never spans two blocks
+        if tag.lower() == "style":
+            self.end_block()
 
     def handle_data(self, data: str) -> None:
-        if self.in_style:
-            self.css.append(data)
+        if self.block is not None:
+            self.block.append(data)
+
+    def end_block(self) -> None:
+        """A block ends at </style> or at the end of the mail. Its trailing `}` closes an unfinished rule, as a
+        browser closes open blocks at the end of a stylesheet, and stops a rule spanning two blocks."""
+        if self.block is not None:
+            self.css.append(_strip_css_comments("".join(self.block)) + "}")
+            self.block = None
+
+
+def _strip_css_comments(css: str) -> str:
+    """Drop /* ... */ (an unclosed one runs to the block's end, as in CSS) and the CDO/CDC tokens. Linear."""
+    out: list[str] = []
+    i = 0
+    while (j := css.find("/*", i)) >= 0:
+        out.append(css[i:j])
+        out.append(" ")
+        k = css.find("*/", j + 2)
+        if k < 0:
+            i = len(css)
+            break
+        i = k + 2
+    out.append(css[i:])
+    return "".join(out).replace("<!--", " ").replace("-->", " ")
 
 
 def _style_text(html: str) -> str:
@@ -100,6 +129,7 @@ def _style_text(html: str) -> str:
         p.close()
     except Exception:  # noqa: BLE001,S110 - hostile HTML: keep what was parsed so far
         pass
+    p.end_block()  # a <style> still open at the end of the mail
     return "".join(p.css)
 
 
@@ -204,7 +234,15 @@ class _Text(HTMLParser):
         self.n_skip += skip
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in _BLOCK and not self.n_suppress:
+        tag = tag.lower()
+        if tag not in _VOID:
+            # A browser ignores the slash on a non-void element: `<div style="display:none"/>` stays open and
+            # hides what follows, and `<style/>`/`<script/>` make the rest raw text (security review of D120; D122).
+            self.handle_starttag(tag, attrs)
+            if tag in ("script", "style"):
+                self.set_cdata_mode(tag)
+            return
+        if tag in _BLOCK and not self.n_suppress:
             self.out.append("\n")
 
     def handle_endtag(self, tag: str) -> None:

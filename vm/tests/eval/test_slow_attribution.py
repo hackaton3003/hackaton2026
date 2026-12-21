@@ -64,6 +64,9 @@ def test_body_texts_bounded_on_many_parts():
     ('<p style="background: white' + " " * 3980 + 'x">.</p>') * 250,
     "<style>.a{x}</style>" * 50_000,
     '<td bgcolor="white' + " " * 1_000_000 + 'x">a</td>',  # security review of D119: 88 s for 200 KB
+    "<div/>" * 166_000,  # D122: a non-void <x/> now opens an element
+    "<style>" + "/*a*/" * 200_000 + "</style>",
+    "<style>/*" + "x" * 999_000,
 ])
 def test_hostile_style_blocks_are_linear(html):
     """D119: no hostile 1 MB shape is super-linear (the style pass, the rule split, the zero/space patterns).
