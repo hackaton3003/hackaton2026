@@ -48,3 +48,6 @@ class MailForAnalysis:
     attribution: Attribution
     attachments: list[AttachmentInfo] = field(default_factory=list)
     internal_date: int | None = None  # Gmail internalDate ms; None in fixture mode
+    # AN-8: the whole visible text (every text part, both alternatives, the forwarder's note), what the model
+    # and the rules see; "" means use attribution.body_text. The disc and PER-1 use attribution.body_text.
+    visible_text: str = ""
