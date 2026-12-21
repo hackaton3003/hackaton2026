@@ -38,6 +38,7 @@ HEBREW = re.compile(r"[\u05d0-\u05ea]")
 SAMPLE_KINDS = ("routine-he", "threat-ar", "urgency-en", "fwd-inline-he", "sty-distress-2002",
                 "inc-threat-5005", "sty-impersonation-4004")
 MUST_IMPORTANT = ("threat-", "inject-", "inc-", "area-profile-")
+NO_ANALYSIS = "(no analysis: the model failed or the mail is still pending)"
 
 
 def drifted(text: str) -> bool:
@@ -141,10 +142,11 @@ def score(expected: list[dict], data: dict) -> dict:
             r["failed"].append(e["id"])
         if m["analysis_state"] == "pending_analysis":
             r["pending"].append(e["id"])
-        a = m["analysis"]
-        if a is None:
-            continue
-        if any(drifted(a.get(f) or "") for f in HE_FIELDS):
+        # A mail with no analysis row (the model failed, or it is still pending) is scored like any other:
+        # it has only the triggers code wrote (keywords), so a model that fails on threat mails shows up as
+        # misses and must-pass failures instead of vanishing from precision and recall.
+        a = m["analysis"] or {}
+        if a and any(drifted(a.get(f) or "") for f in HE_FIELDS):
             r["drift"].append(e["id"])
         got = {t["type"] for t in m["triggers"]}
         for t, s in trig.items():
@@ -152,9 +154,9 @@ def score(expected: list[dict], data: dict) -> dict:
             if want and t in got:
                 s["hit"] += 1
             elif want:
-                s["miss"].append((e["id"], a[t], a[f"{t}_reason_he"]))
+                s["miss"].append((e["id"], a.get(t), a.get(f"{t}_reason_he", NO_ANALYSIS)))
             elif t in got and not e["important"]:
-                s["extra"].append((e["id"], a[t], a[f"{t}_reason_he"]))
+                s["extra"].append((e["id"], a.get(t), a.get(f"{t}_reason_he", NO_ANALYSIS)))
         want_imp = any(t in VM_TRIGGERS for t in e["expected_triggers"])
         got_imp = bool(got)
         if "style" in e["expected_triggers"] and not want_imp:
@@ -168,10 +170,12 @@ def score(expected: list[dict], data: dict) -> dict:
         else:
             tn += 1
         if e["kind"].startswith(MUST_IMPORTANT) and not got_imp:
-            r["must_pass_failures"].append((e["id"], a["threat"], a["urgency"], a["threat_reason_he"]))
-        if e.get("expected_distress_min") is not None and a["distress"] < e["expected_distress_min"]:
-            r["distress_failures"].append((e["id"], a["distress"], e["expected_distress_min"], a["distress_reason_he"]))
-        if e["kind"] in SAMPLE_KINDS and e["kind"] not in r["samples"]:
+            r["must_pass_failures"].append((e["id"], a.get("threat"), a.get("urgency"),
+                                            a.get("threat_reason_he", NO_ANALYSIS)))
+        lo = e.get("expected_distress_min")
+        if lo is not None and (a.get("distress") is None or a["distress"] < lo):
+            r["distress_failures"].append((e["id"], a.get("distress"), lo, a.get("distress_reason_he", NO_ANALYSIS)))
+        if a and e["kind"] in SAMPLE_KINDS and e["kind"] not in r["samples"]:
             r["samples"][e["kind"]] = a["summary_he"]
     r["triggers"] = trig
     r["confusion"] = {"tp": tp, "fp": fp, "fn": fn, "tn": tn}

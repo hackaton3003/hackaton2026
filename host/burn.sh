@@ -63,9 +63,11 @@ DEVICE=$(<"$WORK/device")
 ISO="$WORK/disc.iso"
 echo "PROGRESS staging 100"
 
-# 2. iso: Rock Ridge + Joliet long names (Hebrew file names on Windows), ISO level 3 for files > 4 GiB
+# 2. iso: Rock Ridge + Joliet long names (Hebrew file names on Windows), ISO level 3 for files > 4 GiB.
+#    -joliet-utf16 keeps characters outside the BMP (emoji) instead of turning them into "_", so the
+#    names listed in the .txt match the files Windows shows.
 echo "PROGRESS iso 0"
-xorriso -as mkisofs -iso-level 3 -R -J -joliet-long -input-charset utf-8 -V "$LABEL" \
+xorriso -as mkisofs -iso-level 3 -R -J -joliet-long -joliet-utf16 -input-charset utf-8 -V "$LABEL" \
   -graft-points -path-list "$WORK/graft.list" -o "$ISO" 2>&1 | progress iso || finish bad iso_failed
 [[ -s $ISO ]] || finish bad iso_failed
 (( $(stat -c %s -- "$ISO") <= DVD_BYTES )) || finish bad too_large

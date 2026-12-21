@@ -22,6 +22,7 @@ FAKE_XORRISO = textwrap.dedent("""\
       exit 0
     fi
     [[ ${FAKE_ISO_FAIL:-0} == 1 ]] && { echo "xorriso : FAILURE : boom" >&2; exit 5; }
+    [[ -n ${FAKE_ARGS:-} ]] && printf '%s\\n' "$@" > "$FAKE_ARGS"
     out=""; list=""
     while (( $# )); do case $1 in -o) out=$2; shift;; -path-list) list=$2; shift;; esac; shift; done
     echo "$*" > /dev/null
@@ -74,7 +75,7 @@ class BurnShTest(unittest.TestCase):
         e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", MAIL_SENTINEL_DATA=str(self.data),
                  MS_BURN_TEST="1", **env)
         r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path)], env=e, capture_output=True, text=True,
-                           timeout=60)
+                           timeout=60, check=False)
         return r, r.stdout.splitlines()
 
     def test_good_burn(self):
@@ -92,18 +93,26 @@ class BurnShTest(unittest.TestCase):
         self.assertFalse((self.plan_path.parent / "p1.d").exists(), "work dir must be cleaned up")
         self.assertIn("MailsFromנועה.txt".encode(), self.device.read_bytes())
 
+    def test_iso_keeps_hebrew_and_emoji_names_for_windows(self):
+        args = Path(self.tmp.name) / "xorriso.args"
+        r, _ = self.run_burn(BURN_ISO_ONLY="1", FAKE_ARGS=str(args))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = args.read_text().split("\n")
+        for flag in ("-R", "-J", "-joliet-long", "-joliet-utf16", "-iso-level"):
+            self.assertIn(flag, got)
+
     def test_failed_verify_is_a_bad_disc(self):
         r, lines = self.run_burn(FAKE_CORRUPT="1")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(lines[-1], "RESULT bad verify_failed")
 
     def test_not_blank(self):
-        r, lines = self.run_burn(FAKE_NOT_BLANK="1")
+        _r, lines = self.run_burn(FAKE_NOT_BLANK="1")
         self.assertEqual(lines[-1], "RESULT bad no_blank_disc")
         self.assertFalse(self.device.exists(), "must not write to a non-blank disc")
 
     def test_iso_failure(self):
-        r, lines = self.run_burn(FAKE_ISO_FAIL="1")
+        _r, lines = self.run_burn(FAKE_ISO_FAIL="1")
         self.assertEqual(lines[-1], "RESULT bad iso_failed")
 
     def test_invalid_plan(self):
@@ -115,7 +124,8 @@ class BurnShTest(unittest.TestCase):
         self.assertIn("label", r.stderr)
 
     def test_plan_path_must_be_json(self):
-        r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path.parent)], capture_output=True, text=True)
+        r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path.parent)], capture_output=True, text=True,
+                           check=False)
         self.assertEqual(r.stdout.strip(), "RESULT bad plan_missing")
         self.assertTrue(self.plan_path.parent.exists())
 

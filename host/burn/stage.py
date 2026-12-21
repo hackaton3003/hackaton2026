@@ -29,17 +29,23 @@ Plan file, version 1 (one plan = one disc; a split week is one plan per disc, BR
   ]
 }
 Name rules (the app's planner makes them, this script re-checks them):
-  - sanitize = drop / \\ : * ? " < > | and every Unicode "C*" (control, format, surrogate, private,
+  - sanitize = drop / \\ : * ? " < > | ; and every Unicode "C*" (control, format, surrogate, private,
     unassigned) character, then trim spaces and dots at both ends;
   - attachment names are <Type><n>From<name>.<ext> (or without .<ext>), n counting each type from 1
     in mail order across the disc;
   - every name is at most 103 UTF-16 units (Joliet with -joliet-long) and unique ignoring case
     (Windows and Joliet are case-insensitive).
+Attachment sources: src must be exactly $DATA/runs/<run_id>/attachments/<gmail_id>/<idx> for the mail
+it belongs to (CONTRACT §2), a regular file, with no symlink below runs/ and no control character. The
+file's device, inode and size are checked again just before graft.list is written.
+Disc text: a header or body line that is exactly ========== or starts with "mail FROM:" gets one
+leading space (BRN-10), so mail content can't fake a block.
 Exit status: 0 = staged; 2 = the plan is invalid (message on stderr).
 """
 import json
 import os
 import re
+import stat
 import sys
 import unicodedata
 from datetime import datetime
@@ -51,8 +57,12 @@ LABEL_RE = re.compile(r"[A-Za-z0-9_]{1,32}")
 DEVICE_RE = re.compile(r"/dev/[A-Za-z0-9_]+")
 TYPES = ("Image", "Video", "PDF", "File")
 COUNT_WORDS = {"Image": "pictures", "Video": "videos", "PDF": "PDFs", "File": "other files"}
-FORBIDDEN = set('/\\:*?"<>|')
+FORBIDDEN = set('/\\:*?"<>|;')         # Windows-forbidden, plus ';' which Joliet forbids
 SEPARATOR = "=========="
+BLOCK_START = "mail FROM:"
+RUN_ID_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z")          # CONTRACT §2: UTC YYYYMMDDTHHMMSSZ
+GMAIL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+IDX_RE = re.compile(r"[0-9]{1,4}")
 BOM = b"\xef\xbb\xbf"
 
 
@@ -78,6 +88,11 @@ def crlf(s: str) -> list[str]:
     return s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
+def escape_content(lines: list[str]) -> list[str]:
+    """BRN-10: a header or body line that could fake a block boundary gets one leading space."""
+    return [" " + ln if ln == SEPARATOR or ln.startswith(BLOCK_START) else ln for ln in lines]
+
+
 def count_line(groups: dict[str, int]) -> str:
     parts = [f"+ {groups[t]} {COUNT_WORDS[t]}" for t in TYPES if groups.get(t)]
     return " ".join(parts) if parts else "+ 0 files"
@@ -93,9 +108,9 @@ def mail_block(person_name: str, mail: dict) -> list[str]:
     if atts:
         lines.append(", ".join(a["name"] for a in atts))
     lines += ["", "Details Gmail Added"]
-    lines += crlf(mail["headers_text"].rstrip("\r\n"))
+    lines += escape_content(crlf(mail["headers_text"].rstrip("\r\n")))
     lines += ["", "THE MAIL ITSELF"]
-    lines += crlf(mail["body_text"].strip("\r\n"))
+    lines += escape_content(crlf(mail["body_text"].strip("\r\n")))
     lines.append(SEPARATOR)
     return lines
 
@@ -112,7 +127,44 @@ def sort_key(mail: dict):
     return datetime.fromisoformat(mail["original_sent_at"]), mail["gmail_id"]
 
 
-def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> None:
+def has_control(s: str) -> bool:
+    return any(unicodedata.category(c).startswith("C") for c in s)
+
+
+def attachment_source(raw: object, gmail_id: str, runs: Path) -> tuple[Path, tuple[int, int, int]]:
+    """Check an attachment's src and return (path, (st_dev, st_ino, st_size)).
+
+    src must be exactly $DATA/runs/<run_id>/attachments/<gmail_id>/<idx> (CONTRACT §2) for this mail, with
+    no control characters (a newline would add a line to graft.list) and no symlink anywhere below runs/,
+    so a plan can't point at eml/*.eml, run.sqlite, the Gmail token or any other file.
+    """
+    if not isinstance(raw, str) or not raw or has_control(raw):
+        raise PlanError(f"attachment src is empty or has control characters: {raw!r}")
+    src = Path(raw)
+    parts = src.parts
+    if (not src.is_absolute() or len(parts) < 5 or parts[-3] != "attachments"
+            or not RUN_ID_RE.fullmatch(parts[-4]) or parts[-2] != gmail_id or not IDX_RE.fullmatch(parts[-1])):
+        raise PlanError(f"attachment src must be runs/<run_id>/attachments/{gmail_id}/<idx>: {raw!r}")
+    if Path(*parts[:-4]).resolve() != runs:
+        raise PlanError(f"attachment src must be under {runs}: {raw!r}")
+    real = runs.joinpath(*parts[-4:])
+    if real.resolve() != real:  # a symlinked run, attachments, mail folder or file
+        raise PlanError(f"attachment src must not go through a symlink: {raw!r}")
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise PlanError(f"attachment src can't be opened: {raw!r}") from e
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise PlanError(f"attachment src is not a regular file: {raw!r}")
+    return real, (st.st_dev, st.st_ino, st.st_size)
+
+
+def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> list[tuple[str, Path, tuple]]:
+    """Check the plan; return the disc's attachments as (name on disc, path, (dev, ino, size))."""
     if plan.get("version") != 1:
         raise PlanError("unsupported plan version")
     if not LABEL_RE.fullmatch(plan.get("label") or ""):
@@ -121,7 +173,7 @@ def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> None
     if not allow_any_device and not DEVICE_RE.fullmatch(device):
         raise PlanError("device must be a /dev/ node")
     person = plan.get("person_name") or ""
-    if not person or sanitize(person) != person:
+    if not person or not isinstance(person, str) or sanitize(person) != person:
         raise PlanError("person_name is empty or not sanitized (PER-3: unnamed people can't be burned)")
     mails = plan.get("mails") or []
     if not mails:
@@ -132,9 +184,13 @@ def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> None
     originals = [text_name(person)]
     counters = dict.fromkeys(TYPES, 0)
     total = 0
+    files: list[tuple[str, Path, tuple]] = []
     runs = (data_dir / "runs").resolve()
     for m in mails:
         datetime.fromisoformat(m["original_sent_at"])
+        gid = m.get("gmail_id")
+        if not isinstance(gid, str) or not GMAIL_ID_RE.fullmatch(gid):
+            raise PlanError(f"bad gmail_id {gid!r}")
         if not isinstance(m.get("headers_text"), str) or not isinstance(m.get("body_text"), str):
             raise PlanError(f"mail {m.get('gmail_id')}: headers_text and body_text are required")
         for a in m.get("attachments") or []:
@@ -145,50 +201,61 @@ def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> None
             stem = f"{t}{counters[t]}From{person}"
             if not (name == stem or (name.startswith(stem + ".") and len(name) > len(stem) + 1)):
                 raise PlanError(f"attachment name {name!r} should be {stem}[.ext] (numbered across the disc)")
-            if sanitize(name) != name:
+            if sanitize(name) != name or has_control(name):
                 raise PlanError(f"attachment name {name!r} is not sanitized")
             if name.casefold() in names:
                 raise PlanError(f"duplicate name on disc: {name!r}")
             names.add(name.casefold())
             originals.append(name)
-            src = Path(a.get("src") or "").resolve()
-            if not src.is_relative_to(runs) or not src.is_file():
-                raise PlanError(f"attachment source must be a file under {runs}: {a.get('src')!r}")
             want = a.get("size")
             if not isinstance(want, int) or isinstance(want, bool) or want < 0:
                 raise PlanError(f"attachment {name!r} needs an integer size from the planner")
-            size = src.stat().st_size
-            if size != want:
+            src, ident = attachment_source(a.get("src"), gid, runs)
+            if ident[2] != want:
                 raise PlanError(f"attachment size changed: {a.get('src')!r}")
-            total += size
+            files.append((name, src, ident))
+            total += want
     for n in originals:
         if utf16_len(n) > JOLIET_MAX:
             raise PlanError(f"name longer than {JOLIET_MAX} UTF-16 units (Joliet): {n!r}")
     total += len(render_text(person, mails))   # MailsFrom<name>.txt is on the disc too (BRN-1)
     if total > PAYLOAD_LIMIT:
         raise PlanError("payload over 4.5 GB: the planner must split the week (BRN-6)")
+    return files
 
 
 def graft_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace("=", "\\=")
 
 
+def unchanged(path: Path, ident: tuple) -> bool:
+    """The same regular file (device, inode, size) as validate() saw, still not a symlink."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino, st.st_size) == ident
+
+
 def stage(plan: dict, work: Path, data_dir: Path, allow_any_device: bool = False) -> int:
-    validate(plan, data_dir, allow_any_device)
+    files = validate(plan, data_dir, allow_any_device)
     person = plan["person_name"]
     root = work / "root"
     root.mkdir(parents=True, exist_ok=True)
     txt = root / text_name(person)
     txt.write_bytes(render_text(person, plan["mails"]))
-    pathspecs = [(txt.name, txt)]
-    for m in plan["mails"]:
-        pathspecs += [(a["name"], Path(a["src"]).resolve()) for a in m.get("attachments") or []]
+    pathspecs = [(txt.name, txt)] + [(name, src) for name, src, _ident in files]
+    for name, src, ident in files:  # nothing swapped in since validate(), just before xorriso reads them
+        if not unchanged(src, ident):
+            raise PlanError(f"attachment changed after validation: {name!r}")
+    for dest, src in pathspecs:  # validate() already refused these; the graft list is line-based
+        if "\n" in dest or "\n" in str(src) or "\r" in dest or "\r" in str(src):
+            raise PlanError(f"line break in a path: {dest!r}")
     with open(work / "graft.list", "w", encoding="utf-8", newline="\n") as f:
-        for dest, src in pathspecs:
-            f.write(f"/{graft_escape(dest)}={graft_escape(str(src))}\n")
+        f.writelines(f"/{graft_escape(dest)}={graft_escape(str(src))}\n" for dest, src in pathspecs)
     (work / "label").write_text(plan["label"] + "\n", encoding="ascii")
     (work / "device").write_text(plan["device"] + "\n", encoding="utf-8")
-    return sum(src.stat().st_size for _dest, src in pathspecs)
+    return txt.stat().st_size + sum(ident[2] for _name, _src, ident in files)
 
 
 def main(argv: list[str]) -> int:

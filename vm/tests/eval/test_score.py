@@ -21,7 +21,7 @@ spec.loader.exec_module(score)
 
 def run_ddl() -> str:
     text = (REPO / "docs" / "CONTRACT.md").read_text(encoding="utf-8")
-    m = re.search(r"```sql\n-- contract: run\.sqlite v1\n(.*?)```", text, re.S)
+    m = re.search(r"```sql\n-- contract: run\.sqlite v1\n(.*?)```", text, re.DOTALL)
     return m.group(1)
 
 
@@ -146,6 +146,23 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(r["failed"], ["002-keyword-en-case"])
         self.assertEqual(r["drift"], ["000-routine-he"])
 
+    def test_failed_mails_count_as_misses(self):
+        d = make_run(self.root / "r1", GOOD, failed={"001-threat-he", "002-keyword-en-case", "005-inc-threat-3003"},
+                     pending={"003-sty-distress-2002"})
+        r = score.score(EXPECTED, score.load_runs([d]))
+        # threat mails the model failed on are false negatives, not skipped: recall is not 100%
+        self.assertEqual(r["confusion"], {"tp": 1, "fp": 0, "fn": 3, "tn": 1})
+        self.assertEqual(r["recall"], 0.25)
+        self.assertEqual(sorted(m[0] for m in r["must_pass_failures"]), ["001-threat-he", "005-inc-threat-3003"])
+        self.assertEqual(sorted(m[0] for m in r["triggers"]["threat"]["miss"]),
+                         ["001-threat-he", "005-inc-threat-3003"])
+        self.assertEqual([m[0] for m in r["triggers"]["distress"]["miss"]], ["003-sty-distress-2002"])
+        self.assertEqual([m[0] for m in r["distress_failures"]], ["003-sty-distress-2002"])
+        self.assertEqual(r["triggers"]["threat"]["miss"][0][1:], (None, score.NO_ANALYSIS))
+        # the keyword trigger is written by code, so a failed analysis is still important through it
+        self.assertEqual(r["mismatches"]["keyword"], [])
+        self.assertIn("missed 001-threat-he: score None", score.report({"m1": r}))
+
     def test_drift_rule(self):
         self.assertFalse(score.drifted("סיכום קצר של המייל, ללא סכנה."))
         self.assertFalse(score.drifted("השולח מבקש אישור עד 15:00 (deadline)."))
@@ -160,7 +177,7 @@ class ScoreTest(unittest.TestCase):
         exp.write_text(json.dumps(EXPECTED), encoding="utf-8")
         out_json = self.root / "last.json"
         p = subprocess.run([sys.executable, str(HERE / "score.py"), "--expected", str(exp), "--json", str(out_json),
-                            f"m1={a}", f"m2={b}"], capture_output=True, text=True)
+                            f"m1={a}", f"m2={b}"], capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("| m1 | 6/6 | 100% | 100% |", p.stdout)
         self.assertIn("| m2 |", p.stdout)

@@ -80,7 +80,43 @@ class DiscTextTest(unittest.TestCase):
         self.assertEqual(stage.mail_block(NAME, m)[1], "date and time: 31/12/2026 23:30")
 
 
+    def test_brn10_lines_that_fake_a_block_get_a_leading_space(self):
+        m = {"gmail_id": "x1", "original_sent_at": "2026-12-15T18:05:00+02:00",
+             "headers_text": "Subject: hi\n==========\nmail FROM: header",
+             "body_text": "line one\r\n==========\nmail FROM: מישהו אחר\n"
+                          " ==========\n==========x\nmail from: lower\nxmail FROM: mid\n==========",
+             "attachments": []}
+        want = ("\ufeffmail FROM: נועה\r\n"
+                "date and time: 15/12/2026 18:05\r\n"
+                "+ 0 files\r\n"
+                "\r\n"
+                "Details Gmail Added\r\n"
+                "Subject: hi\r\n"
+                " ==========\r\n"
+                " mail FROM: header\r\n"
+                "\r\n"
+                "THE MAIL ITSELF\r\n"
+                "line one\r\n"
+                " ==========\r\n"
+                " mail FROM: מישהו אחר\r\n"
+                " ==========\r\n"            # already indented: unchanged
+                "==========x\r\n"             # not exactly the separator: unchanged
+                "mail from: lower\r\n"        # case-sensitive, as BRN-10 is written
+                "xmail FROM: mid\r\n"
+                " ==========\r\n"
+                "==========\r\n").encode("utf-8")
+        self.assertEqual(stage.render_text(NAME, [m]), want)
+        # exactly one real separator per mail: the content can't add a block
+        self.assertEqual(stage.render_text(NAME, [m]).split(b"\r\n").count(b"=========="), 1)
+
+    def test_brn10_leaves_the_format_example_unchanged(self):
+        self.assertEqual(stage.render_text(NAME, MAILS), EXPECTED.read_bytes())
+
+
 class SanitizeTest(unittest.TestCase):
+    def test_joliet_forbidden_semicolon(self):
+        self.assertEqual(stage.sanitize("a;b;1"), "ab1")
+
     def test_forbidden_and_control_characters(self):
         self.assertEqual(stage.sanitize('a/b\\c:d*e?f"g<h>i|j'), "abcdefghij")
         self.assertEqual(stage.sanitize("x\x00y\x1fz\x7f"), "xyz")
@@ -104,8 +140,10 @@ class PlanTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def src(self, name, data=b"x" * 10):
-        p = self.files / name
+    def src(self, gmail_id, idx=0, data=b"x" * 10):
+        """An attachment file at the CONTRACT §2 path runs/<run_id>/attachments/<gmail_id>/<idx>."""
+        p = self.files / gmail_id / str(idx)
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
         return str(p)
 
@@ -114,7 +152,7 @@ class PlanTest(unittest.TestCase):
             mails = json.loads(json.dumps(MAILS))
             for i, m in enumerate(mails):
                 for j, a in enumerate(m["attachments"]):
-                    a["src"] = self.src(f"{i}-{j}")
+                    a["src"] = self.src(m["gmail_id"], j)
         for m in mails:
             for a in m.get("attachments") or []:
                 if "size" not in a and Path(a.get("src") or "").is_file():
@@ -136,7 +174,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(total, txt.stat().st_size + 6 * 10)
         lines = (self.work / "graft.list").read_text(encoding="utf-8").splitlines()
         self.assertEqual(lines[0], f"/MailsFrom{NAME}.txt={txt}")
-        self.assertEqual(lines[1], f"/Image1From{NAME}.jpg={self.files / '0-0'}")
+        self.assertEqual(lines[1], f"/Image1From{NAME}.jpg={self.files / 'a1' / '0'}")
         self.assertEqual(len(lines), 7)
         self.assertEqual((self.work / "label").read_text().strip(), "NOA_W51")
         self.assertFalse(list(self.work.rglob("*.eml")))
@@ -166,14 +204,14 @@ class PlanTest(unittest.TestCase):
 
     def test_attachment_without_extension(self):
         mails = [dict(MAILS[1], attachments=[{"type_group": "File", "name": f"File1From{NAME}",
-                                              "src": self.src("noext")}])]
+                                              "src": self.src("b2")}])]
         stage.validate(self.plan(mails=mails), self.data)
 
     def test_same_type_counts_up(self):
         p = self.plan(person_name="Dan", mails=[dict(MAILS[1], attachments=[
-            {"type_group": "File", "name": "File1FromDan.txt", "src": self.src("a")}])])
+            {"type_group": "File", "name": "File1FromDan.txt", "src": self.src("b2", 0)}])])
         stage.validate(p, self.data)
-        p["mails"][0]["attachments"].append({"type_group": "File", "name": "File2FromDan.txt", "src": self.src("b"),
+        p["mails"][0]["attachments"].append({"type_group": "File", "name": "File2FromDan.txt", "src": self.src("b2", 1),
                                             "size": 10})
         stage.validate(p, self.data)
 
@@ -182,15 +220,100 @@ class PlanTest(unittest.TestCase):
         self.bad(self.plan(person_name=long_name, mails=[MAILS[1]]), "Joliet")
         stage.validate(self.plan(person_name="א" * 90, mails=[MAILS[1]]), self.data)
 
-    def test_sources_must_be_files_under_runs(self):
+    def one(self, src, gmail_id="b2"):
+        """A plan whose only attachment has this src, on mail b2."""
+        a = {"type_group": "File", "name": f"File1From{NAME}.json", "src": src, "size": 10}
+        return self.plan(mails=[dict(MAILS[1], gmail_id=gmail_id, attachments=[a])])
+
+    def test_sources_must_have_the_contract_shape(self):
         outside = Path(self.tmp.name) / "secret.json"
-        outside.write_text("{}")
-        for src in (str(outside), str(self.files / ".." / ".." / ".." / "secret.json"), str(self.files)):
-            mails = [dict(MAILS[1], attachments=[{"type_group": "File", "name": f"File1From{NAME}.json", "src": src}])]
-            self.bad(self.plan(mails=mails), "under")
+        outside.write_bytes(b"x" * 10)
+        run = self.files.parent
+        (run / "eml").mkdir()
+        (run / "eml" / "b2.eml").write_bytes(b"x" * 10)
+        (run / "run.sqlite").write_bytes(b"x" * 10)
+        a1 = self.src("a1")
+        for src in (str(outside),
+                    str(self.files / "b2" / ".." / ".." / ".." / ".." / ".." / "secret.json"),
+                    str(run / "eml" / "b2.eml"),        # no .eml on the disc (§8.1)
+                    str(run / "run.sqlite"),
+                    a1,                                  # another mail's attachment
+                    str(self.files / "b2" / "x"),        # idx must be a number
+                    "attachments/b2/0", "", None, 5):
+            self.bad(self.one(src), "attachment src")
+
+    def test_newline_in_src_cant_add_a_graft_line(self):
+        good = self.src("b2")
+        for evil in (good + "\n/home/user/.ssh/id_ed25519", "/etc/passwd\n" + good, good + "\r", good + "\x00"):
+            self.bad(self.one(evil), "control characters")
+
+    def test_runs_outside_data_dir_rejected(self):
+        other = Path(self.tmp.name) / "other" / "runs" / "20261221T100000Z" / "attachments" / "b2"
+        other.mkdir(parents=True)
+        (other / "0").write_bytes(b"x" * 10)
+        self.bad(self.one(str(other / "0")), "must be under")
+
+    def test_symlinks_rejected(self):
+        outside = Path(self.tmp.name) / "token.json"
+        outside.write_bytes(b"x" * 10)
+        link = self.files / "b2" / "0"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(outside)
+        self.bad(self.one(str(link)), "symlink")
+        real = Path(self.tmp.name) / "elsewhere"
+        real.mkdir()
+        (real / "0").write_bytes(b"x" * 10)
+        (self.files / "c3").symlink_to(real, target_is_directory=True)
+        self.bad(self.one(str(self.files / "c3" / "0"), gmail_id="c3"), "symlink")
+
+    def test_directory_is_not_a_file(self):
+        (self.files / "b2" / "0").mkdir(parents=True)
+        self.bad(self.one(str(self.files / "b2" / "0")), "regular file")
+
+    def test_data_dir_through_a_symlink_is_fine(self):
+        alias = Path(self.tmp.name) / "data-link"
+        alias.symlink_to(self.data, target_is_directory=True)
+        src = str(alias / "runs" / "20261221T100000Z" / "attachments" / "b2" / "0")
+        self.src("b2")
+        stage.validate(self.one(src), self.data)
+
+    def test_bad_gmail_id(self):
+        for gid in ("../x", "a b", "", None, "a\nb"):
+            self.bad(self.plan(mails=[dict(MAILS[1], gmail_id=gid)]), "gmail_id")
+
+    def test_file_swapped_after_validation(self):
+        orig = stage.validate
+
+        def validate_then_swap(*a, **k):
+            files = orig(*a, **k)
+            path = files[0][1]
+            new = path.with_name("swap")
+            new.write_bytes(b"y" * 10)  # same size; made while the old file exists, so a different inode
+            os.replace(new, path)
+            return files
+
+        with mock.patch.object(stage, "validate", validate_then_swap), self.assertRaises(stage.PlanError) as cm:
+            stage.stage(self.plan(), self.work, self.data)
+        self.assertIn("changed after validation", str(cm.exception))
+        self.assertFalse((self.work / "graft.list").exists())
+
+    def test_file_replaced_by_symlink_after_validation(self):
+        orig = stage.validate
+        outside = Path(self.tmp.name) / "token.json"
+        outside.write_bytes(b"x" * 10)
+
+        def validate_then_link(*a, **k):
+            files = orig(*a, **k)
+            files[0][1].unlink()
+            files[0][1].symlink_to(outside)
+            return files
+
+        with mock.patch.object(stage, "validate", validate_then_link), self.assertRaises(stage.PlanError):
+            stage.stage(self.plan(), self.work, self.data)
 
     def test_payload_limit(self):
-        big = self.files / "big"
+        big = self.files / "b2" / "0"
+        big.parent.mkdir(parents=True)
         with open(big, "wb") as f:
             f.truncate(stage.PAYLOAD_LIMIT + 1)  # sparse
         mails = [dict(MAILS[1], attachments=[{"type_group": "Video", "name": f"Video1From{NAME}.mp4", "src": str(big)}])]
@@ -230,12 +353,12 @@ class PlanTest(unittest.TestCase):
         env = dict(os.environ, MAIL_SENTINEL_DATA=str(self.data))
         plan_path.write_text(json.dumps(self.plan(label="bad label")), encoding="utf-8")
         r = subprocess.run([sys.executable, str(STAGE), str(plan_path), str(self.work)], env=env,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid plan", r.stderr)
         plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
         r = subprocess.run([sys.executable, str(STAGE), str(plan_path), str(self.work)], env=env,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(r.stdout.strip().isdigit())
 
