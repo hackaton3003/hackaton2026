@@ -8,7 +8,7 @@ This repo has two jobs:
 
 ## Architecture
 ```
-systemd timer (every 10 min, host)
+systemd timer (minutely tick) + path unit for "run now"; patrol interval ± jitter from Settings (PRD §12.6)
   └─ host/run-once.sh   (lock, 9-min timeout)
        └─ nerdctl run --runtime io.containerd.kata.v2  (ephemeral Kata VM, Python, 2 GB / 2 CPU)
             ├─ Gmail API (gmail.modify, used ONLY to remove UNREAD after analysis)

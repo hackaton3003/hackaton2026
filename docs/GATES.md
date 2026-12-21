@@ -44,6 +44,14 @@ Every check runs on a dev PC unless it says *demo PC*. Unit tests mock Gmail and
   - `host/setup-host.sh` runs twice without errors;
   - `MAIL_SOURCE=fixtures host/run-once.sh` produces a run dir with `DONE` inside a Kata VM;
   - `curl https://example.com` from inside the VM fails.
+- [ ] **SCHED (§3.1):** a unit-testable decision function in `run-once.sh` (or a helper it calls) covers these cases:
+  - not due → no VM;
+  - a pending request → run;
+  - the cooldown is respected;
+  - `next_run_at` is within [interval − jitter, interval + jitter];
+  - invalid settings → defaults;
+  - a stale `running`.
+  *Demo PC:* 5 quick `host/run-now.sh` calls during a run give exactly **one** extra run afterwards.
 - [ ] `mail-security-reviewer` is clean on `vm/` and `host/`.
 
 ## Gate 1: track B (desktop core)
@@ -62,6 +70,10 @@ Every check runs on a dev PC unless it says *demo PC*. Unit tests mock Gmail and
   - handled mail stays, with its tag (IMP-7).
 - [ ] **People:** an unnamed person shows the "needs a name" badge, and naming them updates every screen (PER-3/4).
 - [ ] **Rules + Settings:** adding a keyword writes `config/keywords.json` in the CONTRACT §3 shape (atomically), and run status shows the last run and the pending count (APP-4).
+- [ ] **SCHED:**
+  - "run now" writes `run-request.json` atomically, and is disabled with a reason while `scheduler.json` says running or pending;
+  - the interval and jitter are validated and mirrored into `settings.json`;
+  - run status shows the next run time.
 - [ ] RTL: `dir="rtl"` everywhere, `dir="auto"` on mail blocks, and Hebrew, English and Arabic samples display correctly.
 - [ ] `grep -rn dangerouslySetInnerHTML desktop/src` finds nothing used with mail content, and there's no remote URL in the CSP or fonts.
 - [ ] `ui-reviewer` and `mail-security-reviewer` are clean.

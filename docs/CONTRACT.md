@@ -33,9 +33,9 @@ After that, C and D edit only their own module files. Each feature keeps its own
 ## 2. `$DATA` layout (PRD §9 + §12.0)
 `$DATA = /var/lib/mail-sentinel`
 ```
-config/    keywords.json, settings.json, people-context.json, areas.json   (app writes; VM mounts ro at /config)
+config/    keywords.json, settings.json, people-context.json, areas.json, run-request.json   (app writes; VM mounts ro at /config)
 secrets/   client_secret.json, gmail-token.json (0600, service user)       (token mounted ro at /secrets/gmail-token.json)
-state/     state.json                                                       (VM mounts ro at /state; host promotes after DONE)
+state/     state.json, scheduler.json                                       (VM mounts ro at /state; host promotes state.json after DONE; scheduler.json written by run-once.sh, read by the app)
 runs/<run_id>/  run.sqlite, eml/<gmail_id>.eml, attachments/<gmail_id>/<idx>, state.json, DONE   (VM's only rw mount, /out)
 app/       app.sqlite                                                       (desktop app only)
 vault/     Obsidian vault                                                   (desktop app only, §8)
@@ -57,8 +57,11 @@ All are UTF-8 JSON. The VM treats a missing file as empty or default. The writer
 // keywords.json  (same shape the fixture generator writes)
 {"keywords": ["דחוף", "عاجل", "evacuate"]}
 
-// settings.json
-{"model": "aya-expanse:8b", "distress_threshold": 6}
+// settings.json   (patrol_* read by the HOST's run-once.sh, not the VM; SCHED-1/2)
+{"model": "aya-expanse:8b", "distress_threshold": 6, "patrol_interval_min": 10, "patrol_jitter_min": 0}
+
+// run-request.json   (SCHED-3; B writes atomically on "run now"; host/run-now.sh writes the same)
+{"requested_at": "2026-12-21T17:05:00+02:00"}
 
 // people-context.json   keys are lower-cased person emails (PER-2)
 {"people": {"worker1@example.com": {"current_area_id": "a1", "notes_he": "כותב קצר ורשמי, נוסע הרבה"}}}
@@ -72,6 +75,34 @@ Rules:
 - Area `id` matches `^a[0-9]+$`.
 - The UI-only settings (sound interval, ntfy topic, STY/AREA/INC thresholds) live in `app.sqlite` `settings`, **not** in `settings.json`, because the VM doesn't need them.
 - The threat ≥ 5 and urgency ≥ 7 thresholds are fixed constants (IMP-1), not settings.
+- `patrol_interval_min` is an integer 2–240, and `patrol_jitter_min` an integer 0 to interval − 1. They live in `settings.json` (not `app.sqlite`) because the host reads them. B mirrors them like `model`.
+
+### 3.1 Patrol scheduler (SCHED, PRD §12.6): A owns the host side, B the app side
+**Host units (A):**
+- `mailvm.timer`: `OnCalendar=minutely`, `AccuracySec=5s`, `Persistent=false`. It only **ticks**.
+- `mailvm-request.path`: `PathChanged=$DATA/config/run-request.json`, which starts `mailvm.service` at once.
+- Both start the **same** `mailvm.service` (`Type=oneshot`), which runs `run-once.sh`. systemd never runs two instances of it, and `run-once.sh` keeps its `flock`.
+
+**Each start of `run-once.sh` decides first, before any VM exists:**
+1. Take the lock with `flock -n`. If it's held, exit 0: the active run's own end-of-run check picks up any request.
+2. Read `settings.json`; invalid or missing values mean the defaults 10 and 0. Read `scheduler.json`, and read `run-request.json` if it exists.
+3. A request is **pending** if `requested_at` is after `last_started_at` of `scheduler.json`. A run is **due** if a request is pending, or if now ≥ `next_run_at`. Otherwise, exit 0 without starting a VM.
+4. **Cooldown:** if now < `last_finished_at` + 60 s, exit 0. The next minutely tick retries.
+5. Otherwise, write `scheduler.json` with `running: true` and `last_started_at = now`, then set `next_run_at = last_started_at + U[interval − jitter, interval + jitter]` minutes. Use a uniform random number with second resolution, from `/dev/urandom` or `$SRANDOM`. Then run the VM as before, under `timeout 540`.
+6. After the VM, write `running: false` and `last_finished_at`. A request that arrived during the run (`requested_at > last_started_at`) runs on the next tick after the cooldown.
+
+**`$DATA/state/scheduler.json`** is written by `run-once.sh` atomically (temp file + rename), readable by the app:
+```json
+{"running": false, "last_started_at": "…+02:00", "last_finished_at": "…+02:00", "next_run_at": "…+02:00",
+ "last_request_at": "…+02:00", "interval_min": 10, "jitter_min": 5}
+```
+- The first start after boot or install, when there is no `scheduler.json`, runs at once, and IN-4 still applies.
+- If the host crashes during a run, `running: true` stays set. The next start that gets the lock treats it as stale and continues.
+
+**App side (B):**
+- `request_run()` writes `run-request.json` atomically. It returns `Err("busy")` if `scheduler.json` says `running`, or if a request is already pending; the UI then shows the reason.
+- `run_status()` gains `scheduler: {running, last_started_at, next_run_at, request_pending}`. The app reads `scheduler.json`, and the file's mtime changes wake the UI.
+- Settings has the interval and jitter fields, validated as above, plus the "run now" button.
 
 ---
 
@@ -326,6 +357,7 @@ Commands are typed with serde, and each owner mirrors its structs in its own `fe
 | `list_mails(page, filter)`, `get_mail(id)`, `list_important()`, `mark_handled(mail_id)` | B |
 | `list_people()`, `set_person_name(email, name)`, `set_person_profile(email, current_area_id, notes_he)` | B |
 | `get_keywords()`, `set_keywords(list)`, `get_settings()`, `set_settings(map)`, `run_status()` | B |
+| `request_run()` (SCHED-3/4, §3.1) | B |
 | `push_test()` | B (PUSH) |
 | `list_weeks(email)`, `start_burn(email, week_start, label, confirm_reburn)`, `cancel_burn()`, `list_discs(email)` | C |
 | `list_incidents()` | C (INC) |
