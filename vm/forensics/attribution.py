@@ -86,17 +86,19 @@ def parse_address(value: str) -> tuple[str, str | None]:
         name, addr = parseaddr(value)
     except Exception:  # noqa: BLE001
         name, addr = "", ""
-    addr = (addr or "").strip().lower()
-    if any(_bad_char(c) for c in addr):
-        # An invisible or control character in the address: never look for a shorter address inside it
-        # (`bo\u200bb@x.com` must not become b@x.com, another person). UNKNOWN; the operator names it (D124).
+    raw = (addr or "").strip()
+    addr = raw.lower()
+    if not any(c.isspace() for c in raw) and (any(_bad_char(c) for c in raw) or _folds_to_ascii(raw)):
+        # parseaddr isolated an address and it holds an invisible/control char, or lower() would turn a non-ASCII
+        # char into ASCII (KELVIN SIGN -> k): never look for a shorter or look-alike address in it (`bo\u200bb@x`
+        # must not become b@x, another person). UNKNOWN; the operator names it (D124, D125).
         return UNKNOWN, (name.strip() or None)
     if not _valid_addr(addr):
         at = value.find("@")
         lo = max(0, at - 128)
         m = _ADDR.search(value, lo, at + 256) if at >= 0 else None
-        if m and (_cut(value[m.start() - 1:m.start()]) or _cut(value[m.end():m.end() + 1])):
-            m = None  # cut out of a longer address (at an invisible character or the search window): not a person
+        if m and not (_starts_clean(value[m.start() - 1:m.start()]) and _ends_clean(value[m.end():m.end() + 1])):
+            m = None  # not delimited on both sides: cut out of a longer address, so not a person (D125)
         addr = m.group(0).lower() if m else ""
         if m and not name:
             name = (value[: m.start()]).strip(" \t<>[]\"'(),:")
@@ -122,12 +124,23 @@ def _bad_char(c: str) -> bool:
     return unicodedata.category(c) in ("Cc", "Cf", "Cs") or any(lo <= o <= hi for lo, hi in _APP_FORMAT_CHARS)
 
 
-_ADDR_CHAR = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~@-]")
+# A fallback match counts only between these delimiters (or the value's start/end), so it is never a piece of a
+# longer address cut at a char the regex doesn't take (NBSP, U+2028, é, ZWSP, the search window; D125).
+_LEFT_DELIMS = frozenset(" \t\r\n<>[]\"'(),:;")
+_RIGHT_DELIMS = _LEFT_DELIMS | {".", "!", "?"}  # `dana@x.com.` ends a sentence; _ADDR already took any `.label`
 
 
-def _cut(neighbour: str) -> bool:
-    """True if the char next to a fallback match shows the match is part of a longer address (D124)."""
-    return bool(neighbour) and (_bad_char(neighbour) or bool(_ADDR_CHAR.match(neighbour)))
+def _starts_clean(left: str) -> bool:
+    return not left or left in _LEFT_DELIMS
+
+
+def _ends_clean(right: str) -> bool:
+    return not right or right in _RIGHT_DELIMS
+
+
+def _folds_to_ascii(addr: str) -> bool:
+    """True if lower() maps a non-ASCII char of addr to ASCII (U+212A KELVIN SIGN -> 'k'): a look-alike (D125)."""
+    return not addr.isascii() and any(not c.isascii() and c.lower().isascii() for c in addr)
 
 
 def _valid_addr(addr: str) -> bool:
@@ -482,8 +495,10 @@ def _inline_forward(body: str) -> tuple[str, str | None, str, str] | None:
             pos = nxt
         from_value = next((v for k, v in fields.items() if k in _FROM_KEYS), "")
         email_addr, name = parse_address(from_value)
-        if email_addr == UNKNOWN:
-            continue
+        if email_addr == UNKNOWN and "@" not in from_value:
+            continue  # no sender address here: a shallower block (or the forwarder) is the sender
+        # An address the app would refuse (D124) or can't parse still marks a forward: its sender is UNKNOWN, never
+        # the forwarder, so forwarded text isn't filed (and burned) under them (code review of D124; D125).
         date_text = next((v for k, v in fields.items() if k in _DATE_KEYS), "")
         rest = body[pos:].split("\n")
         inner = "\n".join(line[2:] if line.startswith("> ") else line for line in rest)

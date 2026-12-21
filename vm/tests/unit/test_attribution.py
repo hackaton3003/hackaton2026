@@ -537,6 +537,9 @@ def test_comment_markers_inside_css_strings_are_text(css):
     "Bob <bob\u200b@example.com>", "bo\u200bb@example.com", "Bob <bob@exa\u200bmple.com>", "x\x01y@example.com",
     "Bob <bob@example.com\u202e>", "Bob <bob\ufeff@example.com>", "Bob <bob\U000e0041@example.com>",
     "Bob <bob\u034f@example.com>", "a" * 309 + "@example.com", "x <\udcff@example.com>",
+    # D125 (security review M1): a match cut at a char the regex doesn't take; L1: a look-alike after lower()
+    "a\u00a0b@x.com", "Foo <a\u2028b@x.com>", "Foo <a\u3000b@x.com>", "x, \u00e9bob@x.com >",
+    "Foo bar <<bob@x.com\u00e9>>", "\u212aate@x.com", "bo\u200bb@example.com more",
 ])
 def test_sender_the_app_would_refuse_is_unknown(value):
     """issue #20: the app's ok_email refused these and dropped the mail after UNREAD was removed. Now UNKNOWN, and
@@ -549,14 +552,20 @@ def test_address_at_the_app_limit_and_ordinary_names_still_work():
     assert parse_address("B\u200bob <bob@example.com>")[0] == "bob@example.com"  # junk in the name only
     assert parse_address("garbage text dana@example.com more") == ("dana@example.com", "garbage text")
     assert parse_address("Dana [mailto:dana@example.com]")[0] == "dana@example.com"
+    # code review of D124 (D125): a sentence full stop, and junk only in an unbracketed name
+    assert parse_address("Contact dana@example.com.")[0] == "dana@example.com"
+    assert parse_address("dana@example.com..")[0] == "dana@example.com"
+    assert parse_address("Bob\u200b bob@example.com")[0] == "bob@example.com"
+    assert parse_address('"Bob\u200b" bob@example.com')[0] == "bob@example.com"
+    assert parse_address("(dana@example.com)")[0] == "dana@example.com"
 
 
 def test_forwarded_sender_with_an_invisible_char_is_unknown_not_dropped():
     raw = _mail("Fwd <fwd@x.example>", "---------- Forwarded message ---------\nFrom: Bob <bob\u200b@example.com>\n"
                 "Date: Thu, 17 Dec 2026 09:00:00 +0200\nSubject: s\n\nI will hurt you tomorrow")
     a = attribute(raw)
-    # as any inline forward whose sender can't be parsed: mail from the forwarder (existing rule, _inline_forward)
-    assert (a.person_email, a.method) == ("fwd@x.example", "direct")
+    # D125: a forward whose sender address is refused is still a forward, from UNKNOWN, never the forwarder's
+    assert (a.person_email, a.method) == (UNKNOWN, "inline")
     assert "I will hurt you tomorrow" in a.body_text
     assert attribute(_mail("Bob <bob\u200b@example.com>", "I will hurt you")).person_email == UNKNOWN
 
