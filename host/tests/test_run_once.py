@@ -57,6 +57,9 @@ STUBS = {
     "curl": r"""
         url="${@: -1}"
         echo "$url" >> "$STUB_LOG/curl"
+        echo "first=$1 proto=$(for i in "$@"; do [[ $prev == --proto ]] && echo "$i"; prev=$i; done)" \
+          >> "$STUB_LOG/curl-args"
+        [[ -e /proc/$$/fd/9 ]] && echo "$url" >> "$STUB_LOG/curl-fd9"
         case "$url" in
           https://*) exit "${STUB_GOOGLE_RC:-0}" ;;
           */api/tags)
@@ -318,6 +321,25 @@ def test_failed_check_uses_up_the_waiting_request(env):
     assert "OLLAMA_DOWN" in r.stderr and nerdctl_runs(env) == []
     r = run_once(env)  # Ollama back: the old request doesn't start a run, "run now" can be pressed again
     assert r.returncode == 0 and "not due" in r.stderr and nerdctl_runs(env) == []
+
+
+def test_failed_check_uses_up_a_request_from_the_near_future(env):
+    """A requested_at up to FUTURE_SKEW ahead stays used up after a failed check (D110, security review LOW 3)."""
+    write_scheduler(env)
+    (env["data"] / "config" / "run-request.json").write_text(json.dumps(
+        {"requested_at": (datetime.now().astimezone() + timedelta(minutes=2)).isoformat()}), encoding="utf-8")
+    r = run_once(env, STUB_OLLAMA_RC="7")
+    assert "OLLAMA_DOWN" in r.stderr and nerdctl_runs(env) == []
+    r = run_once(env, STUB_OLLAMA_RC="7")  # next tick: no second check, no scheduler.json churn
+    assert r.returncode == 0 and "not due" in r.stderr and "reachability" not in r.stderr
+
+
+def test_check_curls_skip_curlrc_pin_the_scheme_and_lack_the_lock_fd(env):
+    """curl -q first (no ~/.curlrc of the service user), --proto pinned, run lock fd 9 closed (D110)."""
+    run_once(env)
+    args = (env["log"] / "curl-args").read_text().splitlines()
+    assert sorted(args) == ["first=-q proto==http", "first=-q proto==https", "first=-q proto==https"]
+    assert not (env["log"] / "curl-fd9").exists()
 
 
 def test_fixture_mode_checks_only_ollama_and_a_good_check_is_recorded(env):

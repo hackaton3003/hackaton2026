@@ -183,7 +183,8 @@ CHECK_CODES = ("NET_DNS", "GMAIL_UNREACHABLE", "OLLAMA_DOWN", "MODEL_MISSING")  
 
 def check_failed(now: datetime, plan_state: dict, prev: dict | None, code: str) -> dict:
     """scheduler.json after a failed reachability check (CONTRACT §3.1 step 4b): no VM started, so the last
-    run's times stay; last_attempt_at = now uses up a waiting request; next_run_at counted from now as usual."""
+    run's times stay; last_attempt_at = now and the plan's last_request_at use up a waiting request (also one
+    timestamped up to FUTURE_SKEW ahead, D110); next_run_at counted from now as usual."""
     if code not in CHECK_CODES:
         raise ValueError(f"unknown check code {code!r}")
     state = dict(prev) if isinstance(prev, dict) else {}
@@ -192,6 +193,8 @@ def check_failed(now: datetime, plan_state: dict, prev: dict | None, code: str) 
         "running": False,
         "next_run_at": plan_state["next_run_at"],
         "last_attempt_at": at,
+        "last_request_at": plan_state.get("last_request_at") if parse_time(plan_state.get("last_request_at")) else (
+            state.get("last_request_at") if parse_time(state.get("last_request_at")) else None),
         "last_check": {"ok": False, "code": code, "at": at},
         "interval_min": plan_state["interval_min"],
         "jitter_min": plan_state["jitter_min"],

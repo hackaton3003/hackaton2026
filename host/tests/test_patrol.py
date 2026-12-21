@@ -482,6 +482,10 @@ def test_check_failed_keeps_run_times_and_sets_attempt():
     assert s["last_started_at"] == prev["last_started_at"] and s["last_finished_at"] == prev["last_finished_at"]
     assert s["next_run_at"] == plan["next_run_at"] and s["running"] is False
     assert s["last_check"] == {"ok": False, "code": "GMAIL_UNREACHABLE", "at": s["last_attempt_at"]}
+    req = "2026-12-21T15:02:00+00:00"  # a request 2 min ahead is used up too (D110)
+    s2 = check_failed(now, {**plan, "last_request_at": req}, prev, "OLLAMA_DOWN")
+    assert s2["last_request_at"] == req
+    assert check_failed(now, plan, {**prev, "last_request_at": req}, "OLLAMA_DOWN")["last_request_at"] == req
     import pytest
 
     with pytest.raises(ValueError):

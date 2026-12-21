@@ -54,17 +54,17 @@ if [[ ${MAIL_SOURCE+set} == set ]]; then
 fi
 # --- 3b. reachability check (SCHED-7), still before any VM ----------------------------------------------------
 # All curls run in parallel (Google 4 s each, Ollama 3 s): the whole check takes at most ~4 s. Any HTTP answer
-# from Google counts as reachable; curl exit 6 = DNS, anything else = unreachable.
+# from Google counts as reachable; curl exit 6 = DNS, anything else = unreachable. curl -q (first argument) skips
+# the service user's ~/.curlrc ($DATA), --proto pins the scheme, and the run lock (fd 9) is closed for the check (D110).
 as_svc() { if [[ $EUID -eq 0 ]]; then runuser -u "$SVC_USER" -- "$@"; else "$@"; fi; }
-reach_check() {   # prints the failure code, or nothing
-  local tmp h rc code=""
-  tmp=$(mktemp -d)
+reach_check() {   # $1: an empty root-only temp dir. Prints the failure code, or nothing
+  local tmp=$1 h rc code=""
   if [[ $source_mode == gmail ]]; then
     for h in oauth2.googleapis.com gmail.googleapis.com; do
-      ( rc=0; as_svc curl -sS -o /dev/null --max-time 4 "https://$h/" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/$h" ) &
+      ( rc=0; as_svc curl -q -sS --proto =https -o /dev/null --max-time 4 "https://$h/" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/$h" ) &
     done
   fi
-  ( rc=0; as_svc curl -sS --max-time 3 --max-filesize 4194304 "http://$OLLAMA_IP:$OLLAMA_PORT/api/tags" \
+  ( rc=0; as_svc curl -q -sS --proto =http --max-time 3 --max-filesize 4194304 "http://$OLLAMA_IP:$OLLAMA_PORT/api/tags" \
       >"$tmp/tags" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/ollama" ) &
   wait
   if [[ $source_mode == gmail ]]; then
@@ -78,10 +78,11 @@ reach_check() {   # prints the failure code, or nothing
     if [[ $(<"$tmp/ollama") != 0 ]]; then code=OLLAMA_DOWN
     elif ! patrol model-ok <"$tmp/tags"; then code=MODEL_MISSING; fi
   fi
-  rm -rf "$tmp"
   printf '%s' "$code"
 }
-check=$(reach_check)
+check_tmp=$(mktemp -d) && [[ -d $check_tmp ]] || die "could not create a temp dir for the reachability check"
+check=$(reach_check "$check_tmp" 9>&-)
+rm -rf -- "$check_tmp"
 if [[ -n $check ]]; then
   patrol check-failed --code "$check" <<<"$plan" || die "could not write scheduler.json"
   log "no run: reachability check failed ($check); no VM started (SCHED-7)"
