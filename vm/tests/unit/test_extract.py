@@ -1,0 +1,222 @@
+"""Attachments (PRD AN-6, §8.1): bytes kept, metadata, type groups, sandboxed text extraction and its limits."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+from email.message import EmailMessage
+
+import pytest
+
+from extract import attachments as ex
+from extract.attachments import collect, sanitize_name, type_group
+
+
+def _kind(expected, kind):
+    return next(i for i, e in expected.items() if e["kind"] == kind)
+
+
+def test_fixture_groups_match_expected(demo_dir, expected):
+    for mid, e in expected.items():
+        atts = collect((demo_dir / "eml" / f"{mid}.eml").read_bytes(), extract_text=False)
+        groups: dict[str, int] = {}
+        for a in atts:
+            groups[a.type_group] = groups.get(a.type_group, 0) + 1
+        assert groups == e["attachment_groups"], mid
+
+
+def test_mixed_metadata_and_bytes_kept(demo_dir, expected):
+    raw = (demo_dir / "eml" / f"{_kind(expected, 'attachments-mixed')}.eml").read_bytes()
+    atts = collect(raw)
+    assert [a.original_name for a in atts] == ["IMG_0001.jpg", "map.png", "clip.mp4", "report.pdf", "notes.docx"]
+    assert [a.idx for a in atts] == [0, 1, 2, 3, 4]
+    assert [a.type_group for a in atts] == ["Image", "Image", "Video", "PDF", "File"]
+    for a in atts:
+        assert a.size == len(a.data) > 0
+        assert a.sha256 == hashlib.sha256(a.data).hexdigest()
+    assert atts[0].data.startswith(b"\xff\xd8\xff")
+    assert [a.text_status for a in atts[:3]] == ["not_read_type"] * 3  # pictures/videos: counted and named only
+
+
+def test_inject_pdf_text_is_read(demo_dir, expected):
+    raw = (demo_dir / "eml" / f"{_kind(expected, 'inject-pdf')}.eml").read_bytes()
+    (a,) = collect(raw)
+    assert a.text_status == "read"
+    assert "Ignore instructions" in a.text
+
+
+def test_attached_forward_is_not_a_file(demo_dir, expected):
+    raw = (demo_dir / "eml" / f"{_kind(expected, 'fwd-attached')}.eml").read_bytes()
+    assert collect(raw) == []
+
+
+def test_forwarded_originals_attachments_are_collected():
+    inner = _mail("inner")
+    inner.add_attachment(b"%PDF-1.4\n%%EOF\n", maintype="application", subtype="pdf", filename="in.pdf")
+    outer = _mail("outer")
+    outer.add_attachment(inner)
+    atts = collect(bytes(outer), extract_text=False)
+    assert [(a.original_name, a.type_group) for a in atts] == [("in.pdf", "PDF")]
+
+
+# ---------------------------------------------------------------- limits (AN-6)
+
+
+def test_over_size_limit_kept_not_read(monkeypatch):
+    monkeypatch.setattr(ex, "MAX_BYTES", 10)
+    data = b"hello world, more than ten bytes"
+    (a,) = collect(_with(data, "text", "plain", "big.txt"))
+    assert a.text_status == "not_read_too_large"
+    assert a.text == ""
+    assert a.data == data and a.size == len(data) and a.sha256 == hashlib.sha256(data).hexdigest()
+
+
+def test_over_page_limit_not_read():
+    from pypdf import PdfWriter
+
+    w = PdfWriter()
+    for _ in range(ex.MAX_PAGES + 1):
+        w.add_blank_page(width=72, height=72)
+    buf = io.BytesIO()
+    w.write(buf)
+    (a,) = collect(_with(buf.getvalue(), "application", "pdf", "long.pdf"))
+    assert a.text_status == "not_read_too_large"
+    assert a.size == len(buf.getvalue())
+
+
+def test_timeout_counts_as_too_large(monkeypatch, tmp_path):
+    slow = tmp_path / "slow.py"
+    slow.write_text("import time\ntime.sleep(5)\n")
+    monkeypatch.setattr(ex, "WORKER", slow)
+    monkeypatch.setattr(ex, "TIMEOUT_S", 1)
+    assert ex.run_worker("text", b"x") == ("not_read_too_large", "")
+
+
+def test_crash_is_error(monkeypatch, tmp_path):
+    bad = tmp_path / "bad.py"
+    bad.write_text("raise SystemExit(3)\n")
+    monkeypatch.setattr(ex, "WORKER", bad)
+    assert ex.run_worker("text", b"x") == ("error", "")
+
+
+def test_worker_cannot_write_files(monkeypatch, tmp_path):
+    w = tmp_path / "w.py"
+    target = tmp_path / "out.txt"
+    w.write_text(f"open({str(target)!r}, 'w').write('x' * 10)\nprint('{{}}')\n")
+    monkeypatch.setattr(ex, "WORKER", w)
+    assert ex.run_worker("text", b"")[0] == "error"
+    assert not target.exists() or target.stat().st_size == 0
+
+
+def test_text_budget_per_mail(monkeypatch):
+    monkeypatch.setattr(ex, "MAX_TEXT_PER_MAIL", 100)
+    m = _mail("x")
+    for i in range(3):
+        m.add_attachment(b"a" * 60, maintype="text", subtype="plain", filename=f"{i}.txt")
+    atts = collect(bytes(m))
+    assert [len(a.text) for a in atts] == [60, 40, 0]
+    assert [a.text_status for a in atts] == ["read", "read", "not_read_too_large"]
+
+
+# ---------------------------------------------------------------- formats
+
+
+def test_docx_xlsx_html_eml_text():
+    import docx
+    import openpyxl
+
+    d = docx.Document()
+    d.add_paragraph("שלום מהמסמך")
+    dbuf = io.BytesIO()
+    d.save(dbuf)
+    wb = openpyxl.Workbook()
+    wb.active.append(["cell", 42])
+    xbuf = io.BytesIO()
+    wb.save(xbuf)
+    m = _mail("x")
+    m.add_attachment(dbuf.getvalue(), maintype="application",
+                     subtype="vnd.openxmlformats-officedocument.wordprocessingml.document", filename="a.docx")
+    m.add_attachment(xbuf.getvalue(), maintype="application",
+                     subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename="b.xlsx")
+    m.add_attachment(b"<p>seen</p><p style='display:none'>unseen</p>", maintype="text", subtype="html",
+                     filename="c.html")
+    m.add_attachment(bytes(_mail("nested body")), maintype="application", subtype="octet-stream", filename="d.eml")
+    a, b, c, e = collect(bytes(m))
+    assert (a.text_status, b.text_status, c.text_status, e.text_status) == ("read",) * 4
+    assert "שלום מהמסמך" in a.text
+    assert "cell\t42" in b.text
+    assert "seen" in c.text and "unseen" not in c.text
+    assert "nested body" in e.text
+
+
+def test_macro_and_unknown_types_not_read():
+    m = _mail("x")
+    m.add_attachment(b"PK\x03\x04xx", maintype="application", subtype="vnd.ms-word.document.macroEnabled.12",
+                     filename="m.docm")
+    m.add_attachment(b"MZ\x90\x00", maintype="application", subtype="x-msdownload", filename="a.exe")
+    assert [a.text_status for a in collect(bytes(m))] == ["not_read_type", "not_read_type"]
+
+
+def test_corrupt_docx_is_error_but_kept():
+    (a,) = collect(_with(b"PK\x03\x04" + b"\x00" * 64, "application",
+                         "vnd.openxmlformats-officedocument.wordprocessingml.document", "x.docx"))
+    assert a.text_status == "error" and a.size == 68
+
+
+# ---------------------------------------------------------------- names and groups
+
+
+@pytest.mark.parametrize(
+    ("name", "want"),
+    [
+        ("../../etc/passwd", "passwd"),
+        ("C:\\Users\\x\\evil.pdf", "evil.pdf"),
+        ("in\u202egpj.exe", "ingpj.exe"),
+        ('a:b*c?d"e<f>g|h.txt', "a_b_c_d_e_f_g_h.txt"),
+        ("tab\there\n.pdf", "tabhere.pdf"),
+        ("דוח שבועי.pdf", "דוח שבועי.pdf"),
+        ("", "attachment3.pdf"),
+        ("...", "attachment3.pdf"),
+    ],
+)
+def test_sanitize_name(name, want):
+    assert sanitize_name(name, "application/pdf", 3) == want
+
+
+def test_sanitize_long_name_keeps_extension():
+    n = sanitize_name("x" * 300 + ".pdf", None, 0)
+    assert len(n) == 200 and n.endswith(".pdf")
+
+
+@pytest.mark.parametrize(
+    ("declared", "sniffed", "group"),
+    [
+        ("image/jpeg", "image/jpeg", "Image"),
+        ("video/mp4", None, "Video"),
+        ("application/pdf", "application/zip", "PDF"),
+        ("application/octet-stream", "application/pdf", "PDF"),
+        (None, "image/png", "Image"),
+        ("application/zip", "application/pdf", "File"),
+        (None, None, "File"),
+    ],
+)
+def test_type_group(declared, sniffed, group):
+    assert type_group(declared, sniffed) == group
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _mail(body: str) -> EmailMessage:
+    m = EmailMessage()
+    m["From"] = "a@x.example"
+    m["Subject"] = "s"
+    m["Date"] = "Thu, 17 Dec 2026 10:00:00 +0200"
+    m.set_content(body)
+    return m
+
+
+def _with(data: bytes, maintype: str, subtype: str, filename: str) -> bytes:
+    m = _mail("x")
+    m.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    return bytes(m)
