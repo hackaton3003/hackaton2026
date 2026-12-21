@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from analyze.config import load_operator_context, load_settings
 from analyze.llm import AnalysisFailed, BudgetExhausted, OllamaUnavailable, analyze
-from extract.attachments import collect
+from extract.attachments import ExtractDeadline, collect
 from fetch.source import STATE_FILE, GmailReauthError, MailSource, SourceError, load_state, make_source
 from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, parse_date, week_start_of
 from forensics.model import Attribution, MailForAnalysis
@@ -46,6 +46,7 @@ OUT = Path(os.environ.get("OUT_DIR", "/out"))
 CONFIG = Path(os.environ.get("CONFIG_DIR", "/config"))
 STATE = Path(os.environ.get("STATE_FILE", str(STATE_FILE)))
 ANALYZE_DEADLINE_S = 480.0  # IN-7: ~8 minutes, then the rest stays pending
+EXTRACT_DEADLINE_S = 495.0  # attachment extraction stops here; a mail it cuts is carried over (IN-7)
 WRITE_DEADLINE_S = 510.0  # past this, mails are carried over without rows (host kills at 540 s)
 MIN_ANALYSIS_S = 60.0  # don't start an analysis that can't finish before the deadline
 
@@ -181,7 +182,8 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             continue
         try:
             attribution = attribute(fm.raw, fm.internal_date, tz=tz)
-            atts = collect(fm.raw)
+            # collect() measures on time.monotonic(): map the run's extraction deadline from our clock onto it
+            atts = collect(fm.raw, deadline=time.monotonic() + EXTRACT_DEADLINE_S - (clock() - t0))
             text = "\n".join([attribution.subject, attribution.body_text, *(a.text for a in atts if a.text)])
             kw_hits = match_keywords(text, keywords)
             area_hits = match_areas(text, areas)
@@ -215,6 +217,10 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             conn.commit()
         except (GmailReauthError, ConfigError):
             raise
+        except ExtractDeadline:  # the run ran out of extraction time for this mail: next run, no rows now
+            conn.rollback()
+            out.pending_ids.append(fm.gmail_id)
+            continue
         except Exception as e:  # noqa: BLE001 - one bad mail must not sink the run, or hide: store it as failed
             conn.rollback()
             log("mail processing failed, stored as failed", e, fm.gmail_id)

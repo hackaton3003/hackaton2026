@@ -280,3 +280,66 @@ def _with(data: bytes, maintype: str, subtype: str, filename: str) -> bytes:
     m = _mail("x")
     m.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
     return bytes(m)
+
+
+# ---------------------------------------------------------------- run deadline (security review M2)
+
+
+def _two_txt():
+    m = _mail("x")
+    for i in range(2):
+        m.add_attachment(b"t", maintype="text", subtype="plain", filename=f"{i}.txt")
+    return collect(bytes(m), extract_text=False)
+
+
+def test_worker_gets_only_the_time_left_in_the_mail_budget(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ex, "run_worker", lambda kind, data, cs=None, timeout=ex.TIMEOUT_S: (seen.append(timeout),
+                                                                                             ("read", "x"))[1])
+    t = iter([0.0, 0.0, 50.0])
+    ex.extract_all(_two_txt(), clock=lambda: next(t))
+    assert seen == [ex.TIMEOUT_S, 10.0]  # second worker: 60 - 50 s left, never the full 20 s
+
+
+def test_run_deadline_cut_raises_extract_deadline(monkeypatch):
+    monkeypatch.setattr(ex, "run_worker", lambda *a, **k: ("read", "x"))
+    t = iter([0.0, 0.0, 29.5])
+    with pytest.raises(ex.ExtractDeadline):
+        ex.extract_all(_two_txt(), clock=lambda: next(t), deadline=30.0)
+
+
+def test_worker_killed_at_the_run_deadline_raises(monkeypatch):
+    seen = []
+
+    def worker(kind, data, cs=None, timeout=ex.TIMEOUT_S):
+        seen.append(timeout)
+        return "not_read_too_large", ""  # timed out
+
+    monkeypatch.setattr(ex, "run_worker", worker)
+    t = iter([0.0, 0.0, 10.0])
+    with pytest.raises(ex.ExtractDeadline):
+        ex.extract_all(_two_txt(), clock=lambda: next(t), deadline=10.0)
+    assert seen == [10.0]
+
+
+def test_mail_budget_cut_is_not_a_run_deadline(monkeypatch):
+    monkeypatch.setattr(ex, "run_worker", lambda *a, **k: ("read", "x"))
+    t = iter([0.0, 0.0, 59.5])
+    atts = _two_txt()
+    ex.extract_all(atts, clock=lambda: next(t), deadline=1000.0)  # the mail's own 60 s ran out, not the run
+    assert [a.text_status for a in atts] == ["read", "not_read_too_large"]
+
+
+def test_run_worker_timeout_never_above_the_cap(monkeypatch):
+    import subprocess
+
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw["timeout"])
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(ex.subprocess, "run", fake_run)
+    assert ex.run_worker("text", b"x", timeout=99) == ("not_read_too_large", "")
+    assert ex.run_worker("text", b"x", timeout=3.5)[0] == "not_read_too_large"
+    assert seen == [ex.TIMEOUT_S, 3.5]

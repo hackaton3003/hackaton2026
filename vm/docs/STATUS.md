@@ -43,7 +43,7 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 |---|---|---|
 | forensics, extract | `/code-review` + security | fixed (83dd4f0, 2fe077a) |
 | runout | security H2, L1, L2 + TZ | fixed 99a3ba9, tests 57f5803; `/code-review high` still to do |
-| runout + fetch + image @ 656e0a2 (after rebase) | `/code-review high` (8 + 1 nit), security (1 H, 1 M, 6 L) | code review all fixed (D56–D62); security H1, L3, L4, L5 fixed (same commit); **open:** M2, L6, L7, L8 below |
+| runout + fetch + image @ 656e0a2 (after rebase) | `/code-review high` (8 + 1 nit), security (1 H, 1 M, 6 L) | code review all fixed (D56–D62); security H1, L3, L4, L5 fixed (same commit); M2 fixed (D63); **open:** L6, L7, L8 below |
 | rules (2a) | `/code-review medium` (4), security (1 M + 2 L) | fixed (c31aacc, 7df660b) |
 | analyze c18ff67 (2b) | `/code-review high` (6), security (2 H, 2 M, 2 L) | fixed in 670c44d |
 | analyze 670c44d (2b re-review) | security: 1 H, 2 M, 3 L | **open**, see below |
@@ -58,7 +58,7 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 5. Gmail discovery: `static_discovery=True` done (80e9521); confirm on the demo PC.
 
 **Flow 1, security review of 656e0a2 (open):**
-- **MED M2:** slow attachments can make every run hit `TIMEOUT` (`collect()` up to ~80 s per mail, runs until 510 s, host kills at 540 s), so state.json never advances. Fix: pass a run deadline into `collect()`/worker timeouts, start a mail only if worst-case extraction fits, plus a per-run extraction budget. Longer term: ask the coordinator whether a TIMEOUT run may promote progress (CONTRACT §2).
+- ~~**MED M2:**~~ **fixed (D63)**; residual: no per-run extraction budget. Was: slow attachments can make every run hit `TIMEOUT` (`collect()` up to ~80 s per mail, runs until 510 s, host kills at 540 s), so state.json never advances. Fix: pass a run deadline into `collect()`/worker timeouts, start a mail only if worst-case extraction fits, plus a per-run extraction budget. Longer term: ask the coordinator whether a TIMEOUT run may promote progress (CONTRACT §2).
 - LOW L6: carried-over ids have no attempt cap (a 5xx id costs ~17 s of retries every run), `pending_ids` is uncapped, and `merged_state` builds sets per element (quadratic after a flood).
 - LOW L7: the extraction worker runs as the uid that writes `/out`; `RLIMIT_FSIZE=0` doesn't stop creating an empty `/out/DONE`. Fix: no write access to `/out` for the worker (Landlock, seccomp, or another uid). libmagic `from_buffer` runs in the main process without limits.
 - LOW L8: apt `libmagic1`/`tzdata` aren't version-pinned; the lock command installs `pip-tools` unpinned.
@@ -92,7 +92,7 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 **Gate 1 (track A):**
 | Item | State |
 |---|---|
-| ruff + pytest < 10 s | done |
+| ruff + pytest < 10 s | done, but 376 tests take 9.3 s: close to the limit |
 | pipeline over all fixtures | done (`test_gate1_all_fixtures`) |
 | IN-4/404/IN-7/IN-9/IN-8 tests | done |
 | IN-2 grep | done (use `--exclude-dir=.venv`) |

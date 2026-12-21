@@ -699,3 +699,27 @@ def test_poison_mail_without_blank_line_has_bounded_headers(poison_env, tmp_path
     main.run()
     (h,) = rows(poison_env["out"], "SELECT headers_text FROM mail WHERE gmail_id='900-poison'")[0]
     assert len(h.encode()) <= MAX_HEADER_BLOCK
+
+
+def test_extract_deadline_carries_the_mail_over_without_rows(env, monkeypatch):
+    """Security M2: a mail the run's extraction deadline cuts is pending (no rows); the run ends ok."""
+    from extract.attachments import ExtractDeadline
+
+    real, seen = main.collect, []
+
+    def collect(raw, deadline=None):
+        seen.append(deadline - time.monotonic())
+        if b"016-attachments-mixed" in raw or len(seen) == 3:
+            raise ExtractDeadline()
+        return real(raw, deadline=deadline)
+
+    monkeypatch.setattr(main, "collect", collect)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result FROM run_info") == [("ok",)]
+    st = json.loads((out / "state.json").read_text())
+    assert len(st["pending_ids"]) >= 1
+    for gid in st["pending_ids"]:
+        assert rows(out, "SELECT count(*) FROM mail WHERE gmail_id = ?", gid) == [(0,)]
+        assert gid not in st["seen_ids"]
+    assert all(main.EXTRACT_DEADLINE_S - 30 < left <= main.EXTRACT_DEADLINE_S for left in seen)
