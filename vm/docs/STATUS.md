@@ -11,7 +11,7 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 | 2 strict `MAIL_SOURCE` | f5231ea | D52 |
 | 3 tzdata + TZ check at build | 540b7ac | D55 |
 | 4 pypdf ≥ 6.21.4 (locked 7.4.2), defusedxml, hash lock | 540b7ac | D55 |
-| 5 base pinned by digest, `.containerignore` | 540b7ac | D55 |
+| 5 base pinned by digest, ignore file | 540b7ac, renamed to `.dockerignore` later | D55, D62 |
 | 6 `foreign_keys=ON`, id rule `^[A-Za-z0-9_-]{1,64}$` | f5231ea | D54 |
 | 7 operator-context caps, clamp before validation | flow 2 | – |
 
@@ -42,6 +42,7 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 |---|---|---|
 | forensics, extract | `/code-review` + security | fixed (83dd4f0, 2fe077a) |
 | runout | security H2, L1, L2 + TZ | fixed 99a3ba9, tests 57f5803; `/code-review high` still to do |
+| runout + fetch + image @ 656e0a2 (after rebase) | `/code-review high` (8 + 1 nit), security (1 H, 1 M, 6 L) | code review all fixed (D56–D62); security H1, L3, L4, L5 fixed (same commit); **open:** M2, L6, L7, L8 below |
 | rules (2a) | `/code-review medium` (4), security (1 M + 2 L) | fixed (c31aacc, 7df660b) |
 | analyze c18ff67 (2b) | `/code-review high` (6), security (2 H, 2 M, 2 L) | fixed in 670c44d |
 | analyze 670c44d (2b re-review) | security: 1 H, 2 M, 3 L | **open**, see below |
@@ -54,6 +55,12 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 3. ~~`create_db` before the `try`~~ done (2739f39, D53).
 4. Re-analysis after an error run: state.json isn't promoted, so mails analyzed before e.g. `OLLAMA_DOWN` are analyzed again next run, with a possible second warning or a STY baseline counted twice. Check with B/D.
 5. Gmail discovery: `static_discovery=True` done (80e9521); confirm on the demo PC.
+
+**Flow 1, security review of 656e0a2 (open):**
+- **MED M2:** slow attachments can make every run hit `TIMEOUT` (`collect()` up to ~80 s per mail, runs until 510 s, host kills at 540 s), so state.json never advances. Fix: pass a run deadline into `collect()`/worker timeouts, start a mail only if worst-case extraction fits, plus a per-run extraction budget. Longer term: ask the coordinator whether a TIMEOUT run may promote progress (CONTRACT §2).
+- LOW L6: carried-over ids have no attempt cap (a 5xx id costs ~17 s of retries every run), `pending_ids` is uncapped, and `merged_state` builds sets per element (quadratic after a flood).
+- LOW L7: the extraction worker runs as the uid that writes `/out`; `RLIMIT_FSIZE=0` doesn't stop creating an empty `/out/DONE`. Fix: no write access to `/out` for the worker (Landlock, seccomp, or another uid). libmagic `from_buffer` runs in the main process without limits.
+- LOW L8: apt `libmagic1`/`tzdata` aren't version-pinned; the lock command installs `pip-tools` unpinned.
 
 **Flow 2, analyze 670c44d re-review:**
 - **HIGH:** cleaning is still quadratic: the until-stable loop removes one nesting level per pass, and NFKC expands U+FDFA 18× after the char cap (25 s at depth 900). Fix: one pass that replaces each match with a placeholder like `[x]`; NFKC + translate per part, then cap, then strip markers.

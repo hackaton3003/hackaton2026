@@ -26,7 +26,7 @@ from analyze.config import load_operator_context, load_settings
 from analyze.llm import AnalysisFailed, BudgetExhausted, OllamaUnavailable, analyze
 from extract.attachments import collect
 from fetch.source import STATE_FILE, GmailReauthError, MailSource, SourceError, load_state, make_source
-from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, week_start_of
+from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, parse_date, week_start_of
 from forensics.model import Attribution, MailForAnalysis
 from rules.match import load_areas, load_keywords, match_areas, match_keywords
 from runout.writer import (
@@ -52,6 +52,17 @@ MIN_ANALYSIS_S = 60.0  # don't start an analysis that can't finish before the de
 
 class RunTimeout(BaseException):
     """SIGTERM from the host's timeout. BaseException, so no broad `except Exception` can swallow it."""
+
+
+class ConfigError(Exception):
+    """people-context.json or areas.json is broken: the run fails (invariant 7); the mail is never `failed`."""
+
+
+def operator_context(person_email: str):
+    try:
+        return load_operator_context(person_email, CONFIG)
+    except (ValueError, OSError) as e:
+        raise ConfigError(type(e).__name__) from e
 
 
 def log(what: str, e: BaseException | None = None, gmail_id: str | None = None) -> None:
@@ -86,37 +97,44 @@ def run(clock=time.monotonic) -> int:
     run_id = os.environ.get("RUN_ID") or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     source_name = "fixtures" if os.environ.get("MAIL_SOURCE") == "fixtures" else "gmail"
     started = now_local(tz)
+    prev_term = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, _on_term)
     conn: sqlite3.Connection | None = None
     result, code, message, model = "ok", None, None, None
     first_run, pending_count, state = False, 0, None
     try:
-        reset_run_dir(OUT)
-        conn = create_db(OUT)  # inside the try: a failure here is still an INTERNAL run with DONE (CONTRACT §2)
-        settings = load_settings(CONFIG)
-        model = settings.model
-        keywords = load_keywords(CONFIG)
-        areas = load_areas(CONFIG)
-        src = make_source(os.environ, load_state(STATE))
-        fetched = src.fetch()
-        first_run = src.first_run
-        res = process(conn, src, fetched, keywords=keywords, areas=areas, model=model,
-                      distress_threshold=settings.distress_threshold, tz=tz, t0=t0, clock=clock)
-        state = src.next_state(res.done_ids, res.pending_ids)
-        pending_count = len(state["pending_ids"])
-        if res.ollama_down:
-            result, code, message = "error", "OLLAMA_DOWN", "Ollama unreachable; mails left pending_analysis"
-    except GmailReauthError:
-        result, code, message = "error", "GMAIL_REAUTH", "Gmail authorization expired: re-authorize Gmail"
-    except SourceError:  # IN-8: never guess the mailbox
-        result, code, message = "error", "INTERNAL", "MAIL_SOURCE must be gmail or fixtures"
-    except RunTimeout:
+        try:
+            reset_run_dir(OUT)
+            conn = create_db(OUT)  # inside the try: a failure here is still an INTERNAL run with DONE (CONTRACT §2)
+            settings = load_settings(CONFIG)
+            model = settings.model
+            keywords = load_keywords(CONFIG)
+            areas = load_areas(CONFIG)
+            operator_context("")  # parses people-context.json up front: a broken file fails here (invariant 7)
+            src = make_source(os.environ, load_state(STATE))
+            fetched = src.fetch()
+            first_run = src.first_run
+            res = process(conn, src, fetched, keywords=keywords, areas=areas, model=model,
+                          distress_threshold=settings.distress_threshold, tz=tz, t0=t0, clock=clock)
+            state = src.next_state(res.done_ids, res.pending_ids)
+            pending_count = len(state["pending_ids"])
+            if res.ollama_down:
+                result, code, message = "error", "OLLAMA_DOWN", "Ollama unreachable; mails left pending_analysis"
+        except GmailReauthError:
+            result, code, message = "error", "GMAIL_REAUTH", "Gmail authorization expired: re-authorize Gmail"
+        except SourceError:  # IN-8: never guess the mailbox
+            result, code, message = "error", "INTERNAL", "MAIL_SOURCE must be gmail or fixtures"
+        except ConfigError:
+            result, code, message = "error", "INTERNAL", "people-context.json or areas.json is invalid"
+        except Exception as e:  # noqa: BLE001 - every failure still ends with run_info + DONE
+            log("run failed", e)
+            result, code, message = "error", "INTERNAL", f"{type(e).__name__}"[:200]
+    except RunTimeout:  # outside the inner handlers, so a SIGTERM while one of them runs is caught too
         result, code, message = "error", "TIMEOUT", "run stopped by the host timeout"
-    except Exception as e:  # noqa: BLE001 - every failure still ends with run_info + DONE
-        log("run failed", e)
-        result, code, message = "error", "INTERNAL", f"{type(e).__name__}"[:200]
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        # SIGTERM is ignored from here on, so run_info and DONE are always written; the host's SIGKILL
+        # (timeout -k) stays the backstop.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
         try:
             if conn is None:  # create_db failed: one attempt on a fresh file, so the app can still show the error
@@ -137,6 +155,7 @@ def run(clock=time.monotonic) -> int:
             write_state(OUT, state)
     finally:
         write_done(OUT)  # always last (CONTRACT §2)
+        signal.signal(signal.SIGTERM, prev_term)
     return 0
 
 
@@ -152,7 +171,8 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             model: str, distress_threshold: int, tz: tzinfo | None, t0: float, clock=time.monotonic) -> Outcome:
     out = Outcome()
     slowest = MIN_ANALYSIS_S
-    for fm in fetched:  # newest first (IN-7)
+    for i in range(len(fetched)):  # newest first (IN-7)
+        fm, fetched[i] = fetched[i], None  # drop the list's reference: each raw is freed once its mail is done
         if not valid_id(fm.gmail_id):  # never a path, a row or state; the id itself isn't logged
             log("mail id is not [A-Za-z0-9_-]{1,64}, skipped")
             continue
@@ -174,10 +194,10 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
                 # analyze() measures its deadline on time.monotonic(); map the budget left on our clock onto it
                 deadline = time.monotonic() + ANALYZE_DEADLINE_S - (started - t0)
                 try:
-                    analysis = analyze(mail, load_operator_context(attribution.person_email, CONFIG),
+                    analysis = analyze(mail, operator_context(attribution.person_email), config_dir=CONFIG,
                                        deadline=deadline)
                     state, analyzed_at = "analyzed", now_local(tz)
-                    style = json.dumps(compute_style(attribution.body_text, attribution.original_sent_at))
+                    style = _style(attribution)
                 except BudgetExhausted:  # IN-7: pending, not failed; must not reach the poison-mail handler
                     out.budget_out = True
                 except AnalysisFailed:
@@ -193,18 +213,19 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
                        style_features=style, keyword_hits=kw_hits, area_hits=area_hits,
                        distress_threshold=distress_threshold)
             conn.commit()
-        except GmailReauthError:
+        except (GmailReauthError, ConfigError):
             raise
         except Exception as e:  # noqa: BLE001 - one bad mail must not sink the run, or hide: store it as failed
             conn.rollback()
             log("mail processing failed, stored as failed", e, fm.gmail_id)
-            out.done_ids.append(fm.gmail_id)
             try:
                 write_minimal(conn, fm, keywords=keywords, tz=tz, distress_threshold=distress_threshold)
                 conn.commit()
-            except Exception as e2:  # noqa: BLE001
+                out.done_ids.append(fm.gmail_id)  # seen only once its row is stored
+            except Exception as e2:  # noqa: BLE001 - no row at all: carry it over, never mark it seen
                 conn.rollback()
                 log("minimal row failed too", e2, fm.gmail_id)
+                out.pending_ids.append(fm.gmail_id)
             continue
 
         if state == "pending_analysis":
@@ -221,6 +242,15 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
     return out
 
 
+def _style(attribution: Attribution) -> str | None:
+    """STY-1 features. An error here must not throw away a stored analysis (it would become a `failed` row)."""
+    try:
+        return json.dumps(compute_style(attribution.body_text, attribution.original_sent_at))
+    except Exception as e:  # noqa: BLE001
+        log("compute_style failed, style_features left empty", e)
+        return None
+
+
 def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], tz: tzinfo | None,
                   distress_threshold: int) -> None:
     """A mail that broke parsing: raw eml kept, top From if cheaply found, a bounded best-effort body,
@@ -230,12 +260,20 @@ def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], tz: tzin
     head, body = (raw[: m.start()], raw[m.end():]) if m else (raw[:1_000_000], b"")
     fm_from = re.search(rb"(?im)^from:[^\r\n]{0,300}", head)
     person, name = parse_address(fm_from.group(0)[5:].decode("utf-8", "replace")) if fm_from else (UNKNOWN, None)
-    when = (datetime.fromtimestamp(fm.internal_date / 1000, UTC) if fm.internal_date else datetime.now(UTC))
+    # D4's fallbacks: Gmail internalDate, then the top Date header (fixture mode has no internalDate), then now
+    date_source, when = "gmail_internal", None
+    if fm.internal_date:
+        when = datetime.fromtimestamp(fm.internal_date / 1000, UTC)
+    else:
+        fm_date = re.search(rb"(?im)^date:[^\r\n]{0,200}", head)
+        when = parse_date(fm_date.group(0)[5:].decode("utf-8", "replace").strip(), tz) if fm_date else None
+        date_source = "header" if when else "gmail_internal"
+    when = when or datetime.now(UTC)
     local = when.astimezone(tz) if tz else when.astimezone()
     text = body[:200_000].decode("utf-8", errors="replace")
     attribution = Attribution(person_email=person, display_name_hint=name, via_account=None, method="direct",
-                              original_sent_at=local, date_source="gmail_internal", week_start=week_start_of(local),
-                              subject="", headers_text=headers_text(raw), body_text=text)
+                              original_sent_at=local, date_source=date_source, week_start=week_start_of(local),
+                              subject="", headers_text=headers_text(head), body_text=text)
     raw_path, _ = write_files(OUT, fm.gmail_id, raw, [])
     write_mail(conn, gmail_id=fm.gmail_id, internal_date=fm.internal_date, attribution=attribution, attachments=[],
                raw_path=raw_path, attachment_paths=[], analysis_state="failed", analysis=None, model=None,

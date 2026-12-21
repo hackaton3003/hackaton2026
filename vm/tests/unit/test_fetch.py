@@ -280,6 +280,32 @@ def test_403_permission_error_is_not_retried():
     assert len(svc.get_errors["a"]) == 1  # not retried
 
 
+def test_http_400_drops_the_id(capsys):
+    """A 400 means the id isn't a Gmail id (e.g. a fixture stem left in state): permanent, not carried over."""
+    svc = FakeGmail({"b": 1}, history_pages=[added("b")])
+    s = gmail(svc, {**STATE, "pending_ids": ["003-threat-he"]})
+    svc.get_errors["003-threat-he"] = [HttpError(400, "invalidArgument")]
+    assert [m.gmail_id for m in s.fetch()] == ["b"]
+    assert s.next_state(["b"], [])["pending_ids"] == []
+    assert "HTTP 400, id dropped id=003-threat-he" in capsys.readouterr().err
+
+
+def test_fetch_byte_cap_carries_the_rest_over():
+    svc = FakeGmail({"a": 3, "b": 2, "c": 1}, history_pages=[added("a", "b", "c")])
+    s = GmailSource(svc, STATE, sleep=lambda s: None, max_fetch_bytes=1)  # each fake raw is > 1 byte
+    got = s.fetch()
+    assert len(got) == 1
+    assert sorted(s.next_state([got[0].gmail_id], [])["pending_ids"]) == sorted({"a", "b", "c"} - {got[0].gmail_id})
+
+
+def test_fixture_run_keeps_gmail_pending_ids(demo_dir):
+    ids = sorted(p.stem for p in (demo_dir / "eml").glob("*.eml"))
+    s = FixtureSource(demo_dir, {**STATE, "pending_ids": ["18c2f0a9b1e4d7c3", ids[0]]})
+    got = [m.gmail_id for m in s.fetch()]
+    st = s.next_state(got, [])
+    assert st["pending_ids"] == ["18c2f0a9b1e4d7c3"]  # Gmail's carry-over survives; the fixture one was handled
+
+
 def test_one_id_failing_persistently_is_carried_over(capsys):
     svc = FakeGmail({"a": 2, "b": 1}, history_pages=[added("b", "a")])
     svc.get_errors["a"] = [HttpError(500)] * 10

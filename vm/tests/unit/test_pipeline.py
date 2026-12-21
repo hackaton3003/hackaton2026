@@ -244,7 +244,8 @@ def test_analyze_gets_monotonic_deadline(env, monkeypatch):
     t = [1000.0]
     seen: list[tuple[float, float, float]] = []
 
-    def analyze(mail, ctx, *, deadline):
+    def analyze(mail, ctx, *, deadline, config_dir):
+        assert config_dir == main.CONFIG  # $CONFIG_DIR, not analyze()'s own /config default (review)
         seen.append((deadline, time.monotonic(), t[0]))
         t[0] += 50
         return fake_analysis("routine")
@@ -468,7 +469,9 @@ def test_poison_mail_minimal_row_fails_too(poison_env, monkeypatch, capsys):
     out = poison_env["out"]
     assert rows(out, "SELECT result FROM run_info") == [("ok",)]
     assert dict(rows(out, "SELECT gmail_id, analysis_state FROM mail")) == {"100-fine": "analyzed"}
-    assert "900-poison" in json.loads((out / "state.json").read_text())["seen_ids"]
+    st = json.loads((out / "state.json").read_text())
+    assert "900-poison" not in st["seen_ids"] and st["pending_ids"] == ["900-poison"]  # no row: retried next run
+    assert rows(out, "SELECT pending_count FROM run_info") == [(1,)]
     err = capsys.readouterr().err
     assert "minimal row failed too id=900-poison (OSError)" in err and MAILTEXT not in err
 
@@ -577,3 +580,122 @@ def test_invalid_mail_id_never_becomes_a_path(env, tmp_path, monkeypatch, capsys
 @pytest.mark.parametrize("ok", ["18c2f0a9b1e4d7c3", "000-routine-he", "A_b-9", "x" * 64])
 def test_valid_ids(ok):
     assert main.valid_id(ok)
+
+
+# ---------------------------------------------------------------- code review + security review fixes
+
+
+def _config_copy(demo_dir, tmp_path, monkeypatch) -> Path:
+    import shutil
+
+    cfg = tmp_path / "cfg"
+    shutil.copytree(demo_dir / "config", cfg)
+    monkeypatch.setattr(main, "CONFIG", cfg)
+    return cfg
+
+
+def test_broken_people_context_fails_the_run_up_front(env, demo_dir, tmp_path, monkeypatch):
+    """Invariant 7: a broken people-context.json is an INTERNAL run, never every mail stored as failed."""
+    (_config_copy(demo_dir, tmp_path, monkeypatch) / "people-context.json").write_text("{not json")
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result, error_code, error_message FROM run_info") == [
+        ("error", "INTERNAL", "people-context.json or areas.json is invalid")]
+    assert rows(out, "SELECT count(*) FROM mail") == [(0,)] and not (out / "state.json").exists()
+    assert_done_last(out)
+
+
+def test_people_context_broken_mid_run_fails_the_run_not_the_mail(env, monkeypatch):
+    real, n = main.load_operator_context, [0]
+
+    def flaky(email, config_dir):
+        n[0] += 1
+        if n[0] == 3:  # the app rewrote the file while the run was going
+            raise ValueError("people-context.json: invalid JSON")
+        return real(email, config_dir)
+
+    monkeypatch.setattr(main, "load_operator_context", flaky)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result, error_code FROM run_info") == [("error", "INTERNAL")]
+    assert rows(out, "SELECT count(*) FROM mail WHERE analysis_state = 'failed'") == [(0,)]
+    assert not (out / "state.json").exists()
+
+
+def test_style_error_keeps_the_analysis(env, monkeypatch, capsys):
+    def broken(text, sent_at):
+        raise ZeroDivisionError()
+
+    monkeypatch.setattr(main, "compute_style", broken)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT count(*) FROM mail WHERE analysis_state != 'analyzed'") == [(0,)]
+    assert rows(out, "SELECT count(*) FROM mail WHERE style_features IS NOT NULL") == [(0,)]
+    assert "compute_style failed" in capsys.readouterr().err
+
+
+def test_fetched_raws_are_released_as_mails_are_done(env, monkeypatch):
+    lists = []
+    real = main.process
+
+    def spy(conn, src, fetched, **kw):
+        lists.append(fetched)
+        return real(conn, src, fetched, **kw)
+
+    monkeypatch.setattr(main, "process", spy)
+    main.run()
+    assert lists and lists[0] and all(f is None for f in lists[0])
+
+
+def test_sigterm_while_finishing_is_ignored(env, monkeypatch):
+    """Invariant 2: a SIGTERM after the main work still ends with run_info + DONE (SIG_IGN, not SIG_DFL)."""
+    import os
+    import signal
+
+    real = main.write_run_info
+
+    def term_then_write(conn, **kw):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return real(conn, **kw)
+
+    monkeypatch.setattr(main, "write_run_info", term_then_write)
+    before = signal.getsignal(signal.SIGTERM)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result FROM run_info") == [("ok",)]
+    assert_done_last(out)
+    assert signal.getsignal(signal.SIGTERM) == before  # restored after DONE
+
+
+def test_timeout_inside_an_error_handler_still_writes_done(env, monkeypatch):
+    def broken(config_dir):
+        raise ValueError("bad settings")
+
+    def log(what, e=None, gmail_id=None):
+        if what == "run failed":
+            raise main.RunTimeout()
+
+    monkeypatch.setattr(main, "load_settings", broken)
+    monkeypatch.setattr(main, "log", log)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result, error_code FROM run_info") == [("error", "TIMEOUT")]
+    assert_done_last(out)
+
+
+def test_poison_fixture_mail_keeps_its_date_header_week(poison_env):
+    """No internalDate in fixture mode: the minimal row takes the top Date header, not now (BRN-2)."""
+    main.run()
+    out = poison_env["out"]
+    assert rows(out, "SELECT original_sent_at, date_source, week_start FROM mail WHERE gmail_id='900-poison'") == [
+        ("2026-12-21T09:00:00+02:00", "header", "2026-12-20")]
+
+
+def test_poison_mail_without_blank_line_has_bounded_headers(poison_env, tmp_path):
+    from forensics.attribution import MAX_HEADER_BLOCK
+
+    big = b"From: a@example.org\r\nX-Pad: " + b"EVACUATE " * 200_000  # ~1.8 MB, no blank line at all
+    (tmp_path / "fx" / "eml" / "900-poison.eml").write_bytes(big)
+    main.run()
+    (h,) = rows(poison_env["out"], "SELECT headers_text FROM mail WHERE gmail_id='900-poison'")[0]
+    assert len(h.encode()) <= MAX_HEADER_BLOCK

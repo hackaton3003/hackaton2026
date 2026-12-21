@@ -19,6 +19,7 @@ from fetch.source import FetchedMail, GmailReauthError, merged_state
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 MAX_FETCH = 100  # raw gets per run; the rest is carried over in pending_ids (IN-7)
+MAX_FETCH_BYTES = 300_000_000  # raw bytes held per run in the 2 GB VM (Gmail takes 50 MB mails); rest carried over
 FETCH_BUDGET_S = 180.0  # leave the rest of the 8-minute budget for analysis
 UNITS_PER_MIN = 5000  # Gmail allows 6000 per user per minute
 COST = {"getProfile": 1, "history.list": 2, "messages.list": 5, "messages.get": 60, "messages.modify": 5}
@@ -83,13 +84,15 @@ class GmailSource:
 
     def __init__(self, service: Any, state: dict | None, *, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 max_fetch: int = MAX_FETCH, fetch_budget_s: float = FETCH_BUDGET_S) -> None:
+                 max_fetch: int = MAX_FETCH, fetch_budget_s: float = FETCH_BUDGET_S,
+                 max_fetch_bytes: int = MAX_FETCH_BYTES) -> None:
         self.svc = service
         self.state = state
         self.sleep = sleep
         self.clock = clock
         self.wall = wall
         self.max_fetch = max_fetch
+        self.max_fetch_bytes = max_fetch_bytes
         self.fetch_budget_s = fetch_budget_s
         self.first_run = False
         self.history_id: str | None = None
@@ -201,9 +204,9 @@ class GmailSource:
 
     def _get_raw(self, ids: list[str]) -> list[FetchedMail]:
         out: list[FetchedMail] = []
-        start = self.clock()
+        start, held = self.clock(), 0
         for n, mid in enumerate(ids):
-            if n >= self.max_fetch or self.clock() - start > self.fetch_budget_s:
+            if n >= self.max_fetch or self.clock() - start > self.fetch_budget_s or held >= self.max_fetch_bytes:
                 self.unfetched.extend(ids[n:])
                 break
             try:
@@ -214,13 +217,17 @@ class GmailSource:
                 status = http_status(e)
                 if status == 404:  # deleted since it arrived: nothing to keep
                     continue
-                if status is None or not (status >= 500 or status == 400):
+                if status == 400:  # not a Gmail id (e.g. a fixture stem from a fixture run's state): permanent
+                    print(f"mailvm: messages.get HTTP 400, id dropped id={mid}", file=sys.stderr)
+                    continue
+                if status is None or status < 500:
                     raise  # network down, 403, 429 after the retries: systemic, fail the run
-                # one id keeps failing (persistent 5xx, or 400): carry it over, don't block every later run
+                # one id keeps failing with 5xx: carry it over, don't block every later run
                 print(f"mailvm: messages.get failed, carried over id={mid} (HTTP {status})", file=sys.stderr)
                 self.unfetched.append(mid)
                 continue
             raw = base64.urlsafe_b64decode(msg["raw"] + "=" * (-len(msg["raw"]) % 4))
+            held += len(raw)
             internal = int(msg.get("internalDate", 0)) or None
             out.append(FetchedMail(gmail_id=mid, raw=raw, internal_date=internal))
             self._max_internal = max(self._max_internal, internal or 0)

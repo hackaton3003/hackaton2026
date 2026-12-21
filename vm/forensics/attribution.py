@@ -164,10 +164,14 @@ def week_start_of(local_dt: datetime) -> date:
     return d - timedelta(days=(d.weekday() + 1) % 7)
 
 
+MAX_HEADER_BLOCK = 256_000  # bytes of the top header block kept in headers_text (D7)
+
+
 def headers_text(raw: bytes) -> str:
     """Top-level header block exactly as received (folding kept), lines CRLF-joined, no trailing CRLF."""
-    m = re.search(rb"\r?\n\r?\n", raw)
-    block = raw[: m.start()] if m else raw
+    head = raw[:MAX_HEADER_BLOCK]  # a mail with no blank line must not turn its whole body into "headers"
+    m = re.search(rb"\r?\n\r?\n", head)
+    block = head[: m.start()] if m else head
     lines = re.split(rb"\r\n|\n|\r", block)
     return "\r\n".join(line.decode("utf-8", errors="replace") for line in lines)
 

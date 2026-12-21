@@ -18,10 +18,12 @@ class FixtureSource:
         self.root = root
         self.state = state or {}
         self.first_run = False
+        self._stems: set[str] = set()
 
     def fetch(self) -> list[FetchedMail]:
         seen = set(self.state.get("seen_ids", []))
         files = sorted((self.root / "eml").glob("*.eml"), reverse=True)
+        self._stems = {f.stem for f in files}
         new = [f for f in files if f.is_file() and not f.is_symlink() and f.stem not in seen]
         return [FetchedMail(gmail_id=f.stem, raw=f.read_bytes(), internal_date=None) for f in new]
 
@@ -29,5 +31,8 @@ class FixtureSource:
         return None
 
     def next_state(self, analyzed_ids: list[str], pending_ids: list[str]) -> dict:
+        """Gmail's carried-over ids (not fixture files) stay pending, so a fixture run never loses them."""
+        handled = set(analyzed_ids) | self._stems
+        keep = [i for i in self.state.get("pending_ids", []) if i not in handled]
         return merged_state(self.state, self.state.get("history_id"), int(self.state.get("last_internal_date", 0)),
-                            analyzed_ids, pending_ids)
+                            analyzed_ids, list(pending_ids) + keep)

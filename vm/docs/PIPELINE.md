@@ -37,6 +37,7 @@ run()
 |---|---|---|---|---|
 | `analyzed` | full + analysis + triggers | yes | – | yes |
 | `failed` (AnalysisFailed, or the mail raised) | full, or minimal for a mail that raised | yes | – | no |
+| a mail that raised **and** whose minimal row failed (D58) | none | – | yes | no |
 | `pending_analysis` (over budget / Ollama down) | full, no analysis | – | yes | no |
 | past 510 s or past the fetch cap | none | – | yes | no |
 
