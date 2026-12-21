@@ -33,7 +33,7 @@ function Nav() {
           className={({ isActive }) =>
             cn(
               "flex items-center gap-3 rounded-md border-s-[3px] px-3 py-2.5 text-sm font-semibold transition-colors duration-150 hover:bg-muted",
-              // Active item: teal accent bar on the start edge (logical, so right in RTL) and teal icon.
+              // Active item: accent bar on the start edge (logical, so right in RTL) and accent icon.
               isActive ? "border-primary bg-muted text-foreground [&_svg]:text-primary" : "border-transparent text-muted-foreground",
             )
           }
