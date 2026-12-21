@@ -9,7 +9,8 @@ with EPERM:
 - network (socket, socketpair, connect, bind, listen, accept, sendto, sendmsg, sendmmsg);
 - new programs, processes and threads (execve, execveat, clone, clone3, fork, vfork; RLIMIT_NPROC 0 as well);
 - other processes (fcntl F_SETOWN/F_SETSIG/F_SETOWN_EX, ptrace, process_vm_readv/writev, kill, tkill, tgkill,
-  rt_(tg)sigqueueinfo, pidfd_*, prlimit64, setpriority, ioprio_set, sched_set*, migrate/move_pages, process_madvise/mrelease, kcmp);
+  rt_(tg)sigqueueinfo, pidfd_*, prlimit64, setpriority, ioprio_set, sched_set*, migrate/move_pages,
+  process_madvise/mrelease, kcmp);
 - path changes (unlink, rename, link, symlink, mkdir, rmdir, mknod, truncate, chmod, chown, utime*, xattr
   writes and their *at forms), the new mount API (open_tree, fsopen...), memfd_create/memfd_secret;
 - io_uring (it would bypass the filter), namespaces, bpf, perf, keyrings, userfaultfd.
