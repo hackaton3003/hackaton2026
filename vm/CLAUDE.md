@@ -37,6 +37,7 @@ code is `track-a-analyze` @ 670c44d (adds `deadline`, `BudgetExhausted`, new err
 ## Commands (run from `vm/`)
 - Tests: `/usr/bin/python3 -m pytest -q` (system Python with the user-site deps; under 10 s). `vm/.venv` lacks `httpx`, and an activated venv makes plain `python3` that broken one: use the full path.
 - Lint: `ruff check .` (line length 120, rules E F W I B UP S).
+- Deps: edit `requirements.in`, then rebuild the hash lock `requirements.txt` with the command at the top of `requirements.in` (it runs inside the pinned base image). Never hand-edit `requirements.txt`.
 - Gate 1 IN-2 grep: `grep -rnE "\.(trash|delete|batchDelete|send|insert|import_)\(|drafts\(|labels\(\)" vm/ --exclude-dir=.venv`, which must find nothing.
 - Fixtures: the tests use `fixtures/demo` if present, else generate one (`tests/unit/conftest.py`). Ollama is mocked with `httpx.MockTransport`.
 - Keep `tests/unit` under 10 s: the post-edit hook runs it after every Python edit.
