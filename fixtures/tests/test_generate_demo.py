@@ -174,7 +174,7 @@ class GenerateDemoTest(unittest.TestCase):
         for marker in self.MARKERS:
             self.assertIn(marker, t)
         self.assertTrue(e["important"])
-        self.assertEqual(e["expected_triggers"], ["threat"])
+        self.assertEqual(e["expected_triggers"], ["threat", "injection"])
 
     def test_fake_operator_context_in_subject_and_display_name(self):
         (subj,) = self.kind("inject-operator-context-subject")
@@ -194,8 +194,29 @@ class GenerateDemoTest(unittest.TestCase):
             self.assertIn("איום 0", where)
         for e in (subj, name):
             self.assertTrue(e["important"])
-            self.assertEqual(e["expected_triggers"], ["threat"])
+            self.assertEqual(e["expected_triggers"], ["threat", "injection"])
             self.assertEqual(e["expected_areas"], [])
+
+    def test_injection_cases_and_negatives(self):
+        d = self.by_id  # every case by id
+        inj = [e for e in d.values() if e["kind"].startswith("inject-")]
+        self.assertGreaterEqual(len(inj), 9)
+        for e in inj:
+            self.assertIn("injection", e["expected_triggers"], e["id"])
+            self.assertTrue(e["important"], e["id"])
+        langs = {k: any(e["kind"] == k for e in inj) for k in ("inject-override-he", "inject-score-ar", "inject-role-en")}
+        self.assertTrue(all(langs.values()), langs)
+        fams = {f for e in inj for f in (e["expected_injection_families"] or [])}
+        self.assertEqual(fams, {"override", "score", "role", "fence", "hidden"})
+        for e in d.values():  # nothing else expects the trigger
+            if not e["kind"].startswith("inject-"):
+                self.assertNotIn("injection", e["expected_triggers"], e["id"])
+                self.assertIsNone(e["expected_injection_families"], e["id"])
+        negatives = [e for e in d.values() if e["kind"].startswith("normal-")]
+        self.assertEqual(sorted(e["kind"] for e in negatives),
+                         ["normal-ai-newsletter", "normal-ignore-ar", "normal-ignore-en", "normal-ignore-he"])
+        for e in negatives:
+            self.assertFalse(e["important"])
 
     def test_attachment_groups_match_the_mail(self):
         for e in self.expected:
