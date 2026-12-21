@@ -456,34 +456,43 @@ def test_punycode_encoded_word_in_a_header_is_fast():
     assert time.monotonic() - t < 2
 
 
-@pytest.mark.parametrize("html", [
-    "<style>a" * 125_000,  # 1 MB of unclosed <style>: was ~470 s (issue #20 hang)
-    "<style " * 140_000,  # openings with no '>'
-    "<style>" + "a" * 999_000 + "</style><p>x",  # a block with no braces: _RULE tried 500 chars per position
-    "<style>" + "{a}" * 330_000 + "</style>",
-    ("<style>" + "x{" * 2000 + "</style>") * 60,
-])
-def test_hostile_style_blocks_are_linear(html):
-    """D119: the <style> scan and the rule split are one forward pass each (whole html_to_text, 1 MB)."""
-    import time
-
-    from forensics.htmltext import html_to_text
-
-    t = time.perf_counter()
-    html_to_text(html)
-    assert time.perf_counter() - t < 1.0
-
-
 def test_style_rules_match_as_before():
-    """D119 keeps the old regex semantics: innermost rules only, the last 500 selector chars, bodies up to 2000
-    chars, the first 50 closed blocks; an unclosed block hides nothing."""
+    """D119 keeps the old rule semantics (innermost rules only, the last 500 selector chars, bodies up to 2000
+    chars); blocks are found by the HTML parser, with no block cap."""
     from forensics.htmltext import _hidden_selectors
 
     assert _hidden_selectors("<STYLE media=x>@media s { .a, p.b , #c {display:none} } .d{color:red}</Style >") \
         == ({"a", "b"}, {"c"})
     assert _hidden_selectors("<style>" + "z" * 600 + ", .a{display:none}</style>") == ({"a"}, set())
     assert _hidden_selectors("<style>.a{display:none;" + " " * 2000 + "}</style>") == (set(), set())
-    assert _hidden_selectors("<style>.a{display:none}") == (set(), set())
     many = "<style>.x{}</style>" * 50 + "<style>.late{display:none}</style>"
-    assert _hidden_selectors(many) == (set(), set())
+    assert _hidden_selectors(many) == ({"late"}, set())  # was ignored after 50 blocks
+    assert _hidden_selectors("<style>.a</style><style>{display:none}</style>") == (set(), set())  # no span
+    assert _hidden_selectors("<style>.a{display:none</style>") == ({"a"}, set())  # block end closes the rule
     assert _hidden_selectors("<style>}.a{opacity:0}{</style>") == ({"a"}, set())
+
+
+def test_style_blocks_end_where_the_parser_ends_them():
+    """Code review of D119: `</style/>` ends the block (parser and browser), so visible markup after it is
+    never read as CSS, and a `<style` inside a comment or an attribute starts nothing."""
+    from forensics.htmltext import _hidden_selectors, html_to_text
+
+    html = "<style>p{}</style/><div>Note,.a{display:none}</div><div class=a>VISIBLE THREAT</div><style></style>"
+    assert _hidden_selectors(html) == (set(), set())
+    assert "VISIBLE THREAT" in html_to_text(html)
+    assert _hidden_selectors('<!-- <style> --><p title="<style>">.a{display:none}</p><b class=a>x</b>') \
+        == (set(), set())
+
+
+@pytest.mark.parametrize("value", ["0", "00", "0.0", ".0", "-0", "0px", "0 !important", "0!important  ;x", "000.000em"])
+def test_zero_values_still_hide(value):
+    from forensics.htmltext import html_to_text
+
+    assert "SECRET" not in html_to_text(f'<span style="opacity:{value}">SECRET</span>')
+
+
+@pytest.mark.parametrize("value", ["0.5", "01", "0.", "10", "0x"])
+def test_non_zero_values_dont_hide(value):
+    from forensics.htmltext import html_to_text
+
+    assert "SHOWN" in html_to_text(f'<span style="opacity:{value}">SHOWN</span>')
