@@ -101,13 +101,19 @@ if [[ $source_mode != gmail ]]; then
   nft_flush_sets google4 || die "could not empty the egress sets (fail closed)"
 else
   nft_flush_sets || die "could not empty pull4 (fail closed)"
-  # The token is mounted read-only, only in Gmail mode, and only if it's a regular file. Without it the VM
-  # still runs and records the error (GMAIL_REAUTH), so the operator sees it in the app.
-  token="$DATA/secrets/gmail-token.json"
-  if [[ -f $token && ! -L $token ]]; then
-    mounts+=(-v "$token:/secrets/gmail-token.json:ro")
+  # The token is mounted read-only, only in Gmail mode, and only if it's a regular file with one link, owned by
+  # the service user with mode 0600, in its 0700 secrets dir (no symlinks; D116 L2, D117). Otherwise it isn't
+  # mounted: the VM still runs and records GMAIL_REAUTH, so the operator sees it in the app.
+  token_dir="$DATA/secrets"
+  token="$token_dir/gmail-token.json"
+  if [[ ! -e $token && ! -L $token ]]; then
+    log "warning: no Gmail token (run sudo host/gmail-auth.py); the run will record the error"
+  elif [[ -L $token_dir || ! -d $token_dir || $(stat -c '%u %a' -- "$token_dir") != "$svc_uid 700" ]]; then
+    log "refusing the Gmail token: $token_dir must be a real dir owned by $SVC_USER, mode 0700 (setup-host.sh)"
+  elif [[ -L $token || ! -f $token || $(stat -c '%u %a %h' -- "$token") != "$svc_uid 600 1" ]]; then
+    log "refusing the Gmail token: it must be a regular file owned by $SVC_USER, mode 0600 (sudo host/gmail-auth.py)"
   else
-    log "warning: no Gmail token (run host/gmail-auth.py); the run will record the error"
+    mounts+=(-v "$token:/secrets/gmail-token.json:ro")
   fi
   # Refresh the Google allowlist set and pin each Google name to an address that is in the set (no DNS, D111).
   if pin_lines=$(nft_refresh_sets); then

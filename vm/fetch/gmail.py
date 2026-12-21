@@ -58,6 +58,14 @@ def _http() -> Any:
     return _Http(timeout=REQUEST_TIMEOUT_S)
 
 
+OAUTH_ENDPOINT = "https://oauth2.googleapis.com/token"
+
+
+def token_uri_ok(uri: object) -> bool:
+    """Exactly Google's token endpoint, as host/gmail-auth.py writes it (D117)."""
+    return uri == OAUTH_ENDPOINT
+
+
 def build_gmail(token_path: Path) -> Any:
     """Gmail client from the read-only token; refreshed creds stay in memory only.
 
@@ -72,6 +80,10 @@ def build_gmail(token_path: Path) -> Any:
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
     except (OSError, ValueError) as e:  # missing, unreadable or malformed token file
         raise GmailReauthError(f"token unusable: {type(e).__name__}") from e
+    if not token_uri_ok(getattr(creds, "token_uri", None)):
+        # The refresh would POST the refresh token and client secret there. The VM has no DNS and only the
+        # pinned Google hosts work, but a token file pointing elsewhere is refused outright (D117).
+        raise GmailReauthError("token_uri not allowed")
     try:
         if not creds.valid:
             creds.refresh(Request(http))

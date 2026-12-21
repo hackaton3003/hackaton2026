@@ -187,10 +187,20 @@ def test_fixture_run_flags_mounts_and_scheduler(env):
     assert r2.returncode == 0 and len(nerdctl_runs(env)) == 1
 
 
-def test_gmail_mode_without_mail_source_mounts_the_token_and_pins_google(env):
+def put_token(env, dir_mode=0o700, mode=0o600):
+    """The token as host/gmail-auth.py leaves it: 0600 in the service's 0700 dir (the `id` stub maps the service
+    user to the test's own uid)."""
     secrets_dir = env["data"] / "secrets"
-    secrets_dir.mkdir()
-    (secrets_dir / "gmail-token.json").write_text("{}", encoding="utf-8")
+    secrets_dir.mkdir(exist_ok=True)
+    tok = secrets_dir / "gmail-token.json"
+    tok.write_text("{}", encoding="utf-8")
+    tok.chmod(mode)
+    secrets_dir.chmod(dir_mode)
+    return secrets_dir
+
+
+def test_gmail_mode_without_mail_source_mounts_the_token_and_pins_google(env):
+    secrets_dir = put_token(env)
     r = run_once(env)
     assert r.returncode == 0, r.stderr
     (cmd,) = nerdctl_runs(env)
@@ -201,10 +211,45 @@ def test_gmail_mode_without_mail_source_mounts_the_token_and_pins_google(env):
     assert "/fixtures" not in cmd
 
 
+@pytest.mark.parametrize(("dir_mode", "mode", "why"), [
+    (0o700, 0o644, "mode 0600"), (0o700, 0o640, "mode 0600"), (0o750, 0o600, "mode 0700"),
+    (0o755, 0o600, "mode 0700")])
+def test_token_with_wrong_mode_is_not_mounted(env, dir_mode, mode, why):
+    """D116 L2 / D117: the VM then records GMAIL_REAUTH; the run itself goes on."""
+    put_token(env, dir_mode, mode)
+    r = run_once(env)
+    assert r.returncode == 0, r.stderr
+    assert "refusing the Gmail token" in r.stderr and why in r.stderr
+    (cmd,) = nerdctl_runs(env)
+    assert "/secrets/" not in cmd
+
+
+@pytest.mark.parametrize("how", ["symlink", "hardlink"])
+def test_symlinked_or_hard_linked_token_is_not_mounted(env, tmp_path, how):
+    """A second name outside the 0700 dir could be read or swapped from there."""
+    secrets_dir = put_token(env)
+    tok = secrets_dir / "gmail-token.json"
+    other = tmp_path / "other.json"
+    other.write_text("{}", encoding="utf-8")
+    other.chmod(0o600)
+    tok.unlink()
+    if how == "symlink":
+        tok.symlink_to(other)
+    else:
+        os.link(other, tok)
+    r = run_once(env)
+    assert r.returncode == 0, r.stderr
+    assert "refusing the Gmail token" in r.stderr and "/secrets/" not in nerdctl_runs(env)[0]
+
+
+def test_missing_token_only_warns(env):
+    (env["data"] / "secrets").mkdir(mode=0o700)
+    r = run_once(env)
+    assert r.returncode == 0 and "no Gmail token" in r.stderr and "/secrets/" not in nerdctl_runs(env)[0]
+
+
 def test_invalid_mail_source_is_passed_through_without_the_token(env):
-    secrets_dir = env["data"] / "secrets"
-    secrets_dir.mkdir()
-    (secrets_dir / "gmail-token.json").write_text("{}", encoding="utf-8")
+    put_token(env)
     r = run_once(env, MAIL_SOURCE="Fixtures ")
     assert r.returncode == 0, r.stderr
     (cmd,) = nerdctl_runs(env)
