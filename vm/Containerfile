@@ -1,0 +1,30 @@
+# Mail Sentinel VM image (image name: mailvm). Runs inside an ephemeral Kata VM (PRD IN-3).
+# Build: nerdctl build -t mailvm:latest -f vm/Containerfile vm
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# libmagic for MIME sniffing (mail-forensics skill). Nothing else: no LibreOffice, no viewers.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libmagic1 \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+COPY main.py ./
+COPY fetch/ fetch/
+COPY forensics/ forensics/
+COPY extract/ extract/
+COPY analyze/ analyze/
+COPY rules/ rules/
+COPY runout/ runout/
+COPY sty/ sty/
+
+# Non-root. host/run-once.sh passes --user <mailsentinel uid>:<gid> so /out is writable.
+USER 10001:10001
+CMD ["python", "-m", "main"]
