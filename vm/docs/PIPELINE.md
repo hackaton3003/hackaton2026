@@ -40,6 +40,10 @@ run()
 | `pending_analysis` (over budget / Ollama down) | full, no analysis | – | yes | no |
 | past 510 s or past the fetch cap | none | – | yes | no |
 
+With analyze @ 670c44d (not yet on this branch): ReadTimeout/5xx → `failed` (was `OllamaUnavailable`), and
+`BudgetExhausted` (under 5 s left before `deadline`) should map to `pending_analysis`. `main.py` doesn't pass
+`deadline` or catch it yet (STATUS integration items 1–2).
+
 ## Run results (`run_info`)
 | result / error_code | Cause | state.json |
 |---|---|---|
