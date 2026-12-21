@@ -184,6 +184,7 @@ The product owner approved this section on 2026-12-20. It **adds to** §1–§11
 | DATA-1 | §9 gains: `config/people-context.json` (each person's current area and notes) and `config/areas.json` (areas and their aliases). Both are written by the app and mounted read-only into the VM. It also gains `$DATA/vault/` (12.5) and the tables listed in `docs/CONTRACT.md`. |
 | NG-1 | The non-goal "no remote access" still holds. The phone push (12.1) is a one-way, content-free alert, not remote access. |
 | IMP-5b | (PO, 2026-12-21) If a mail that is already **marked handled** gets a **new trigger type** in a later ingest (e.g. it was pending with a keyword hit, and its analysis now gives threat ≥ 5), it becomes unhandled again (`handled_at` cleared) and counts as new important: banner, notification, sound and push fire again. Re-ingesting the same trigger types doesn't re-warn. |
+| BRN-10 | (PO, 2026-12-21) In `MailsFrom<name>.txt`, a line inside `THE MAIL ITSELF` (or the headers) that is exactly `==========`, or that starts with `mail FROM:`, gets one leading space, so mail content can't fake a block. Everything else in §8.1 stays byte-exact. |
 
 ### 12.1 Phone alert (PUSH)
 | ID | Requirement |
