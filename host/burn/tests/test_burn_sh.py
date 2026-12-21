@@ -1,18 +1,23 @@
-"""host/burn.sh end to end with stand-in xorriso and growisofs on PATH, and a regular file as the "drive".
+"""host/burn.sh end to end with stand-in xorriso, growisofs and drive.
 
-Proves the output protocol (PROGRESS / RESULT lines), the verify step and the bad-disc path (BRN-7/8)
-without a burner. The real tools are exercised on the demo PC (docs/GATES.md, Gate 1 track C).
+There is no test switch in the production scripts: each test runs a copy of burn.sh and the real
+stage.py, next to a stand-in verify.py that runs the real verify.py with the drive replaced by a file
+(FAKE_DRIVE). The plan names the real /dev/sr0, which nothing here touches: xorriso and growisofs are
+stand-ins on PATH. Proves the output protocol (PROGRESS / RESULT lines), the verify step and the
+bad-disc path (BRN-7/8) without a burner. The real tools are exercised on the demo PC (docs/GATES.md).
 """
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
 
-BURN_SH = Path(__file__).resolve().parents[2] / "burn.sh"
+HOST = Path(__file__).resolve().parents[2]
+PLAN_ID = "20261221T101500Z-1"
 
 FAKE_XORRISO = textwrap.dedent("""\
     #!/usr/bin/env bash
@@ -27,22 +32,41 @@ FAKE_XORRISO = textwrap.dedent("""\
     [[ -n ${FAKE_ARGS:-} ]] && printf '%s\\n' "$@" > "$FAKE_ARGS"
     out=""; list=""
     while (( $# )); do case $1 in -o) out=$2; shift;; -path-list) list=$2; shift;; esac; shift; done
-    echo "$*" > /dev/null
     echo "xorriso : UPDATE :  50.00% done" >&2
     : > "$out"
     while IFS= read -r spec; do src=${spec#*=}; printf '%s\\n' "${spec%%=*}" >> "$out"; cat -- "$src" >> "$out"; done < "$list"
+    truncate -s %2048 "$out"   # an ISO is whole 2048-byte sectors
     echo "xorriso : UPDATE : 100.00% done" >&2
     """)
 
 FAKE_GROWISOFS = textwrap.dedent("""\
     #!/usr/bin/env bash
-    # stand-in: "-dvd-compat -Z DEV=ISO" copies ISO to DEV; FAKE_CORRUPT=1 flips the first byte
+    # stand-in: "-dvd-compat -Z /dev/srN=ISO" copies ISO to $FAKE_DRIVE; FAKE_CORRUPT=1 flips the first byte
     spec=$3; dev=${spec%%=*}; iso=${spec#*=}
+    [[ $dev =~ ^/dev/sr[0-9]+$ ]] || { echo "not a burner: $dev" >&2; exit 9; }
+    echo x >> "$FAKE_CALLS"
     printf '   1048576/4700372992 ( 10.4%%) @1.0x, remaining 9:59 RBU 100.0%% UBU  10.0%%\\r'
     printf '   2097152/4700372992 ( 55.0%%) @1.0x, remaining 4:59 RBU 100.0%% UBU  55.0%%\\n'
-    cp -- "$iso" "$dev"
-    if [[ ${FAKE_CORRUPT:-0} == 1 ]]; then printf 'X' | dd of="$dev" bs=1 count=1 conv=notrunc 2>/dev/null; fi
+    cp -- "$iso" "$FAKE_DRIVE"
+    if [[ ${FAKE_CORRUPT:-0} == 1 ]]; then printf 'X' | dd of="$FAKE_DRIVE" bs=1 count=1 conv=notrunc 2>/dev/null; fi
     exit 0
+    """)
+
+# Runs the real verify.py, reading FAKE_DRIVE instead of the device (no O_DIRECT: tmpfs refuses it).
+FAKE_VERIFY = textwrap.dedent("""\
+    import errno, importlib.util, os, sys
+    spec = importlib.util.spec_from_file_location("verify", os.environ["REAL_VERIFY"])
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    def open_direct(device):
+        assert device == "/dev/sr0", device
+        if os.environ.get("FAKE_NO_MEDIUM") == "1":
+            raise OSError(errno.ENOMEDIUM, "No medium found")
+        return os.open(os.environ["FAKE_DRIVE"], os.O_RDONLY)
+    v.open_direct = open_direct
+    real = v.read_back
+    v.read_back = lambda device, size: real(device, size, 0)
+    sys.exit(v.main(sys.argv))
     """)
 
 
@@ -55,32 +79,44 @@ class BurnShTest(unittest.TestCase):
         for name, body in (("xorriso", FAKE_XORRISO), ("growisofs", FAKE_GROWISOFS)):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
+        (t / "host" / "burn").mkdir(parents=True)
+        self.burn_sh = t / "host" / "burn.sh"
+        shutil.copy(HOST / "burn.sh", self.burn_sh)
+        shutil.copy(HOST / "burn" / "stage.py", t / "host" / "burn" / "stage.py")
+        (t / "host" / "burn" / "verify.py").write_text(FAKE_VERIFY)
+        self.device = t / "drive.bin"   # what the stand-in growisofs writes and the stand-in verify reads
+        self.calls = t / "growisofs.calls"
         self.data = t / "data"
         runs = self.data / "runs" / "20261221T100000Z" / "attachments" / "m1"
         runs.mkdir(parents=True)
-        (runs / "0").write_bytes(b"\xff\xd8 jpeg bytes")
+        self.att = runs / "0"
+        self.att.write_bytes(b"\xff\xd8 jpeg bytes")
         burn = self.data / "app" / "burn"
         burn.mkdir(parents=True)
-        self.device = burn / "drive.bin"  # the test seam allows a plain file here only
-        self.plan_path = burn / "p1.json"
+        self.plan_path = burn / f"{PLAN_ID}.json"
         self.plan_path.write_text(json.dumps({
-            "version": 1, "plan_id": "p1", "label": "NOA_W51", "device": str(self.device), "week_start": "2026-12-13",
+            "version": 1, "plan_id": PLAN_ID, "label": "NOA_W51", "device": "/dev/sr0", "week_start": "2026-12-13",
             "person_name": "נועה",
             "mails": [{"gmail_id": "m1", "original_sent_at": "2026-12-13T09:41:00+02:00",
                        "headers_text": "From: x", "body_text": "hello",
-                       "attachments": [{"type_group": "Image", "name": "Image1Fromנועה.jpg", "src": str(runs / "0"), "size": (runs / "0").stat().st_size}]}],
+                       "attachments": [{"type_group": "Image", "name": "Image1Fromנועה.jpg", "src": str(self.att),
+                                        "size": self.att.stat().st_size,
+                                        "sha256": hashlib.sha256(self.att.read_bytes()).hexdigest()}]}],
         }, ensure_ascii=False), encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_burn(self, **env):
+    def run_burn(self, plan=None, **env):
         e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", MAIL_SENTINEL_DATA=str(self.data),
-                 MS_BURN_TEST="1")
+                 FAKE_DRIVE=str(self.device), FAKE_CALLS=str(self.calls), REAL_VERIFY=str(HOST / "burn" / "verify.py"))
         e.update(env)
-        r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path)], env=e, capture_output=True, text=True,
-                           timeout=60, check=False)
+        r = subprocess.run(["bash", str(self.burn_sh), str(plan or self.plan_path)], env=e, capture_output=True,
+                           text=True, timeout=60, check=False)
         return r, r.stdout.splitlines()
+
+    def burns(self):
+        return len(self.calls.read_text().splitlines()) if self.calls.exists() else 0
 
     def test_good_burn(self):
         r, lines = self.run_burn()
@@ -94,7 +130,7 @@ class BurnShTest(unittest.TestCase):
         self.assertIn("PROGRESS burn 55", lines)
         self.assertIn("PROGRESS verify 100", lines)
         self.assertTrue(all(ln.startswith(("PROGRESS ", "RESULT ")) for ln in lines), lines)
-        self.assertFalse((self.plan_path.parent / "p1.d").exists(), "work dir must be cleaned up")
+        self.assertFalse((self.plan_path.parent / f"{PLAN_ID}.d").exists(), "work dir must be cleaned up")
         self.assertIn("MailsFromנועה.txt".encode(), self.device.read_bytes())
 
     def test_iso_keeps_hebrew_and_emoji_names_for_windows(self):
@@ -129,20 +165,69 @@ class BurnShTest(unittest.TestCase):
         r, lines = self.run_burn(FAKE_TOC="Media status : is blank\nMedia blocks : 0 readable")
         self.assertEqual(lines[-1].split()[:2], ["RESULT", "ok"], r.stderr)
 
-    def test_device_outside_the_seam_is_refused(self):
+    def edit_plan(self, **changes):
         plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
-        plan["device"] = str(Path(self.tmp.name) / "elsewhere.bin")
+        plan.update(changes)
         self.plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
-        _r, lines = self.run_burn()
-        self.assertEqual(lines[-1], "RESULT bad plan_invalid")
 
-    def test_real_device_required_without_the_seam(self):
-        e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", MAIL_SENTINEL_DATA=str(self.data))
-        e.pop("MS_BURN_TEST", None)
-        r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path)], env=e, capture_output=True, text=True,
-                           timeout=60, check=False)
-        self.assertEqual(r.stdout.splitlines()[-1], "RESULT bad plan_invalid")
-        self.assertIn("/dev/sr", r.stderr)
+    def test_only_a_burner_device(self):
+        for dev in (str(self.device), "/dev/sda", "/dev/sr0/../sda", "/dev/sr123"):
+            self.edit_plan(device=dev)
+            _r, lines = self.run_burn()
+            self.assertEqual(lines[-1], "RESULT bad plan_invalid", dev)
+        self.assertEqual(self.burns(), 0)
+
+    def test_there_is_no_test_switch(self):
+        for f in (HOST / "burn.sh", HOST / "burn" / "stage.py"):
+            self.assertNotIn("MS_BURN_TEST", f.read_text(encoding="utf-8"), f)
+
+    def test_plan_must_be_in_app_burn_under_its_own_id(self):
+        elsewhere = Path(self.tmp.name) / f"{PLAN_ID}.json"
+        shutil.copy(self.plan_path, elsewhere)
+        renamed = self.plan_path.with_name("20261221T101500Z-2.json")
+        shutil.copy(self.plan_path, renamed)
+        link = self.plan_path.with_name("20261221T101500Z-3.json")
+        link.symlink_to(self.plan_path)
+        odd = self.plan_path.with_name("plan.json")
+        shutil.copy(self.plan_path, odd)
+        for plan in (elsewhere, renamed, link, odd):
+            _r, lines = self.run_burn(plan=plan)
+            self.assertEqual(lines[-1], "RESULT bad plan_invalid", plan.name)
+        self.assertEqual(self.burns(), 0)
+
+    def test_attachment_changed_since_analysis_is_refused(self):
+        self.att.write_bytes(b"\xff\xd9 JPEG BYTES")  # same size, other content
+        r, lines = self.run_burn()
+        self.assertEqual(lines[-1], "RESULT bad plan_invalid")
+        self.assertIn("sha256", r.stderr)
+        self.assertEqual(self.burns(), 0)
+
+    def test_disc_gets_the_checked_copy(self):
+        r, _lines = self.run_burn(BURN_ISO_ONLY="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        graft = (self.plan_path.parent / f"{PLAN_ID}.d" / "graft.list").read_text(encoding="utf-8")
+        self.assertNotIn(str(self.att), graft)
+        self.assertIn(f"{PLAN_ID}.d/att/0", graft)
+
+    def test_no_medium_then_verify_only_on_the_rerun(self):
+        r, lines = self.run_burn(FAKE_NO_MEDIUM="1")
+        self.assertEqual(lines[-1], "RESULT bad reinsert_disc", r.stderr)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue((self.plan_path.parent / f"{PLAN_ID}.d" / "disc.iso").is_file(), "work dir is kept")
+        # The tray is pushed back in: the same plan again verifies only, no second burn.
+        r, lines = self.run_burn(FAKE_NOT_BLANK="1")
+        self.assertEqual(lines[-1].split()[:2], ["RESULT", "ok"], r.stderr)
+        phases = [ln.split()[1] for ln in lines if ln.startswith("PROGRESS ")]
+        self.assertEqual(set(phases), {"verify"})
+        self.assertEqual(self.burns(), 1)
+        self.assertFalse((self.plan_path.parent / f"{PLAN_ID}.d").exists())
+
+    def test_changed_plan_after_reinsert_starts_over(self):
+        self.run_burn(FAKE_NO_MEDIUM="1")
+        self.edit_plan(label="OTHER")
+        _r, lines = self.run_burn(FAKE_NOT_BLANK="1")
+        self.assertEqual(lines[-1], "RESULT bad no_blank_disc")
+        self.assertEqual(self.burns(), 1)
 
     def test_relative_data_dir_is_refused(self):
         _r, lines = self.run_burn(MAIL_SENTINEL_DATA="relative")
@@ -179,7 +264,7 @@ class BurnShTest(unittest.TestCase):
         self.assertIn("label", r.stderr)
 
     def test_plan_path_must_be_json(self):
-        r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path.parent)], capture_output=True, text=True,
+        r = subprocess.run(["bash", str(self.burn_sh), str(self.plan_path.parent)], capture_output=True, text=True,
                            check=False)
         self.assertEqual(r.stdout.strip(), "RESULT bad plan_missing")
         self.assertTrue(self.plan_path.parent.exists())

@@ -16,6 +16,8 @@ pub const JOLIET_MAX: usize = 103;
 pub const TYPES: [&str; 4] = ["Image", "Video", "PDF", "File"];
 /// The burner (PRD §11 checklist).
 pub const DEVICE: &str = "/dev/sr0";
+/// BRN-3: at most 16 characters, the most Windows shows for a disc name (PO, 2026-12-21).
+pub const LABEL_MAX: usize = 16;
 /// The longest suffix a name can get: "Image"/"Video" (5) + up to 4 digits + "From" (4) + "." and an
 /// extension of up to 10 (11). The disc name is cut to fit beside it, the same for every week and
 /// every disc, so the discs of a split week always match (B's names are at most 64 characters).
@@ -37,6 +39,8 @@ pub struct SrcAttachment {
     pub size: u64,
     /// Absolute: `$DATA/runs/<run_id>/attachments/<gmail_id>/<idx>`.
     pub path: String,
+    /// From run.sqlite: stage.py burns a copy only if its content still has this hash (BRN-8).
+    pub sha256: String,
 }
 
 /// One mail as the app stores it (CONTRACT §6 `mail`), with its attachments.
@@ -57,6 +61,7 @@ pub struct DiscAttachment {
     pub type_group: String,
     pub name: String,
     pub size: u64,
+    pub sha256: String,
 }
 
 /// Plan file mail, stage.py v1 format.
@@ -105,6 +110,14 @@ pub enum PlanError {
     MailTooLarge { gmail_id: String, bytes: u64 },
     BadTypeGroup { gmail_id: String, type_group: String },
     BadSentAt { gmail_id: String },
+    /// BRN-3: the label must match `^[A-Za-z0-9_]{1,16}$`, used exactly as typed.
+    BadLabel,
+}
+
+/// BRN-3, the same rule as stage.py's LABEL_RE. The UI shows the Hebrew text for `bad_label`.
+pub fn check_label(label: &str) -> Result<(), PlanError> {
+    let ok = (1..=LABEL_MAX).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if ok { Ok(()) } else { Err(PlanError::BadLabel) }
 }
 
 impl std::fmt::Display for PlanError {
@@ -119,6 +132,7 @@ impl std::fmt::Display for PlanError {
                 write!(f, "bad_type_group:{gmail_id}: {type_group:?}")
             }
             PlanError::BadSentAt { gmail_id } => write!(f, "bad_sent_at:{gmail_id}"),
+            PlanError::BadLabel => write!(f, "bad_label: Latin letters, digits and _, 1 to {LABEL_MAX} characters"),
         }
     }
 }
@@ -309,6 +323,7 @@ fn build_disc(person_name: &str, mails: &[&SrcMail], bytes: u64) -> Disc {
                         type_group: a.type_group.clone(),
                         name: attachment_name(a, counters[t], person_name),
                         size: a.size,
+                        sha256: a.sha256.clone(),
                     }
                 })
                 .collect(),
@@ -330,6 +345,7 @@ mod tests {
             type_group: t.into(),
             size,
             path: format!("/data/runs/20261221T100000Z/attachments/g/{idx}"),
+            sha256: format!("{idx:064x}"),
         }
     }
 
@@ -512,6 +528,17 @@ mod tests {
         assert_eq!(v["week_start"], "2026-12-13");
         assert_eq!(v["mails"][0]["attachments"][0],
                    serde_json::json!({"src": "/data/runs/20261221T100000Z/attachments/g/0", "type_group": "Image",
-                                      "name": "Image1FromDan.jpg", "size": 7}));
+                                      "name": "Image1FromDan.jpg", "size": 7, "sha256": format!("{:064x}", 0)}));
+    }
+
+    #[test]
+    fn label_rule_is_brn3() {
+        for ok in ["A", "NOA_W51", "abcdefghij012345"] {
+            assert_eq!(check_label(ok), Ok(()), "{ok}");
+        }
+        for bad in ["", "abcdefghij0123456", "NOA W51", "נועה", "x-y", "x.y", "x\n", "é"] {
+            assert_eq!(check_label(bad), Err(PlanError::BadLabel), "{bad:?}");
+        }
+        assert!(PlanError::BadLabel.to_string().starts_with("bad_label:"));
     }
 }

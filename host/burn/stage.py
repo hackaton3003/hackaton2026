@@ -3,15 +3,18 @@
 
     stage.py PLAN.json WORKDIR
 
-Called by host/burn.sh. Reads the plan that the desktop app's burn module wrote (docs/CONTRACT.md §7),
+PLAN.json must be $DATA/app/burn/<plan_id>.json, its own plan_id. Called by host/burn.sh. Reads the plan that the desktop app's burn module wrote (docs/CONTRACT.md §7),
 validates it, and writes:
   WORKDIR/root/MailsFrom<name>.txt   UTF-8 with BOM, CRLF line endings, mails in date order
+  WORKDIR/att/<n>                    a private copy of each attachment, checked against its sha256
   WORKDIR/graft.list                 one xorriso pathspec per line: <name on disc>=<file on disk>
-  WORKDIR/label                      the disc label (already checked against ^[A-Za-z0-9_]{1,32}$)
+  WORKDIR/label                      the disc label (already checked against ^[A-Za-z0-9_]{1,16}$)
   WORKDIR/device                     the burner device
-It prints the payload size in bytes. Attachments are not copied: xorriso reads them from the run
-folders, so a 4.5 GB week needs no second copy on disk. Nothing here parses mail: the headers and
-body come pre-extracted from the VM (run.sqlite), and attachment bytes are never opened.
+It prints the payload size in bytes. Each attachment is copied into the work dir while its sha256 is
+computed, and the copy is what goes on the disc: what is checked is what is burned, so a file changed
+in the run folder after analysis can't end up on a disc whose mails then count as burned (BRN-8). A
+4.5 GB week needs 4.5 GB of free space for the copies. Nothing here parses mail: the headers and body
+come pre-extracted from the VM (run.sqlite), and attachment bytes are only hashed and copied.
 
 Plan file, version 1 (one plan = one disc; a split week is one plan per disc, BRN-6):
 {
@@ -26,7 +29,7 @@ Plan file, version 1 (one plan = one disc; a split week is one plan per disc, BR
      "headers_text": "Delivered-To: ...\\r\\nReceived: ...", "body_text": "...",
      "attachments": [                      // MIME order; numbered per type across the whole disc
        {"src": "/var/lib/mail-sentinel/runs/<run>/attachments/<id>/0", "type_group": "Image",
-        "name": "Image1Fromנועה.jpg", "size": 2048}]}
+        "name": "Image1Fromנועה.jpg", "size": 2048, "sha256": "<64 hex, from run.sqlite>"}]}
   ]
 }
 Name rules (the app's planner makes them, this script re-checks them):
@@ -37,12 +40,13 @@ Name rules (the app's planner makes them, this script re-checks them):
   - every name is at most 103 UTF-16 units (Joliet with -joliet-long) and unique ignoring case
     (Windows and Joliet are case-insensitive).
 Attachment sources: src must be exactly $DATA/runs/<run_id>/attachments/<gmail_id>/<idx> for the mail
-it belongs to (CONTRACT §2), a regular file, with no symlink below runs/ and no control character. The
-file's device, inode and size are checked again just before graft.list is written.
+it belongs to (CONTRACT §2), a regular file, with no symlink below runs/ and no control character. Its
+size and sha256 must match the plan, i.e. what the VM recorded in run.sqlite.
 Disc text: a header or body line that is exactly ========== or starts with "mail FROM:" gets one
 leading space (BRN-10), so mail content can't fake a block.
 Exit status: 0 = staged; 2 = the plan is invalid (message on stderr).
 """
+import hashlib
 import json
 import os
 import re
@@ -54,8 +58,10 @@ from pathlib import Path
 
 PAYLOAD_LIMIT = 4_500_000_000          # BRN-1: about 4.5 GB of usable payload per DVD±R
 JOLIET_MAX = 103                       # UTF-16 units per name with -joliet-long
-LABEL_RE = re.compile(r"[A-Za-z0-9_]{1,32}")
+LABEL_RE = re.compile(r"[A-Za-z0-9_]{1,16}")
 DEVICE_RE = re.compile(r"/dev/sr[0-9]{1,2}")              # optical drives only: never a disk (BRN-9)
+PLAN_ID_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}")  # the app's <UTC time>-<n>
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 EXT_RE = re.compile(r"[a-z0-9]{1,10}")                     # §8.1: the original extension, lower-cased
 TYPES = ("Image", "Video", "PDF", "File")
 COUNT_WORDS = {"Image": "pictures", "Video": "videos", "PDF": "PDFs", "File": "other files"}
@@ -172,23 +178,10 @@ def attachment_source(raw: object, gmail_id: str, runs: Path) -> tuple[Path, tup
     return real, ident
 
 
-def check_device(device: object, test_device_dir: Path | None) -> None:
-    """/dev/sr<n> only. Under the test seam, a plain file in test_device_dir instead, never a device."""
-    if not isinstance(device, str):
+def check_device(device: object) -> None:
+    """/dev/sr<n> only (BRN-9). There is no test switch: host/burn/tests run copies with a stand-in verify."""
+    if not isinstance(device, str) or not DEVICE_RE.fullmatch(device):
         raise PlanError("device must be /dev/sr<n>")
-    if test_device_dir is None:
-        if not DEVICE_RE.fullmatch(device):
-            raise PlanError("device must be /dev/sr<n>")
-        return
-    d = Path(device)
-    if has_control(device) or not d.is_absolute() or d.parent.resolve() != test_device_dir.resolve():
-        raise PlanError(f"test device must be a file in {test_device_dir}")
-    try:
-        st = os.lstat(d)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISREG(st.st_mode):
-        raise PlanError("test device must be a regular file")
 
 
 def week_of(sent: datetime) -> date:
@@ -197,13 +190,15 @@ def week_of(sent: datetime) -> date:
     return day - timedelta(days=(day.weekday() + 1) % 7)
 
 
-def validate(plan: dict, data_dir: Path, test_device_dir: Path | None = None) -> list[tuple[str, Path, tuple]]:
-    """Check the plan; return the disc's attachments as (name on disc, path, (dev, ino, size))."""
+def validate(plan: dict, data_dir: Path) -> list[tuple[str, Path, tuple, str]]:
+    """Check the plan; return the disc's attachments as (name on disc, path, (dev, ino, size), sha256)."""
     if plan.get("version") != 1:
         raise PlanError("unsupported plan version")
     if not LABEL_RE.fullmatch(plan.get("label") or ""):
-        raise PlanError("label must match ^[A-Za-z0-9_]{1,32}$ (BRN-3)")
-    check_device(plan.get("device"), test_device_dir)
+        raise PlanError("label must match ^[A-Za-z0-9_]{1,16}$ (BRN-3)")
+    if not isinstance(plan.get("plan_id"), str) or not PLAN_ID_RE.fullmatch(plan["plan_id"]):
+        raise PlanError("plan_id must be <YYYYMMDDTHHMMSSZ>-<n>")
+    check_device(plan.get("device"))
     try:
         week = date.fromisoformat(plan.get("week_start") or "")
     except (TypeError, ValueError) as e:
@@ -222,7 +217,7 @@ def validate(plan: dict, data_dir: Path, test_device_dir: Path | None = None) ->
     originals = [text_name(person)]
     counters = dict.fromkeys(TYPES, 0)
     total = 0
-    files: list[tuple[str, Path, tuple]] = []
+    files: list[tuple[str, Path, tuple, str]] = []
     runs = (data_dir / "runs").resolve()
     seen: set[str] = set()
     for m in mails:
@@ -258,7 +253,10 @@ def validate(plan: dict, data_dir: Path, test_device_dir: Path | None = None) ->
             src, ident = attachment_source(a.get("src"), gid, runs)
             if ident[2] != want:
                 raise PlanError(f"attachment size changed: {a.get('src')!r}")
-            files.append((name, src, ident))
+            sha = a.get("sha256")
+            if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+                raise PlanError(f"attachment {name!r} needs its sha256 from run.sqlite (64 lower-case hex)")
+            files.append((name, src, ident, sha))
             total += want
     for n in originals:
         if utf16_len(n) > JOLIET_MAX:
@@ -273,26 +271,45 @@ def graft_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace("=", "\\=")
 
 
-def unchanged(path: Path, ident: tuple) -> bool:
-    """The same regular file (device, inode, size) as validate() saw, still not a symlink."""
+def copy_checked(src: Path, ident: tuple, want_sha: str, dest: Path) -> None:
+    """Copy the file validate() checked into dest, and require its size and sha256 to match the plan.
+
+    The copy, not the run-folder file, goes on the disc, so the bytes checked here are the bytes burned
+    and read back (BRN-8). The source is opened without following symlinks and must still be the same
+    regular file (device, inode) that validate() saw.
+    """
     try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino, st.st_size) == ident
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError as e:
+        raise PlanError(f"attachment can't be opened: {str(src)!r}") from e
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != ident[:2]:
+            raise PlanError(f"attachment changed after validation: {str(src)!r}")
+        h, n = hashlib.sha256(), 0
+        with open(dest, "xb") as out:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+                out.write(chunk)
+                n += len(chunk)
+    if n != ident[2] or h.hexdigest() != want_sha:
+        dest.unlink()
+        raise PlanError(f"attachment content differs from run.sqlite (size or sha256): {str(src)!r}")
 
 
-def stage(plan: dict, work: Path, data_dir: Path, test_device_dir: Path | None = None) -> int:
-    files = validate(plan, data_dir, test_device_dir)
+def stage(plan: dict, work: Path, data_dir: Path) -> int:
+    files = validate(plan, data_dir)
     person = plan["person_name"]
     root = work / "root"
     root.mkdir(parents=True, exist_ok=True)
+    att = work / "att"
+    att.mkdir(exist_ok=True)
     txt = root / text_name(person)
     txt.write_bytes(render_text(person, plan["mails"]))
-    pathspecs = [(txt.name, txt)] + [(name, src) for name, src, _ident in files]
-    for name, src, ident in files:  # nothing swapped in since validate(), just before xorriso reads them
-        if not unchanged(src, ident):
-            raise PlanError(f"attachment changed after validation: {name!r}")
+    pathspecs = [(txt.name, txt)]
+    for i, (name, src, ident, sha) in enumerate(files):
+        copy_checked(src, ident, sha, att / str(i))
+        pathspecs.append((name, att / str(i)))
     for dest, src in pathspecs:  # validate() already refused these; the graft list is line-based
         if "\n" in dest or "\n" in str(src) or "\r" in dest or "\r" in str(src):
             raise PlanError(f"line break in a path: {dest!r}")
@@ -300,7 +317,17 @@ def stage(plan: dict, work: Path, data_dir: Path, test_device_dir: Path | None =
         f.writelines(f"/{graft_escape(dest)}={graft_escape(str(src))}\n" for dest, src in pathspecs)
     (work / "label").write_text(plan["label"] + "\n", encoding="ascii")
     (work / "device").write_text(plan["device"] + "\n", encoding="utf-8")
-    return txt.stat().st_size + sum(ident[2] for _name, _src, ident in files)
+    return txt.stat().st_size + sum(ident[2] for _name, _src, ident, _sha in files)
+
+
+def plan_location_ok(plan_path: Path, plan: dict, data_dir: Path) -> bool:
+    """The plan is $DATA/app/burn/<its plan_id>.json, a regular file, not a symlink."""
+    try:
+        st = os.lstat(plan_path)
+    except OSError:
+        return False
+    return (stat.S_ISREG(st.st_mode) and plan_path.name == f"{plan.get('plan_id')}.json"
+            and plan_path.parent.resolve() == (data_dir / "app" / "burn").resolve())
 
 
 def main(argv: list[str]) -> int:
@@ -311,11 +338,12 @@ def main(argv: list[str]) -> int:
     if not data_dir.is_absolute():
         print("invalid plan: MAIL_SENTINEL_DATA must be an absolute path", file=sys.stderr)
         return 2
-    # Test seam for host/burn/tests: the "drive" may be a plain file in $DATA/app/burn, never a device.
-    test_device_dir = data_dir / "app" / "burn" if os.environ.get("MS_BURN_TEST") == "1" else None
     try:
-        plan = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        print(stage(plan, Path(argv[2]), data_dir, test_device_dir))
+        plan_path = Path(argv[1])
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        if not isinstance(plan, dict) or not plan_location_ok(plan_path, plan, data_dir):
+            raise PlanError("the plan must be $DATA/app/burn/<plan_id>.json")
+        print(stage(plan, Path(argv[2]), data_dir))
     except (PlanError, KeyError, TypeError, ValueError, OSError) as e:
         print(f"invalid plan: {e}", file=sys.stderr)
         return 2

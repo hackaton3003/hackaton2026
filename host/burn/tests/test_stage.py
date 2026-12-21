@@ -1,5 +1,6 @@
 """Tests for host/burn/stage.py: the disc text (PRD §8.1) and plan checks (BRN-*). Standard library only:
 `python3 -m unittest discover -s host/burn/tests` or pytest."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -17,6 +18,7 @@ spec = importlib.util.spec_from_file_location("stage", STAGE)
 stage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stage)
 
+PLAN_ID = "20261221T101500Z-1"
 NAME = "נועה"
 EXPECTED = HERE / "expected" / f"MailsFrom{NAME}.txt"
 
@@ -156,9 +158,12 @@ class PlanTest(unittest.TestCase):
                     a["src"] = self.src(m["gmail_id"], j)
         for m in mails:
             for a in m.get("attachments") or []:
-                if "size" not in a and Path(a.get("src") or "").is_file():
+                is_file = isinstance(a.get("src"), str) and Path(a["src"]).is_file()
+                if "size" not in a and is_file:
                     a["size"] = Path(a["src"]).stat().st_size
-        p = {"version": 1, "plan_id": "p1", "label": "NOA_W51", "device": "/dev/sr0", "week_start": "2026-12-13",
+                if "sha256" not in a and is_file:
+                    a["sha256"] = hashlib.sha256(Path(a["src"]).read_bytes()).hexdigest()
+        p = {"version": 1, "plan_id": PLAN_ID, "label": "NOA_W51", "device": "/dev/sr0", "week_start": "2026-12-13",
              "person_name": NAME,
              "mails": mails}
         p.update(kw)
@@ -176,7 +181,9 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(total, txt.stat().st_size + 6 * 10)
         lines = (self.work / "graft.list").read_text(encoding="utf-8").splitlines()
         self.assertEqual(lines[0], f"/MailsFrom{NAME}.txt={txt}")
-        self.assertEqual(lines[1], f"/Image1From{NAME}.jpg={self.files / 'a1' / '0'}")
+        # the disc gets the private, sha256-checked copy, not the run-folder file (BRN-8)
+        self.assertEqual(lines[1], f"/Image1From{NAME}.jpg={self.work / 'att' / '0'}")
+        self.assertEqual((self.work / "att" / "0").read_bytes(), (self.files / "a1" / "0").read_bytes())
         self.assertEqual(len(lines), 7)
         self.assertEqual((self.work / "label").read_text().strip(), "NOA_W51")
         self.assertFalse(list(self.work.rglob("*.eml")))
@@ -185,9 +192,10 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(stage.graft_escape("a=b\\c"), "a\\=b\\\\c")
 
     def test_label_rule(self):
-        for label in ("", "a" * 33, "NOA W51", "נועה", "x-y", "x.y", "x\n"):
+        # BRN-3: at most 16 characters, the most Windows shows for a disc name (PO, 2026-12-21).
+        for label in ("", "a" * 17, "a" * 32, "NOA W51", "נועה", "x-y", "x.y", "x\n"):
             self.bad(self.plan(label=label), "label")
-        stage.validate(self.plan(label="a" * 32), self.data)
+        stage.validate(self.plan(label="a" * 16), self.data)
         stage.validate(self.plan(label="Abc_123"), self.data)
 
     def test_unnamed_or_unsanitized_person_blocked(self):
@@ -213,8 +221,9 @@ class PlanTest(unittest.TestCase):
         p = self.plan(person_name="Dan", mails=[dict(MAILS[1], attachments=[
             {"type_group": "File", "name": "File1FromDan.txt", "src": self.src("b2", 0)}])])
         stage.validate(p, self.data)
-        p["mails"][0]["attachments"].append({"type_group": "File", "name": "File2FromDan.txt", "src": self.src("b2", 1),
-                                            "size": 10})
+        src = self.src("b2", 1)
+        p["mails"][0]["attachments"].append({"type_group": "File", "name": "File2FromDan.txt", "src": src, "size": 10,
+                                            "sha256": hashlib.sha256(Path(src).read_bytes()).hexdigest()})
         stage.validate(p, self.data)
 
     def test_joliet_length_limit(self):
@@ -373,18 +382,36 @@ class PlanTest(unittest.TestCase):
         for dev in ("/dev/sr0", "/dev/sr1", "/dev/sr10"):
             stage.validate(self.plan(device=dev), self.data)
 
-    def test_test_seam_only_allows_a_plain_file_in_app_burn(self):
-        burn_dir = self.data / "app" / "burn"
-        burn_dir.mkdir(parents=True)
-        seam = {"test_device_dir": burn_dir}
-        stage.validate(self.plan(device=str(burn_dir / "drive.bin")), self.data, **seam)  # absent is fine
-        (burn_dir / "drive.bin").write_bytes(b"")
-        stage.validate(self.plan(device=str(burn_dir / "drive.bin")), self.data, **seam)
-        (burn_dir / "link").symlink_to("/dev/null")
-        for dev in ("/dev/sda", "/dev/null", str(burn_dir / "link"), str(self.data / "drive.bin"),
-                    str(burn_dir / ".." / "drive.bin"), "drive.bin"):
-            with self.assertRaises(stage.PlanError, msg=dev):
-                stage.validate(self.plan(device=dev), self.data, **seam)
+    def test_plan_id(self):
+        for pid in (None, "", "p1", "20261221T101500Z", "20261221T101500Z-", "../20261221T101500Z-1", 7):
+            self.bad(self.plan(plan_id=pid), "plan_id")
+        stage.validate(self.plan(plan_id="20261221T101500Z-12"), self.data)
+
+    def test_sha256_is_required(self):
+        for sha in (None, "", "ab" * 31, "AB" * 32, "zz" * 32):
+            p = self.plan()
+            p["mails"][0]["attachments"][0]["sha256"] = sha
+            self.bad(p, "sha256")
+
+    def test_content_must_match_run_sqlite(self):
+        p = self.plan()
+        p["mails"][0]["attachments"][0]["sha256"] = "0" * 64
+        with self.assertRaises(stage.PlanError) as cm:
+            stage.stage(p, self.work, self.data)
+        self.assertIn("differs from run.sqlite", str(cm.exception))
+        self.assertFalse((self.work / "graft.list").exists())
+
+    def test_content_changed_in_place_after_validation(self):
+        orig = stage.validate
+
+        def validate_then_rewrite(*a, **k):
+            files = orig(*a, **k)
+            files[0][1].write_bytes(b"y" * 10)  # same inode, same size, other bytes
+            return files
+
+        with mock.patch.object(stage, "validate", validate_then_rewrite), self.assertRaises(stage.PlanError) as cm:
+            stage.stage(self.plan(), self.work, self.data)
+        self.assertIn("differs from run.sqlite", str(cm.exception))
 
     def test_week_start(self):
         for ws in (None, "", "13/12/2026", "2026-12-14"):  # missing, malformed, a Monday
@@ -407,8 +434,15 @@ class PlanTest(unittest.TestCase):
             a = {"type_group": "File", "name": name, "src": self.src("b2"), "size": 10}
             stage.validate(self.plan(mails=[dict(MAILS[1], attachments=[a])]), self.data)
 
+    def plan_file(self, plan):
+        d = self.data / "app" / "burn"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{plan['plan_id']}.json"
+        f.write_text(json.dumps(plan), encoding="utf-8")
+        return f
+
     def test_data_dir_must_be_absolute(self):
-        plan_path = Path(self.tmp.name) / "plan.json"
+        plan_path = self.plan_file(self.plan())
         plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
         env = dict(os.environ, MAIL_SENTINEL_DATA="relative/data")
         r = subprocess.run([sys.executable, str(STAGE), str(plan_path), str(self.work)], env=env,
@@ -416,15 +450,24 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("absolute", r.stderr)
 
-    def test_cli_exit_codes(self):
-        plan_path = Path(self.tmp.name) / "plan.json"
+    def test_cli_plan_must_be_in_app_burn_under_its_id(self):
         env = dict(os.environ, MAIL_SENTINEL_DATA=str(self.data))
-        plan_path.write_text(json.dumps(self.plan(label="bad label")), encoding="utf-8")
+        good = self.plan_file(self.plan())
+        for path in (Path(self.tmp.name) / good.name, good.with_name("20261221T101500Z-9.json")):
+            path.write_bytes(good.read_bytes())
+            r = subprocess.run([sys.executable, str(STAGE), str(path), str(self.work)], env=env,
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 2, path)
+            self.assertIn("app/burn/<plan_id>.json", r.stderr)
+
+    def test_cli_exit_codes(self):
+        env = dict(os.environ, MAIL_SENTINEL_DATA=str(self.data))
+        plan_path = self.plan_file(self.plan(label="bad label"))
         r = subprocess.run([sys.executable, str(STAGE), str(plan_path), str(self.work)], env=env,
                            capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid plan", r.stderr)
-        plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        plan_path = self.plan_file(self.plan())
         r = subprocess.run([sys.executable, str(STAGE), str(plan_path), str(self.work)], env=env,
                            capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)

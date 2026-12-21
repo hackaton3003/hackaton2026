@@ -78,6 +78,16 @@ mod stage_py_tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    /// The test only: Cargo.toml has no sha256 crate, and this test needs python3 anyway.
+    fn sha256_of(p: &Path) -> String {
+        let out = Command::new("python3")
+            .args(["-I", "-c", "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())"])
+            .arg(p)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
     fn stage_py() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/burn/stage.py")
     }
@@ -107,6 +117,7 @@ mod stage_py_tests {
                 type_group: t.into(),
                 size: bytes.len() as u64,
                 path: p.to_str().unwrap().into(),
+                sha256: sha256_of(&p),
             }
         };
         // bodies chosen to blow up in the text: CRLF conversion and BRN-10 escapes
@@ -133,7 +144,9 @@ mod stage_py_tests {
         let disc = &p.discs[0];
         let file = PlanFile { version: 1, plan_id: "20261221T101500Z-1", label: "NOA_W51", device: DEVICE,
                               week_start: "2026-12-13", person_name: &p.person_name, mails: &disc.mails };
-        let plan_path = tmp.path().join("plan.json");
+        // stage.py takes only $DATA/app/burn/<plan_id>.json
+        std::fs::create_dir_all(data.join("app/burn")).unwrap();
+        let plan_path = data.join("app/burn").join(format!("{}.json", file.plan_id));
         std::fs::write(&plan_path, serde_json::to_vec(&file).unwrap()).unwrap();
         let work = tmp.path().join("work");
         let out = Command::new("python3")
@@ -142,7 +155,6 @@ mod stage_py_tests {
             .arg(&plan_path)
             .arg(&work)
             .env("MAIL_SENTINEL_DATA", &data)
-            .env_remove("MS_BURN_TEST")
             .output()
             .unwrap();
         assert!(out.status.success(), "stage.py refused the plan: {}", String::from_utf8_lossy(&out.stderr));

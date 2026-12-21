@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Burn one disc of a burn plan (PRD §8, BRN-1..9; docs/CONTRACT.md §7).
 #
-#   host/burn.sh PLAN.json
+#   host/burn.sh PLAN.json        PLAN.json must be $DATA/app/burn/<plan_id>.json
 #
 # The desktop app writes the plan ($DATA/app/burn/<plan_id>.json, format in host/burn/stage.py) and runs
 # this script as the operator, never as root (BRN-9: /dev/sr0 access comes from the cdrom group). The app
@@ -11,7 +11,13 @@
 #   PROGRESS <staging|iso|burn|verify> <percent>
 #   RESULT ok <iso_sha256>        the disc was burned and read back identical (BRN-8)
 #   RESULT bad <reason>           reason: root, plan_missing, workdir, plan_invalid, missing_tool,
-#                                 iso_failed, too_large, no_blank_disc, burn_failed, verify_failed, cancelled
+#                                 iso_failed, too_large, no_blank_disc, burn_failed, verify_failed,
+#                                 reinsert_disc, cancelled
+#
+# reinsert_disc: the disc was burned, but the drive reported no medium for 90 s during the read-back
+# (growisofs ejects and reloads the tray, and a slim drive can't pull it back in). The disc is probably
+# fine, so this is not a bad disc yet: the work dir is kept, and running this script again with the same,
+# unchanged plan file skips straight to the verify step (the app's "push the tray in, then retry").
 # Anything else (tool output, errors) goes to stderr, for the log.
 #
 # BURN_ISO_ONLY=1 stops after the ISO and keeps it, printing "ISO <path>" instead of a RESULT line.
@@ -24,9 +30,10 @@ PLAN=${1:-}
 WORK=""
 DVD_BYTES=4700372992   # DVD±R single layer: 2,295,104 sectors x 2048 bytes
 
+KEEP_WORK=0
 finish() {  # finish ok <sha> | finish bad <reason>
   trap - TERM INT
-  if [[ -n $WORK && ${BURN_ISO_ONLY:-0} != 1 ]]; then rm -rf -- "$WORK"; fi
+  if [[ -n $WORK && ${BURN_ISO_ONLY:-0} != 1 && $KEEP_WORK != 1 ]]; then rm -rf -- "$WORK"; fi
   if [[ $1 == ok ]]; then echo "RESULT ok $2"; exit 0; fi
   echo "RESULT bad $2"; exit 1
 }
@@ -47,7 +54,12 @@ progress() {
 
 if [[ $(id -u) -eq 0 ]]; then echo "RESULT bad root"; exit 1; fi
 [[ -z ${MAIL_SENTINEL_DATA:-} || $MAIL_SENTINEL_DATA == /* ]] || finish bad plan_invalid
+DATA=${MAIL_SENTINEL_DATA:-/var/lib/mail-sentinel}
 [[ $PLAN == *.json && -f $PLAN ]] || finish bad plan_missing
+# $DATA/app/burn/<plan_id>.json only (stage.py also checks the name is the plan's own plan_id).
+[[ ! -L $PLAN && $(basename -- "$PLAN") =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}\.json$ ]] || finish bad plan_invalid
+[[ $(realpath -e -- "$(dirname -- "$PLAN")" 2>/dev/null) == "$(realpath -e -- "$DATA/app/burn" 2>/dev/null)" ]] \
+  || finish bad plan_invalid
 need=(python3 xorriso)
 [[ ${BURN_ISO_ONLY:-0} == 1 ]] || need+=(growisofs)
 for tool in "${need[@]}"; do
@@ -55,21 +67,37 @@ for tool in "${need[@]}"; do
 done
 
 WORK="${PLAN%.json}.d"
+ISO="$WORK/disc.iso"
+plan_sha=$(sha256sum -- "$PLAN" | cut -d' ' -f1)
+
+verify() {  # 4. verify: read the disc back and compare sha256 with the ISO
+  echo "PROGRESS verify 0"   # before verify.py, which may wait up to 90 s for the drive
+  python3 -I "$HERE/burn/verify.py" "$DEVICE" "$ISO" | tee "$WORK/verify.out" | grep --line-buffered '^PROGRESS '
+  local rc=${PIPESTATUS[0]}
+  if [[ $rc == 3 ]]; then KEEP_WORK=1; finish bad reinsert_disc; fi
+  [[ $rc == 0 ]] || finish bad verify_failed
+  local sha
+  sha=$(tail -n 1 -- "$WORK/verify.out")
+  [[ $sha =~ ^[0-9a-f]{64}$ ]] || finish bad verify_failed
+  finish ok "$sha"
+}
+
+# After reinsert_disc: the same plan, burned already, its ISO kept: verify only.
+if [[ ${BURN_ISO_ONLY:-0} != 1 && ! -L $WORK && -f $WORK/burned && -s $ISO && $(<"$WORK/burned") == "$plan_sha" ]]; then
+  DEVICE=$(<"$WORK/device")
+  [[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ ]] || finish bad plan_invalid
+  verify
+fi
+
 rm -rf -- "$WORK" && mkdir -p -- "$WORK" || finish bad workdir
 
-# 1. staging: MailsFrom<name>.txt + the path list; attachments stay where they are
+# 1. staging: MailsFrom<name>.txt + the path list + private, sha256-checked copies of the attachments
 echo "PROGRESS staging 0"
 python3 -I "$HERE/burn/stage.py" "$PLAN" "$WORK" >"$WORK/payload_bytes" || finish bad plan_invalid
 LABEL=$(<"$WORK/label")
 DEVICE=$(<"$WORK/device")
 # stage.py checked it; again here, as growisofs -Z must never be aimed at a disk (BRN-9).
-# MS_BURN_TEST=1 (host/burn/tests only): stage.py allows a plain file in $DATA/app/burn instead.
-if [[ ${MS_BURN_TEST:-0} == 1 ]]; then
-  [[ $DEVICE == "$MAIL_SENTINEL_DATA"/app/burn/* && ! -L $DEVICE ]] || finish bad plan_invalid
-else
-  [[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ ]] || finish bad plan_invalid
-fi
-ISO="$WORK/disc.iso"
+[[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ ]] || finish bad plan_invalid
 echo "PROGRESS staging 100"
 
 # 2. iso: Rock Ridge (-r resets owner and setuid bits; -file-mode/-dir-mode also fix the rest, so no
@@ -92,12 +120,7 @@ toc=$(xorriso -outdev "$DEVICE" -toc 2>&1)
 status=$(grep -m1 '^Media status :' <<<"$toc" || true)
 [[ $status =~ ^Media\ status\ :\ is\ blank(\ |$) ]] || { printf '%s\n' "$toc" >&2; finish bad no_blank_disc; }
 growisofs -dvd-compat -Z "$DEVICE=$ISO" 2>&1 | progress burn || finish bad burn_failed
+echo "$plan_sha" > "$WORK/burned"
 echo "PROGRESS burn 100"
 
-# 4. verify: read the disc back and compare sha256 with the ISO
-echo "PROGRESS verify 0"   # before verify.py, which may wait up to 90 s for the drive
-python3 -I "$HERE/burn/verify.py" "$DEVICE" "$ISO" | tee "$WORK/verify.out" | grep --line-buffered '^PROGRESS '
-[[ ${PIPESTATUS[0]} == 0 ]] || finish bad verify_failed
-sha=$(tail -n 1 -- "$WORK/verify.out")
-[[ $sha =~ ^[0-9a-f]{64}$ ]] || finish bad verify_failed
-finish ok "$sha"
+verify

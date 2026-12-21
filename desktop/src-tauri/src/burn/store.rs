@@ -57,7 +57,7 @@ pub fn load_mails(conn: &Connection, email: &str, week_start: Option<&str>) -> R
 
     let mut att = conn
         .prepare(
-            "SELECT idx, original_name, mime_declared, mime_sniffed, type_group, size, path \
+            "SELECT idx, original_name, mime_declared, mime_sniffed, type_group, size, path, sha256 \
              FROM attachment WHERE mail_gmail_id = ?1 ORDER BY idx",
         )
         .map_err(|e| e.to_string())?;
@@ -73,12 +73,13 @@ pub fn load_mails(conn: &Connection, email: &str, week_start: Option<&str>) -> R
                     r.get::<_, String>(4)?,
                     r.get::<_, i64>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
-        for (idx, original_name, mime_declared, mime_sniffed, type_group, size, path) in list {
+        for (idx, original_name, mime_declared, mime_sniffed, type_group, size, path, sha256) in list {
             let size = u64::try_from(size)
                 .map_err(|_| format!("bad_attachment_size:{}:{idx}", wm.mail.gmail_id))?;
             wm.mail.attachments.push(SrcAttachment {
@@ -89,6 +90,7 @@ pub fn load_mails(conn: &Connection, email: &str, week_start: Option<&str>) -> R
                 type_group,
                 size,
                 path,
+                sha256,
             });
         }
     }
