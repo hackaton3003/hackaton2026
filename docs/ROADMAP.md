@@ -12,10 +12,10 @@ Status: final for build day, **Monday 2026-12-21**, approved by the PO on 2026-1
 ## Team and machines
 | Machine | Who / what |
 |---|---|
-| PC 1 | Track **A** (VM + host) **and the coordinator**, in a second Claude session that merges, keeps the contract and answers the other tracks' questions |
+| Coordinator PC | Track **D** (STY + vault, then AREA) **and the coordinator**: two Claude sessions in two checkouts (`hackaton2026` on `track-d-sty`, `hackaton2026-coord` on `main`). The coordinator merges, keeps the contract and answers the other tracks' questions. |
+| PC 1 | Track **A** (VM + host) |
 | PC 2 | Track **B** (desktop core), then **PUSH** |
 | PC 3 | Track **C** (burn, fixtures, eval), then **INC** |
-| PC 4 | Track **D** (STY + Obsidian vault), then **AREA** |
 | Demo PC | Ubuntu 24.04, RTX 4060, DVD burner, **Claude Code installed** (for the `kata-ops` agent and fixes on the spot). Set up tonight with `host/bootstrap-demo.sh`; used for integration from 16:00 |
 
 - **Each PC has its own Claude account**, so the sessions don't share usage limits.

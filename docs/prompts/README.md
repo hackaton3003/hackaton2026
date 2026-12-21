@@ -8,10 +8,10 @@ At **09:50** on Monday 2026-12-21:
 | PC | File | Branch |
 |---|---|---|
 | 1 | `track-A.md` (VM + host) | `track-a-vm` |
-| 1, second session | `coordinator.md` | works on `main` |
 | 2 | `track-B.md` (desktop core + PUSH) | `track-b-desktop` |
 | 3 | `track-C.md` (burn + fixtures + eval + INC) | `track-c-burn` |
-| 4 | `track-D.md` (STY + vault + AREA) | `track-d-sty` |
+| Coordinator PC | `track-D.md` (STY + vault + AREA), in `~/Desktop/hackaton2026` | `track-d-sty` |
+| Coordinator PC, second session | `coordinator.md`, in `~/Desktop/hackaton2026-coord` | works on `main` |
 
 ## Rules for all tracks
 - `docs/PRD.md` (with §12) is the spec. `docs/CONTRACT.md` is frozen; only the coordinator changes it.
