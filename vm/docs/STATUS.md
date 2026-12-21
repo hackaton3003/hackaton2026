@@ -1,6 +1,6 @@
 # Track A status (flow 1 pipeline + flow 2 rules/analyze/host)
 
-**As of 2026-12-21 ~14:15.** Update this file at the end of each session; replace it, don't append.
+**As of 2026-12-21 13:55.** Update this file at the end of each session; replace it, don't append.
 Worktrees: flow 1 = `~/Desktop/hackathon/hackaton2026` (`track-a-runout`), flow 2 = `~/Desktop/hackathon/hackaton2026-flow2` (`track-a-host-setup`).
 
 ## Coordinator request (2026-12-21 ~13:30, blocks A's Gate 1)
@@ -13,7 +13,8 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 | 4 pypdf ≥ 6.21.4 (locked 7.4.2), defusedxml, hash lock | 540b7ac | D55 |
 | 5 base pinned by digest, ignore file | 540b7ac, renamed to `.dockerignore` later | D55, D62 |
 | 6 `foreign_keys=ON`, id rule `^[A-Za-z0-9_-]{1,64}$` | f5231ea | D54 |
-| 7 operator-context caps, clamp before validation | flow 2 | – |
+| 7 operator-context caps, clamp before validation | flow 2: `track-a-analyze` 300f718 | D100 |
+| SCHED host side | flow 2: `track-a-host-run` 0e69539 (`host/lib/patrol.py` + tests), 7e9b2f6 (run-once, run-now, systemd, firewall unit) | – |
 
 ## Branches (old stack on e4faa56 = PR #5, **merged** as origin/main f3356f8; only PR #5 pushed)
 | Flow | Branch | Tip | Base | Contains |
@@ -21,7 +22,7 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 | 1 | `track-a-forensics` | 83dd4f0 | e4faa56 | attribution, htmltext + review fixes |
 | 1 | `track-a-extract` | 2fe077a | forensics | attachments, worker + review fixes |
 | 1 | `track-a-fetch` | c0608f8 | extract | Gmail + fixture sources |
-| 1 | `track-a-runout` | 540b7ac | **origin/main f70c9da** (rebased 14:10, `--rebase-merges`; backup `backup/track-a-runout-pre-rebase`) | forensics → extract → fetch → runout + flow 2 rules/analyze (same code as their rebased `track-a-analyze` 75b6584), PR #5 fixes 1–6 |
+| 1 | `track-a-runout` | 540b7ac | **origin/main f70c9da** (rebased ~13:40, `--rebase-merges`; backup `backup/track-a-runout-pre-rebase`) | forensics → extract → fetch → runout + flow 2 rules/analyze (same code as their rebased `track-a-analyze` 75b6584), PR #5 fixes 1–6 |
 | 2 | `track-a-rules` | 7df660b | e4faa56 | normalize, match, config loaders + review fixes |
 | 2 | `track-a-analyze` | 670c44d | rules | prompt, Ollama call, validation + review fixes (`deadline`, `BudgetExhausted`) |
 | 2 | `track-a-host-setup` | 9e0f7b5 | analyze | `host/setup-host.sh`, `host/lib/common.sh` |
@@ -83,8 +84,8 @@ PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **S
 ## Next steps
 | When | Flow 1 | Flow 2 |
 |---|---|---|
-| ✓ by 14:15 | integration items 1, 3, 5; PR #5 fixes 1–6; rebase on origin/main | – |
-| 14:15–15:00 | `/code-review high` + `mail-security-reviewer` on runout (fixes included), then push forensics → extract → fetch → runout | fix 7 + SCHED (`track-a-host-run`); push rules → analyze → host-setup → host-run, each after `/code-review` + security |
+| ✓ by 13:55 | integration items 1, 3, 5; PR #5 fixes 1–6; rebase on origin/main | – |
+| 13:55–15:00 | `/code-review high` + `mail-security-reviewer` on runout (fixes included), then push forensics → extract → fetch → runout | fix 7 + SCHED (`track-a-host-run`); push rules → analyze → host-setup → host-run, each after `/code-review` + security |
 | **15:00** | Gate 1 report (GATES.md track A) | |
 | 16:00–17:00 | integration on the demo PC | |
 
