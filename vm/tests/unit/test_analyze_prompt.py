@@ -219,6 +219,16 @@ def test_marker_variants_stripped(variant):
     assert "<<<" not in out and ">>>" not in out
 
 
+@pytest.mark.parametrize("prose", [
+    "please read the email content carefully",
+    "the operator context changed after the move",
+    "End email content review by Friday",
+])
+def test_plain_words_in_prose_are_not_markers(prose):
+    """PR #12 low: the words alone, separated by spaces and not in fence position, are ordinary mail text."""
+    assert clean_mail_text(prose) == prose
+
+
 def test_marker_strip_keeps_following_prose():
     out = clean_mail_text("see the email content: attack expected at the north gate")
     assert "attack expected at the north gate" in out
