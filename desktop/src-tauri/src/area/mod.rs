@@ -349,16 +349,149 @@ pub async fn set_areas(state: State<'_, AppState>, list: Vec<Area>) -> Result<Ve
     Ok(areas)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn area_levels(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let _ = state;
-    Err("not implemented".into())
+/// AREA-3: one area's level, over the last `area_window_h` hours.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreaLevel {
+    pub id: String,
+    pub name: String,
+    /// Max threat (0-10) among the area's mails in the window; 0 if none.
+    pub level: i64,
+    pub mail_count: i64,
+    pub people_count: i64,
+    pub window_h: i64,
+}
+
+/// One mail of an area (AREA-4), newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreaMail {
+    pub gmail_id: String,
+    pub person_email: String,
+    pub person_name: Option<String>,
+    pub subject: String,
+    pub summary_he: Option<String>,
+    pub original_sent_at: String,
+    pub threat: Option<i64>,
+    /// "mail" (an alias was named) or "profile" (AREA-2b: the sender's current area).
+    pub source: &'static str,
+    pub in_window: bool,
+}
+
+pub const AREA_MAILS_LIMIT: usize = 200;
+
+struct Member {
+    gmail_id: String,
+    person_email: String,
+    person_name: Option<String>,
+    subject: String,
+    summary_he: Option<String>,
+    sent_raw: String,
+    at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    threat: Option<i64>,
+    /// (area id, source) per CONTRACT §6 area rule; hits on areas that no longer exist are ignored.
+    areas: Vec<(String, &'static str)>,
+}
+
+fn members(c: &Connection) -> rusqlite::Result<Vec<Member>> {
+    let mut hits: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut st = c.prepare("SELECT h.mail_gmail_id, h.area_id FROM area_hit h JOIN area a ON a.id = h.area_id")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (m, a) = row?;
+        hits.entry(m).or_default().push(a);
+    }
+    let mut st = c.prepare(
+        "SELECT m.gmail_id, m.person_email, p.name, m.subject, a.summary_he, m.original_sent_at, m.internal_date, a.threat,
+                (SELECT x.id FROM area x WHERE x.id = p.current_area_id)
+         FROM mail m JOIN person p ON p.email = m.person_email LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        let sent_raw: String = r.get(5)?;
+        let at = crate::sty::mail_instant(&sent_raw, r.get(6)?);
+        let profile_area: Option<String> = r.get(8)?;
+        Ok((
+            Member { gmail_id: r.get(0)?, person_email: r.get(1)?, person_name: r.get(2)?, subject: r.get(3)?, summary_he: r.get(4)?, sent_raw, at, threat: r.get(7)?, areas: Vec::new() },
+            profile_area,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (mut m, profile_area) = row?;
+        m.areas = match hits.remove(&m.gmail_id) {
+            Some(h) => h.into_iter().map(|a| (a, "mail")).collect(),
+            None => profile_area.into_iter().map(|a| (a, "profile")).collect(),
+        };
+        if !m.areas.is_empty() {
+            out.push(m);
+        }
+    }
+    // Newest first, the reverse of STY's order (undated mails first, as in the vault).
+    out.sort_by_cached_key(|m| std::cmp::Reverse(crate::sty::chrono_key(m.at, &m.sent_raw, &m.gmail_id)));
+    Ok(out)
+}
+
+fn window_h(c: &Connection) -> i64 {
+    crate::sty::setting(c, "area_window_h", 24i64).clamp(1, 24 * 365)
+}
+
+/// AREA-3/4: every area with its level, mail count and distinct people in the window, sorted
+/// by level (highest first), then mail count, then name.
+pub fn query_levels(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<AreaLevel>> {
+    let wh = window_h(c);
+    let since = now - chrono::Duration::hours(wh);
+    let mails = members(c)?;
+    let mut levels: Vec<AreaLevel> = query_areas(c)?
+        .into_iter()
+        .map(|a| {
+            let mut people = HashSet::new();
+            let (mut level, mut count) = (0i64, 0i64);
+            for m in mails.iter().filter(|m| m.at.is_some_and(|d| d >= since) && m.areas.iter().any(|(id, _)| *id == a.id)) {
+                count += 1;
+                level = level.max(m.threat.unwrap_or(0).clamp(0, 10));
+                people.insert(m.person_email.as_str());
+            }
+            AreaLevel { id: a.id, name: a.name, level, mail_count: count, people_count: people.len() as i64, window_h: wh }
+        })
+        .collect();
+    levels.sort_by(|x, y| y.level.cmp(&x.level).then(y.mail_count.cmp(&x.mail_count)).then(x.name.cmp(&y.name)));
+    Ok(levels)
+}
+
+/// AREA-4: the area's mails, newest first, at most AREA_MAILS_LIMIT, each marked "mail" or
+/// "profile" and whether it counts toward the current level.
+pub fn query_area_mails(c: &Connection, area_id: &str, now: chrono::DateTime<chrono::Local>) -> rusqlite::Result<Vec<AreaMail>> {
+    let since = now - chrono::Duration::hours(window_h(c));
+    Ok(members(c)?
+        .into_iter()
+        .filter_map(|m| {
+            let source = m.areas.iter().find(|(id, _)| id == area_id)?.1;
+            Some(AreaMail {
+                in_window: m.at.is_some_and(|d| d >= since),
+                gmail_id: m.gmail_id,
+                person_email: m.person_email,
+                person_name: m.person_name,
+                subject: m.subject,
+                summary_he: m.summary_he,
+                original_sent_at: m.sent_raw,
+                threat: m.threat,
+                source,
+            })
+        })
+        .take(AREA_MAILS_LIMIT)
+        .collect())
+}
+
+fn load_err(err: rusqlite::Error) -> String {
+    log::error!("areas: {err}");
+    err::LOAD.to_string()
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn area_mails(state: State<'_, AppState>, area_id: String) -> Result<serde_json::Value, String> {
-    let _ = (state, area_id);
-    Err("not implemented".into())
+pub async fn area_levels(state: State<'_, AppState>) -> Result<Vec<AreaLevel>, String> {
+    query_levels(&*state.conn()?, chrono::Local::now()).map_err(load_err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn area_mails(state: State<'_, AppState>, area_id: String) -> Result<Vec<AreaMail>, String> {
+    query_area_mails(&*state.conn()?, &area_id, chrono::Local::now()).map_err(load_err)
 }
 
 #[cfg(test)]
