@@ -56,7 +56,7 @@ fn read_fail(e: rusqlite::Error) -> Fail {
     use rusqlite::ErrorCode::*;
     match &e {
         rusqlite::Error::SqliteFailure(f, _)
-            if matches!(f.code, DatabaseBusy | DatabaseLocked | SystemIoFailure | DiskFull | OutOfMemory | CannotOpen) =>
+            if matches!(f.code, DatabaseBusy | DatabaseLocked | SystemIoFailure | DiskFull | OutOfMemory) =>
         {
             Fail::Transient(format!("run.sqlite: {e}"))
         }
@@ -68,7 +68,9 @@ fn read_fail(e: rusqlite::Error) -> Fail {
 /// else (SQLITE_FULL, I/O, busy, ...) is ours and is retried.
 fn write_fail(e: rusqlite::Error) -> Fail {
     match &e {
-        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(f.code, rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TooBig) =>
+        {
             Fail::Invalid(format!("cannot store run: {e}"))
         }
         _ => Fail::Transient(format!("cannot store run: {e}")),
@@ -148,8 +150,15 @@ struct RunData {
     triggers: Vec<TrigIn>,
 }
 
-static GMAIL_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]{1,128}$").unwrap());
+// Never starts with a dot, so "." and ".." can never become a path component.
+static GMAIL_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$").unwrap());
 static SHA256: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
+/// A run of 10 minutes of mail is far below this; a bigger file is refused, not loaded.
+const MAX_RUN_DB: u64 = 256 * 1024 * 1024;
+/// A run that fails the same transient way this many times in a row is recorded invalid and
+/// shown, instead of being retried forever.
+const MAX_ATTEMPTS: u32 = 5;
+
 static AREA_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^a[0-9]+$").unwrap());
 
 /// Text columns are read leniently: invalid UTF-8 (or a blob) in one mail's subject or body
@@ -213,14 +222,18 @@ fn is_sunday(day: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Control and invisible format characters (bidi overrides, zero-width) are refused in the
+/// address the operator names people by, so one address cannot pose as another (PER-3).
 fn ok_email(e: &str) -> bool {
-    !e.is_empty() && e.len() <= 320 && !e.chars().any(char::is_control)
+    !e.is_empty() && e.len() <= 320 && !e.chars().any(|c| c.is_control() || crate::people::is_format_char(c))
 }
 
 /// Bidi controls (U+202A..U+202E, U+2066..U+2069) are stripped from short display fields, so
 /// a subject or file name cannot reorder the text around it.
 fn strip_bidi(s: &str) -> String {
-    s.chars().filter(|c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')).collect()
+    s.chars()
+        .filter(|c| !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect()
 }
 
 fn check_mail(run_dir: &Path, m: &mut MailIn) -> Result<(), String> {
@@ -327,6 +340,10 @@ fn read_run(run_dir: &Path) -> Result<RunData, Fail> {
     let db_path = run_dir.join("run.sqlite");
     if !is_regular_file(&db_path) {
         return Err(Fail::Invalid("run.sqlite is missing or not a regular file".into()));
+    }
+    let size = std::fs::symlink_metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_RUN_DB {
+        return Err(Fail::Invalid(format!("run.sqlite is too large ({size} bytes)")));
     }
     let r = Connection::open_with_flags(
         immutable_uri(&db_path),
@@ -490,19 +507,27 @@ fn load_run(run_dir: &Path, run_id: &str) -> Result<(RunData, Vec<String>), Fail
 
 /// Stores a loaded run. An invalid run is recorded (shown, never retried); a transient error
 /// returns `Err` and nothing is recorded, so the run is retried on the next scan.
-fn store_run(conn: &mut Connection, run_id: String, loaded: Result<(RunData, Vec<String>), Fail>) -> Result<Outcome, String> {
+/// With `give_up`, a transient error is recorded invalid too (the retries are used up).
+fn store_run(
+    conn: &mut Connection,
+    run_id: String,
+    loaded: Result<(RunData, Vec<String>), Fail>,
+    give_up: bool,
+) -> Result<Outcome, String> {
     let (data, skipped) = match loaded {
         Ok(x) => x,
         Err(Fail::Invalid(msg)) => return invalid(conn, run_id, msg),
+        Err(Fail::Transient(msg)) if give_up => return invalid(conn, run_id, format!("{msg} (gave up after {MAX_ATTEMPTS} attempts)")),
         Err(Fail::Transient(msg)) => return Err(format!("ingest {run_id} (will retry): {msg}")),
     };
     for s in &skipped {
         log::warn!("ingest {run_id}: skipped {s}");
     }
-    match write_run(conn, data, skipped.len()) {
+    match write_run(conn, data, &skipped) {
         Ok(o) => Ok(o),
         // The transaction was rolled back.
         Err(Fail::Invalid(msg)) => invalid(conn, run_id, msg),
+        Err(Fail::Transient(msg)) if give_up => invalid(conn, run_id, format!("{msg} (gave up after {MAX_ATTEMPTS} attempts)")),
         Err(Fail::Transient(msg)) => Err(format!("ingest {run_id} (will retry): {msg}")),
     }
 }
@@ -514,7 +539,7 @@ pub fn ingest_run_dir(conn: &mut Connection, run_dir: &Path) -> Result<Option<Ou
         return Ok(None);
     }
     let loaded = load_run(run_dir, &run_id);
-    store_run(conn, run_id, loaded).map(Some)
+    store_run(conn, run_id, loaded, false).map(Some)
 }
 
 fn invalid(conn: &Connection, run_id: String, msg: String) -> Result<Outcome, String> {
@@ -569,11 +594,25 @@ fn important_snapshot(conn: &Connection) -> rusqlite::Result<ImportantSnapshot> 
     Ok(out)
 }
 
-fn write_run(conn: &mut Connection, d: RunData, skipped: usize) -> Result<Outcome, Fail> {
+fn write_run(conn: &mut Connection, d: RunData, skipped: &[String]) -> Result<Outcome, Fail> {
     write_tx(conn, d, skipped).map_err(write_fail)
 }
 
-fn write_tx(conn: &mut Connection, d: RunData, skipped: usize) -> rusqlite::Result<Outcome> {
+/// Shown to the operator when validation dropped mails or rows from an otherwise good run.
+pub const SKIPPED_CODE: &str = "SKIPPED_MAILS";
+
+fn write_tx(conn: &mut Connection, d: RunData, skipped_rows: &[String]) -> rusqlite::Result<Outcome> {
+    let skipped = skipped_rows.len();
+    // A run whose own error fields are empty records what validation dropped, so it shows in
+    // run status and is never only in the log.
+    let (error_code, error_message) = match (&d.info.error_code, skipped) {
+        (None, n) if n > 0 => {
+            let mut msg = format!("{n} skipped: ");
+            msg.push_str(&skipped_rows.iter().take(10).cloned().collect::<Vec<_>>().join("; "));
+            (Some(SKIPPED_CODE.to_string()), Some(msg.chars().take(2000).collect::<String>()))
+        }
+        _ => (d.info.error_code.clone(), d.info.error_message.clone()),
+    };
     let now = now_iso();
     let mut tx = conn.transaction()?;
     let before = important_snapshot(&tx)?;
@@ -587,8 +626,8 @@ fn write_tx(conn: &mut Connection, d: RunData, skipped: usize) -> rusqlite::Resu
             now,
             d.info.source,
             d.info.result,
-            d.info.error_code,
-            d.info.error_message,
+            error_code,
+            error_message,
             d.info.pending_count,
             d.info.first_run
         ],
@@ -786,6 +825,11 @@ fn after_commit(app: &AppHandle, ctx: &Ctx, out: &Outcome) {
     let _ = app.emit("mail://ingested", IngestedEvent { new: out.new, new_important: out.new_important });
     if let Some(err) = &out.error {
         let _ = app.emit("run://error", err.clone());
+    } else if out.skipped > 0 {
+        let _ = app.emit(
+            "run://error",
+            RunErrorEvent { code: SKIPPED_CODE.into(), message: format!("{} skipped", out.skipped) },
+        );
     }
     if out.new_important > 0 {
         ctx.warnings.trigger();
@@ -807,7 +851,7 @@ pub struct Ctx {
 
 /// Ingests every pending run. The DB lock is taken per step and never held while reading
 /// run.sqlite or during `after_commit`, so the UI's commands are not blocked by a long run.
-fn scan(app: &AppHandle, ctx: &Ctx) {
+fn scan(app: &AppHandle, ctx: &Ctx, attempts: &mut HashMap<String, u32>) {
     let runs = crate::paths::runs_dir();
     let dirs = match ctx.db.lock() {
         Ok(conn) => pending_run_dirs(&conn, &runs),
@@ -820,12 +864,17 @@ fn scan(app: &AppHandle, ctx: &Ctx) {
             let Ok(mut conn) = ctx.db.lock() else { return };
             match already_ingested(&conn, &run_id) {
                 Ok(true) => continue,
-                Ok(false) => store_run(&mut conn, run_id, loaded),
+                Ok(false) => {
+                    let n = attempts.entry(run_id.clone()).or_insert(0);
+                    *n += 1;
+                    store_run(&mut conn, run_id, loaded, *n >= MAX_ATTEMPTS)
+                }
                 Err(e) => Err(e.to_string()),
             }
         };
         match res {
             Ok(out) => {
+                attempts.remove(&out.run_id);
                 log::info!(
                     "ingested {} ({}): new={} important={} skipped={}",
                     out.run_id,
@@ -856,13 +905,14 @@ pub fn start_watcher(app: AppHandle, ctx: Ctx) {
             })
             .ok();
             let mut watching = false;
+            let mut attempts: HashMap<String, u32> = HashMap::new();
             loop {
                 if !watching {
                     if let Some(w) = watcher.as_mut() {
                         watching = w.watch(&crate::paths::runs_dir(), RecursiveMode::Recursive).is_ok();
                     }
                 }
-                scan(&app, &ctx);
+                scan(&app, &ctx, &mut attempts);
                 // Wait for an fs event (or 15 s), then let the burst of events settle.
                 if rx.recv_timeout(Duration::from_secs(15)).is_ok() {
                     std::thread::sleep(Duration::from_millis(400));

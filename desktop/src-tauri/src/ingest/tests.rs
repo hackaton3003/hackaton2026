@@ -255,6 +255,12 @@ fn hostile_mails_are_skipped_and_the_rest_is_kept() {
     // A week_start that is not a Sunday (BRN-2).
     rb.mail("s3", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
     rb.conn.execute("UPDATE mail SET week_start = '2026-12-21' WHERE gmail_id = 's3'", []).unwrap();
+    // An id that is only dots, and an address with a bidi override (posing as another one).
+    rb.mail("s7", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.conn.execute("UPDATE mail SET gmail_id = '..' WHERE gmail_id = 's7'", []).unwrap();
+    rb.mail("s8", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
+    rb.conn.execute("INSERT INTO person(email) VALUES ('boss@example.com\u{202E}')", []).unwrap();
+    rb.conn.execute("UPDATE mail SET person_email = 'boss@example.com\u{202E}' WHERE gmail_id = 's8'", []).unwrap();
     // A missing eml file, and an eml that is a symlink.
     rb.mail("s4", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
     std::fs::remove_file(rb.dir.join("eml/s4.eml")).unwrap();
@@ -270,7 +276,12 @@ fn hostile_mails_are_skipped_and_the_rest_is_kept() {
 
     let out = ingest_run_dir(&mut app, &d).unwrap().unwrap();
     assert!(out.error.is_none(), "one bad mail never makes the run invalid");
-    assert_eq!(out.skipped, 5, "s1's attachment, s2, s3, s4, s5");
+    assert_eq!(out.skipped, 7, "s1's attachment, s2, s3, s4, s5, s7, s8");
+    // ...and the operator sees it in run status, not only in the log.
+    let st = crate::config::query_run_status(&app).unwrap();
+    assert_eq!(st.last_run.as_ref().unwrap().error_code.as_deref(), Some(SKIPPED_CODE));
+    assert!(st.last_run.unwrap().error_message.unwrap().starts_with("7 skipped"));
+    assert!(st.last_error.is_none(), "the run itself was ok");
     let mut ids: Vec<String> =
         app.prepare("SELECT gmail_id FROM mail ORDER BY gmail_id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
     ids.sort();
@@ -301,10 +312,17 @@ fn only_constraint_errors_make_a_stored_run_invalid() {
     let rb = RunBuilder::new(tmp.path(), "20261221T120000Z", "ok", None);
     rb.mail("m", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00");
     let d = rb.done();
-    let res = store_run(&mut app, "20261221T120000Z".into(), Err(Fail::Transient("disk full".into())));
+    let res = store_run(&mut app, "20261221T120000Z".into(), Err(Fail::Transient("disk full".into())), false);
     assert!(res.is_err());
     assert_eq!(pending_run_dirs(&app, tmp.path()), vec![d.clone()]);
     assert!(ingest_run_dir(&mut app, &d).unwrap().unwrap().error.is_none());
+
+    // When the retries are used up, the run is recorded invalid and shown.
+    let out = store_run(&mut app, "20261221T121000Z".into(), Err(Fail::Transient("io".into())), true).unwrap();
+    assert_eq!(out.error.unwrap().code, "INVALID_RUN");
+    assert!(already_ingested(&app, "20261221T121000Z").unwrap());
+    // Errors that always repeat are not transient.
+    assert!(matches!(write_fail(e(ErrorCode::TooBig)), Fail::Invalid(_)));
 }
 
 #[test]
