@@ -176,9 +176,9 @@ class _Text(HTMLParser):
                 bg = _BG.search(v)
                 if bg and not _WHITE_ONLY.match(bg.group(1)):
                     dark = True
-            elif name == "color" and tag == "font" and re.fullmatch(_WHITE, value.strip(), re.I):
+            elif name == "color" and tag == "font" and re.fullmatch(_WHITE, value[:200].strip(), re.I):
                 white = True
-            elif name == "bgcolor" and value.strip() and not _WHITE_ONLY.match(value):
+            elif name == "bgcolor" and value.strip() and not _WHITE_ONLY.match(value[:200]):
                 dark = True
         if white and not dark and self.n_dark == 0:
             hidden = True  # white (or transparent) text on the default white background
