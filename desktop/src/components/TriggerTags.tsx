@@ -13,6 +13,8 @@ export function triggerLabel(t: Trigger): string {
       return he.tags.keyword(t.keyword);
     case "distress":
       return he.tags.distress(t.score);
+    case "injection":
+      return he.tags.injection;
     default:
       return "";
   }

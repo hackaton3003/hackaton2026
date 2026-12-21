@@ -12,7 +12,7 @@ import { useAsync } from "@/hooks/useAsync";
 import { useAppStatus } from "@/hooks/useAppStatus";
 import { cn, formatDateTime } from "@/lib/utils";
 import { he, runErrorText } from "@/strings.he";
-import type { Settings } from "@/types";
+import type { SchedulerStatus, Settings } from "@/types";
 
 type Msg = { ok: boolean; text: string } | null;
 
@@ -108,7 +108,8 @@ function NumberField({ id, label, value, onChange, step = 1, min, max, errorId }
 function SettingsCard({ title, description, keys, settings, onSaved, validate, children }: {
   title: string;
   description?: string;
-  keys: { key: string; label: string; step?: number; min?: number; max?: number; text?: boolean }[];
+  /** `max` may depend on the draft (e.g. the jitter's max follows the interval being edited). */
+  keys: { key: string; label: string; step?: number; min?: number; max?: number | ((draft: Settings) => number); text?: boolean }[];
   settings: Settings;
   onSaved: (s: Settings) => void;
   /** Returns a Hebrew error for the draft (and the key it is about), or null when it can be saved. */
@@ -166,7 +167,7 @@ function SettingsCard({ title, description, keys, settings, onSaved, validate, c
                   <Input id={`s-${k.key}`} dir="ltr" className="w-72" value={draft[k.key] ?? ""} onChange={(e) => setDraft({ ...draft, [k.key]: e.target.value })} />
                 </div>
               ) : (
-                <NumberField key={k.key} id={`s-${k.key}`} label={k.label} value={draft[k.key] ?? ""} step={k.step} min={k.min} max={k.max} errorId={invalid?.key === k.key ? errId : undefined} onChange={(v) => setDraft({ ...draft, [k.key]: v })} />
+                <NumberField key={k.key} id={`s-${k.key}`} label={k.label} value={draft[k.key] ?? ""} step={k.step} min={k.min} max={typeof k.max === "function" ? k.max(draft) : k.max} errorId={invalid?.key === k.key ? errId : undefined} onChange={(v) => setDraft({ ...draft, [k.key]: v })} />
               ),
             )}
           </div>
@@ -205,9 +206,16 @@ function RunNowButton() {
   const [msg, setMsg] = useState<Msg>(null);
   const [busy, setBusy] = useState(false);
   const sch = status?.scheduler;
+  // Clear "starting in a few seconds" once the host has acted on the request: it started a
+  // run, tried and failed its check (SCHED-7), or the request is no longer pending.
+  const pending = sch?.request_pending;
   useEffect(() => {
-    if (sch?.running) setMsg(null); // the request was taken: the state rows say the rest
-  }, [sch?.running]);
+    if (pending === false) setMsg((m) => (m?.ok ? null : m));
+  }, [pending]);
+  useEffect(() => {
+    setMsg((m) => (m?.ok ? null : m));
+  }, [sch?.last_attempt_at, sch?.last_started_at, sch?.running]);
+  const failed = failedCheck(sch);
   const reason = !sch
     ? he.common.loading
     : sch.running
@@ -216,7 +224,9 @@ function RunNowButton() {
         ? he.rules.runNowBusyPending
         : null;
 
+  const unavailable = busy || !sch || sch.running || sch.request_pending;
   async function run() {
+    if (unavailable) return; // aria-disabled keeps the button focusable, so guard here
     setBusy(true);
     setMsg(null);
     try {
@@ -231,18 +241,41 @@ function RunNowButton() {
     }
   }
 
-  const disabled = busy || !sch || sch.running || sch.request_pending;
   return (
     <div className="flex flex-col items-end gap-1">
-      <Button type="button" variant="secondary" onClick={() => void run()} disabled={disabled} aria-describedby="run-now-reason">
+      {/* aria-disabled, not disabled: the button stays focusable, so its reason is read out. */}
+      <Button
+        type="button"
+        variant="secondary"
+        onClick={() => void run()}
+        aria-disabled={unavailable}
+        aria-describedby="run-now-reason"
+        className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
+      >
         {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Play aria-hidden />}
         {he.rules.runNow}
       </Button>
       <p id="run-now-reason" role="status" className={cn("text-sm", msg ? (msg.ok ? "text-ok" : "text-threat") : "text-muted-foreground")}>
         {msg?.text ?? reason}
       </p>
+      {failed && !msg && !sch?.running && (
+        <p className="flex items-center gap-1.5 text-sm text-urgency">
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
+          {he.rules.checkFailed}: {runErrorText(failed.code)}
+        </p>
+      )}
     </div>
   );
+}
+
+/** SCHED-7: a failed reachability check that is newer than the last run started. */
+function failedCheck(sch: SchedulerStatus | undefined): { code: string | null; at: string | null } | null {
+  const c = sch?.last_check;
+  if (!c || c.ok) return null;
+  const at = c.at ? Date.parse(c.at) : NaN;
+  const started = sch?.last_started_at ? Date.parse(sch.last_started_at) : NaN;
+  if (Number.isFinite(started) && !(at > started)) return null;
+  return { code: c.code, at: c.at };
 }
 
 /** The host's next run time is more than 2 minutes in the past and nothing runs: the timer stalled. */
@@ -258,7 +291,7 @@ function RunStatusCard() {
   const r = status.last_run;
   return (
     <Card>
-      <CardHeader className="flex-row items-start justify-between gap-4">
+      <CardHeader className="flex-row flex-wrap items-start justify-between gap-4">
         <CardTitle>{he.rules.runStatus}</CardTitle>
         <RunNowButton />
       </CardHeader>
@@ -303,13 +336,29 @@ function RunStatusCard() {
           <dt className="text-muted-foreground">{he.rules.nextRun}</dt>
           <dd className="flex flex-wrap items-center gap-2">
             {status.scheduler.next_run_at ? <bdi>{formatDateTime(status.scheduler.next_run_at)}</bdi> : he.rules.nextRunUnknown}
-            {isOverdue(status.scheduler.next_run_at, status.scheduler.running) && (
+            {(status.scheduler.stale_running || isOverdue(status.scheduler.next_run_at, status.scheduler.running)) && (
               <Badge variant="warn">
                 <AlertTriangle className="size-3" aria-hidden />
                 {he.rules.schedOverdue}
               </Badge>
             )}
           </dd>
+          {failedCheck(status.scheduler) && (
+            <>
+              <dt className="text-muted-foreground">{he.rules.checkFailed}</dt>
+              <dd>
+                <Badge variant="warn">
+                  <AlertTriangle className="size-3" aria-hidden />
+                  {runErrorText(failedCheck(status.scheduler)?.code)}
+                </Badge>
+                {failedCheck(status.scheduler)?.at && (
+                  <span className="ms-2 text-muted-foreground">
+                    <bdi>{formatDateTime(failedCheck(status.scheduler)!.at!)}</bdi>
+                  </span>
+                )}
+              </dd>
+            </>
+          )}
           <dt className="text-muted-foreground">{he.rules.pendingCount}</dt>
           <dd className="tabular-nums">{status.pending_count}</dd>
           <dt className="text-muted-foreground">{he.rules.unhandled}</dt>
@@ -353,7 +402,7 @@ export function RulesScreen() {
               validate={patrolError}
               keys={[
                 { key: "patrol_interval_min", label: he.rules.patrolInterval, min: 2, max: 240 },
-                { key: "patrol_jitter_min", label: he.rules.patrolJitter, min: 0, max: Math.max(0, Number(s.patrol_interval_min ?? 10) - 1) },
+                { key: "patrol_jitter_min", label: he.rules.patrolJitter, min: 0, max: (d) => Math.max(0, (Number(d.patrol_interval_min) || 10) - 1) },
               ]}
             />
             <SettingsCard title={he.rules.sound} description={he.rules.soundHint} settings={s} onSaved={settings.setData} keys={[{ key: "sound_interval_min", label: he.rules.soundInterval, min: 1, max: 120 }]} />

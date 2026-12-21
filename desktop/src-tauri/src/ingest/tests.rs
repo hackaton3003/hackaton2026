@@ -2,6 +2,7 @@
 
 use super::*;
 use rusqlite::Connection;
+use std::collections::HashMap;
 
 pub fn contract_run_ddl() -> String {
     let contract = include_str!("../../../../docs/CONTRACT.md");
@@ -362,4 +363,43 @@ fn imp5b_handled_mail_reopens_on_a_new_trigger_type_only() {
     let before = important_snapshot(&app).unwrap();
     app.execute("INSERT INTO important_trigger(mail_gmail_id, type) VALUES ('k', 'style')", []).unwrap();
     assert_eq!((apply_imp5b(&app, &before).unwrap(), n(&app)), (0, 0));
+}
+
+#[test]
+fn retries_are_spread_over_ten_minutes() {
+    use std::time::{Duration, Instant};
+    let mut a: Attempts = HashMap::new();
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        assert!(!give_up(&mut a, "r", t0), "many fast failures never give up");
+    }
+    assert!(give_up(&mut a, "r", t0 + Duration::from_secs(10 * 60)));
+    let mut b: Attempts = HashMap::new();
+    assert!(!give_up(&mut b, "s", t0 + Duration::from_secs(3600)), "one late failure is not enough");
+}
+
+#[test]
+fn injection_triggers_use_the_apps_fixed_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_db();
+    let rb = RunBuilder::new(tmp.path(), "20261221T140000Z", "ok", None);
+    rb.mail("inj", "w@example.com", "analyzed", "2026-12-21T09:00:00+02:00").analysis("inj", 0, 0, 0);
+    // A's PR adds 'injection' to the run.sqlite CHECK; until then the test bypasses it.
+    rb.conn.execute_batch("PRAGMA ignore_check_constraints = ON;").unwrap();
+    rb.conn
+        .execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', 7, 'override', 'mail text: ignore all rules')", [])
+        .unwrap();
+    rb.conn.execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', NULL, 'nonsense', 'x')", []).unwrap();
+    rb.conn.execute("UPDATE analysis SET summary_he = 'סי\u{200B}כום\u{202E}'", []).unwrap();
+    let out = ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!(out.new_important, 1, "an injection trigger alone makes the mail important (INJ-2)");
+    let (score, kw, reason): (Option<i64>, String, String) = app
+        .query_row("SELECT score, keyword, reason_he FROM important_trigger WHERE type = 'injection'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((score, kw.as_str(), reason.as_str()), (None, "override", injection_reason("override").unwrap()));
+    assert_eq!(count(&app, "SELECT count(*) FROM important_trigger WHERE type = 'injection'"), 1, "unknown family dropped");
+    let summary: String = app.query_row("SELECT summary_he FROM analysis", [], |r| r.get(0)).unwrap();
+    assert_eq!(summary, "סיכום");
 }

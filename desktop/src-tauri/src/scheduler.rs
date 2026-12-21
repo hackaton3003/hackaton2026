@@ -16,12 +16,32 @@ use crate::paths;
 pub const DEFAULT_INTERVAL_MIN: i64 = 10;
 pub const DEFAULT_JITTER_MIN: i64 = 0;
 
+/// The VM's hard limit (`timeout 540`) plus a margin: a `running: true` older than this is
+/// stale (the host crashed mid-run), and "run now" is allowed again.
+pub const STALE_RUNNING_SECS: i64 = 540 + 60;
+/// A `requested_at` this far in the future is ignored (a bad clock must not block requests).
+pub const MAX_FUTURE_REQUEST_SECS: i64 = 5 * 60;
+
+/// SCHED-7: the host's reachability check before a run. `code` is NET_DNS, GMAIL_UNREACHABLE,
+/// OLLAMA_DOWN or MODEL_MISSING when `ok` is false.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LastCheck {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct SchedulerStatus {
     pub running: bool,
     pub last_started_at: Option<String>,
     pub next_run_at: Option<String>,
     pub request_pending: bool,
+    pub last_check: Option<LastCheck>,
+    /// When the host last decided to run but its check failed (no VM started).
+    pub last_attempt_at: Option<String>,
+    /// scheduler.json says running, but the start is older than STALE_RUNNING_SECS.
+    pub stale_running: bool,
 }
 
 /// SCHED-1/2: interval 2..=240, jitter 0..=interval-1.
@@ -58,38 +78,58 @@ pub fn patrol_from_file(dir: &Path) -> (i64, i64) {
     }
 }
 
-/// Reads scheduler.json and run-request.json. A request is pending if `requested_at` is after
-/// `last_started_at` (or no run has started yet), exactly as the host decides (§3.1 step 3).
-pub fn read_status(data: &Path) -> SchedulerStatus {
+fn code_ok(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 40 && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+/// Reads scheduler.json and run-request.json (CONTRACT §3.1). A request is pending if
+/// `requested_at` is after both `last_started_at` and `last_attempt_at` (a failed check uses
+/// the request up, SCHED-7), and not more than 5 minutes in the future.
+pub fn read_status(data: &Path, now: DateTime<FixedOffset>) -> SchedulerStatus {
     let sched = read_json(&data.join("state/scheduler.json")).unwrap_or(Value::Null);
     let req = read_json(&data.join("config/run-request.json")).unwrap_or(Value::Null);
-    let requested = time(&req, "requested_at");
+    let requested = time(&req, "requested_at").filter(|r| (*r - now).num_seconds() <= MAX_FUTURE_REQUEST_SECS);
     let started = time(&sched, "last_started_at");
+    let attempted = time(&sched, "last_attempt_at");
+    let says_running = sched.get("running").and_then(Value::as_bool).unwrap_or(false);
+    let stale = says_running && started.is_none_or(|s| (now - s).num_seconds() > STALE_RUNNING_SECS);
+    let last_check = sched.get("last_check").filter(|v| v.is_object()).map(|v| LastCheck {
+        ok: v.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        code: v.get("code").and_then(Value::as_str).filter(|c| code_ok(c)).map(str::to_string),
+        at: time_str(v, "at"),
+    });
     SchedulerStatus {
-        running: sched.get("running").and_then(Value::as_bool).unwrap_or(false),
+        running: says_running && !stale,
         last_started_at: time_str(&sched, "last_started_at"),
         next_run_at: time_str(&sched, "next_run_at"),
-        request_pending: match (requested, started) {
-            (Some(r), Some(s)) => r > s,
-            (Some(_), None) => true,
-            _ => false,
+        request_pending: match requested {
+            Some(r) => started.is_none_or(|s| r > s) && attempted.is_none_or(|a| r > a),
+            None => false,
         },
+        last_check,
+        last_attempt_at: time_str(&sched, "last_attempt_at"),
+        stale_running: stale,
     }
 }
 
+pub fn now() -> DateTime<FixedOffset> {
+    chrono::Local::now().fixed_offset()
+}
+
 /// SCHED-3/4: writes run-request.json atomically, unless a run is active or a request waits.
-pub fn request(data: &Path, now: &str) -> Result<(), String> {
-    let st = read_status(data);
+pub fn request(data: &Path, now: DateTime<FixedOffset>) -> Result<(), String> {
+    let st = read_status(data, now);
     if st.running || st.request_pending {
         return Err("busy".into());
     }
-    crate::configfiles::write_json_atomic(&data.join("config/run-request.json"), &json!({ "requested_at": now }))
+    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    crate::configfiles::write_json_atomic(&data.join("config/run-request.json"), &json!({ "requested_at": at }))
         .map_err(|e| format!("run-request.json: {e}"))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn request_run() -> Result<(), String> {
-    request(&paths::data_dir(), &crate::db::now_iso())
+    request(&paths::data_dir(), now())
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -107,10 +147,10 @@ pub fn start_watcher(app: AppHandle) {
             let mut last: Vec<Option<SystemTime>> = files.iter().map(|f| mtime(f)).collect();
             loop {
                 std::thread::sleep(Duration::from_secs(2));
-                let now: Vec<Option<SystemTime>> = files.iter().map(|f| mtime(f)).collect();
-                if now != last {
-                    last = now;
-                    let _ = app.emit("scheduler://changed", read_status(&data));
+                let cur: Vec<Option<SystemTime>> = files.iter().map(|f| mtime(f)).collect();
+                if cur != last {
+                    last = cur;
+                    let _ = app.emit("scheduler://changed", read_status(&data, now()));
                 }
             }
         })
@@ -137,30 +177,81 @@ mod tests {
         assert_eq!(patrol_from_file(d.path()), (30, 5));
     }
 
+    fn t(s: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
     #[test]
     fn request_is_flood_safe() {
         let d = tempfile::tempdir().unwrap();
         let data = d.path();
+        let now = t("2026-12-21T17:05:00+02:00");
         // No scheduler.json yet: idle, nothing pending; a request is accepted once.
-        assert_eq!(read_status(data), SchedulerStatus::default());
-        request(data, "2026-12-21T17:05:00+02:00").unwrap();
-        assert!(read_status(data).request_pending);
-        assert_eq!(request(data, "2026-12-21T17:05:01+02:00").unwrap_err(), "busy", "at most one request waits");
+        assert_eq!(read_status(data, now), SchedulerStatus::default());
+        request(data, now).unwrap();
+        assert!(read_status(data, now).request_pending);
+        assert_eq!(request(data, t("2026-12-21T17:05:01+02:00")).unwrap_err(), "busy", "at most one request waits");
 
         // The host starts the run: running, and the request is no longer pending.
         write(
             &data.join("state/scheduler.json"),
             json!({"running": true, "last_started_at": "2026-12-21T17:05:03+02:00", "next_run_at": "2026-12-21T17:15:03+02:00"}),
         );
-        let st = read_status(data);
-        assert!(st.running && !st.request_pending);
+        let st = read_status(data, t("2026-12-21T17:06:00+02:00"));
+        assert!(st.running && !st.request_pending && !st.stale_running);
         assert_eq!(st.next_run_at.as_deref(), Some("2026-12-21T17:15:03+02:00"));
-        assert_eq!(request(data, "2026-12-21T17:06:00+02:00").unwrap_err(), "busy", "no request while a run is active");
+        assert_eq!(request(data, t("2026-12-21T17:06:00+02:00")).unwrap_err(), "busy", "no request while a run is active");
 
         // Idle again: a new request is accepted. Offsets are compared as instants.
         write(&data.join("state/scheduler.json"), json!({"running": false, "last_started_at": "2026-12-21T17:05:03+02:00"}));
-        request(data, "2026-12-21T15:06:00Z").unwrap();
-        assert!(read_status(data).request_pending);
+        request(data, t("2026-12-21T15:06:00Z")).unwrap();
+        assert!(read_status(data, t("2026-12-21T15:06:01Z")).request_pending);
         assert_eq!(std::fs::read_dir(data.join("config")).unwrap().count(), 1, "no temp file left");
+    }
+
+    #[test]
+    fn failed_check_uses_the_request_up() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path();
+        request(data, t("2026-12-21T17:05:00+02:00")).unwrap();
+        // SCHED-7: the host's check failed, no VM started; it wrote last_attempt_at and last_check.
+        write(
+            &data.join("state/scheduler.json"),
+            json!({"running": false, "last_started_at": "2026-12-21T16:50:00+02:00",
+                   "last_attempt_at": "2026-12-21T17:05:04+02:00", "next_run_at": "2026-12-21T17:15:04+02:00",
+                   "last_check": {"ok": false, "code": "GMAIL_UNREACHABLE", "at": "2026-12-21T17:05:04+02:00"}}),
+        );
+        let now = t("2026-12-21T17:05:10+02:00");
+        let st = read_status(data, now);
+        assert!(!st.request_pending, "the request is used up");
+        assert!(!st.running);
+        let lc = st.last_check.unwrap();
+        assert_eq!((lc.ok, lc.code.as_deref()), (false, Some("GMAIL_UNREACHABLE")));
+        assert_eq!(st.last_attempt_at.as_deref(), Some("2026-12-21T17:05:04+02:00"));
+        // "Run now" works again at once.
+        request(data, now).unwrap();
+        assert!(read_status(data, now).request_pending);
+    }
+
+    #[test]
+    fn stale_running_and_future_requests() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path();
+        write(&data.join("state/scheduler.json"), json!({"running": true, "last_started_at": "2026-12-21T17:00:00+02:00"}));
+        let st = read_status(data, t("2026-12-21T17:09:59+02:00"));
+        assert!(st.running && !st.stale_running, "599 s: still running");
+        let late = t("2026-12-21T17:10:01+02:00");
+        let st = read_status(data, late);
+        assert!(!st.running && st.stale_running, "over 540 s + margin: stale");
+        request(data, late).unwrap();
+
+        // A requested_at more than 5 minutes ahead is ignored, so it can't block "run now".
+        write(&data.join("config/run-request.json"), json!({"requested_at": "2026-12-21T18:00:00+02:00"}));
+        assert!(!read_status(data, late).request_pending);
+        request(data, late).unwrap();
+        // A bad code is not passed on.
+        write(&data.join("state/scheduler.json"), json!({"running": false, "last_check": {"ok": false, "code": "<b>x", "at": "x"}}));
+        let lc = read_status(data, late).last_check.unwrap();
+        assert_eq!((lc.ok, lc.code, lc.at), (false, None, None));
     }
 }

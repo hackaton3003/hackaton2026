@@ -35,6 +35,7 @@ export const he = {
     urgency: (s: number | null) => `דחיפות ${s ?? "?"}/10`,
     keyword: (k: string | null) => `מילת מפתח: ${k ?? ""}`,
     distress: (s: number | null) => `מצוקה ${s ?? "?"}/10`,
+    injection: "ניסיון הטעיה",
     handled: "טופל",
     unhandled: "ממתין לטיפול",
     burned: "נצרב",
@@ -183,6 +184,7 @@ export const he = {
     schedRunningNoTime: "ריצה פעילה",
     schedIdle: "ממתין לריצה הבאה",
     schedOverdue: "הסיור באיחור – בדקו את שירות המערכת",
+    checkFailed: "בדיקת זמינות נכשלה",
     schedRequest: "בקשת הרצה",
     schedRequestWaiting: "ממתינה",
     schedRequestNone: "אין",
@@ -192,7 +194,11 @@ export const he = {
   runError: {
     title: "הריצה האחרונה נכשלה",
     GMAIL_REAUTH: "יש לאשר מחדש את הגישה ל-Gmail (פג תוקף ההרשאה).",
-    OLLAMA_DOWN: "מודל הניתוח לא זמין.",
+    // SCHED-7/8 codes: the CONTRACT §3.1 texts.
+    NET_DNS: "אין DNS",
+    GMAIL_UNREACHABLE: "Gmail לא זמין",
+    OLLAMA_DOWN: "שרת המודל לא זמין",
+    MODEL_MISSING: "המודל לא מותקן",
     TIMEOUT: "הריצה חרגה מזמן המקסימום.",
     INVALID_RUN: "תיקיית הריצה לא תקינה ולא נקלטה.",
     SKIPPED_MAILS: "חלק מהמיילים בריצה לא תקינים ולא נקלטו (הפרטים ביומן הריצה).",
