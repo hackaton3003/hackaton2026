@@ -246,8 +246,62 @@ def test_crlf_equals_lf():
 
 
 def test_crlf_equals_lf_huge():
-    big = (MAYA + "\n") * 300
-    assert style(big.replace("\n", "\r\n"))["char_len"] == style(big)["char_len"]
+    for big in ((MAYA + "\n") * 300, "ok.\n" * 1700 + "Best regards,\nMaya Cohen", "ok.\n" * 2100 + "Thanks!"):
+        assert style(big.replace("\n", "\r\n")) == style(big)
+
+
+def test_dash_signature_only_without_space():
+    assert style("Shopping list:\n- Milk")["has_signoff"] == 0.0
+    assert style("We moved it from 10 - noon")["has_signoff"] == 0.0
+    assert style("Shopping list:\n-Milk\n-Eggs")["has_signoff"] == 0.0
+    assert style(DAN)["has_signoff"] == 1.0
+    assert style("on my way.\n-d")["has_signoff"] == 1.0
+    assert style("done ~Dan")["has_signoff"] == 1.0
+
+
+def test_formal_signature_blocks():
+    assert style("done.\nBest regards,\nDr. Maya Cohen")["has_signoff"] == 1.0
+    block = "done.\nBest regards,\nMaya Cohen\nOperations Manager\nAcme Ltd.\nmaya@acme.example\n+972-50-123-4567"
+    assert style(block)["has_signoff"] == 1.0
+    assert style("הדוח מוכן.\nבברכה,\nד\"ר נועה לוי\nמנהלת תפעול\nטל: 050-1234567")["has_signoff"] == 1.0
+    out = style("the report is ready now.\nBest regards,\nDr. Maya Cohen\nmaya@acme.example")
+    assert out["avg_sentence_len"] == 5.0
+
+
+def test_weak_closing_does_not_swallow_short_messages():
+    out = style("תודה\nאני לא בטוח\nתתקשר אליי\nדחוף")
+    assert out["has_signoff"] == 0.0 and out["avg_sentence_len"] > 0
+    assert style("ok.\nThanks\nhere is the list\nmore\nstuff")["has_signoff"] == 0.0
+    assert style("done.\nthanks\nDan\n050-1234567")["has_signoff"] == 1.0  # weak + 2 sig lines
+    assert style("Thanks!")["has_signoff"] == 0.0  # a closing needs a body before it
+
+
+def test_phone_lines_need_label_or_nine_digits():
+    assert style("done.\nBest regards,\nMaya\nTotal: 1500.00")["has_signoff"] == 0.0
+    assert style("done.\nBest regards,\nMaya\n10.30 - 12.00")["has_signoff"] == 0.0
+    assert style("done.\nBest regards,\nMaya\ntel: 03-555")["has_signoff"] == 1.0
+    assert style("done.\nBest regards,\nMaya\n+972 50 123 4567")["has_signoff"] == 1.0
+
+
+def test_dash_name_with_one_space():
+    assert style("on my way\n- Dan")["has_signoff"] == 1.0
+    assert style("on my way\n- Maya Cohen")["has_signoff"] == 1.0
+    assert style("on my way\n- Dan")["avg_sentence_len"] == 3.0
+    assert style("Shopping list:\n- Milk")["has_signoff"] == 0.0
+    assert style("to buy\n- milk\n- eggs")["has_signoff"] == 0.0
+    assert style("We moved it from 10 - noon")["has_signoff"] == 0.0
+
+
+def test_abbreviations_are_an_explicit_list():
+    assert style("ok.\nThanks, got it.")["has_signoff"] == 0.0
+    assert style("done.\nRegards,\nAbc. Def")["has_signoff"] == 0.0
+
+
+def test_bidi_controls_ignored():
+    rle = "\u202b" + NOA.replace("\n", "\n\u202b") + "\u202c"
+    out = style(rle)
+    assert out["has_greeting"] == 1.0 and out["has_signoff"] == 1.0
+    assert style("\u2067שלום רב,\u2069\nטקסט.\n\u2067בברכה, נועה\u2069")["has_signoff"] == 1.0
 
 
 def test_signoff_in_last_lines_only():
