@@ -258,3 +258,33 @@ fn flagged_earlier_mail_still_counts_toward_min_baseline() {
     flag_new(&c, &["odd2".into()]).unwrap();
     assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 2);
 }
+
+/// Gate 1 (IMP-1b): through B's real ingest, a style flag makes the mail important and
+/// counts in `new_important`, which is what starts B's banner, sound and push.
+#[test]
+fn style_flag_through_b_ingest_counts_as_new_important() {
+    use crate::ingest::tests::RunBuilder;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = crate::ingest::tests::app_db();
+
+    let rb = RunBuilder::new(tmp.path(), "20261221T080000Z", "ok", None);
+    for i in 0..6 {
+        let id = format!("s{i}");
+        rb.mail(&id, "noa@example.com", "analyzed", &at(i)).analysis(&id, 0, 1, 1);
+        rb.conn.execute("UPDATE mail SET style_features = ?1 WHERE gmail_id = ?2", rusqlite::params![calm(i), id]).unwrap();
+    }
+    let out = crate::ingest::ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!(out.new_important, 0, "calm seeds raise nothing");
+
+    let rb = RunBuilder::new(tmp.path(), "20261221T090000Z", "ok", None);
+    rb.mail("odd", "noa@example.com", "analyzed", &at(10)).analysis("odd", 0, 1, 2);
+    rb.conn.execute("UPDATE mail SET style_features = ?1 WHERE gmail_id = 'odd'", [odd()]).unwrap();
+    let out = crate::ingest::ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
+    assert_eq!(out.new_important, 1, "the style flag alone makes it important");
+    assert_eq!(count(&app, "SELECT COUNT(*) FROM important_trigger WHERE mail_gmail_id='odd' AND type='style'"), 1);
+    let imp = crate::mail::query_important(&app).unwrap();
+    let row = imp.iter().find(|r| r.gmail_id == "odd").expect("in the Important view");
+    let t = row.triggers.iter().find(|t| t.r#type == "style").expect("style trigger on the row");
+    assert!(t.signals_json.as_deref().is_some_and(|s| s.contains("has_greeting")));
+    assert!(person_style(&app, "noa@example.com").unwrap().has_baseline);
+}
