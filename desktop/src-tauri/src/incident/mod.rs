@@ -1,7 +1,8 @@
 //! Incident correlation (track C, PRD §12.3, INC-1..3).
 //!
 //! Mails with threat >= `inc_threat_min` from at least `inc_min_people` different people that belong to
-//! the same area (AREA-2: its `area_hit` rows; AREA-2b: else the sender's profile area) within
+//! the same area (AREA-2: its `area_hit` rows; AREA-2b: else `mail.profile_area_id`, the sender's area when the
+//! mail was first ingested, so moving a person never changes a past incident) within
 //! `inc_window_h` hours form one incident. Plain code over app.sqlite, no model call (INC-3).
 //!
 //! Time base (INC-1, PO 2026-12-21): the same as AREA-3, `area::received_at` (Gmail receive time with its
@@ -106,8 +107,8 @@ pub fn cluster(mut c: Vec<Candidate>, window: Duration, min_people: usize) -> Ve
     out
 }
 
-/// Mails with enough threat, once per area they belong to: AREA-2 (area_hit), else AREA-2b (the sender's
-/// profile area). Only areas that exist (and, with `only`, only those); mails with no usable receive time
+/// Mails with enough threat, once per area they belong to: AREA-2 (area_hit), else AREA-2b
+/// (`mail.profile_area_id`, the sender's area at arrival). Only areas that exist (and, with `only`, only those); mails with no usable receive time
 /// are left out and logged.
 fn candidates(
     conn: &Connection,
@@ -125,10 +126,9 @@ fn candidates(
                 WHERE an.threat >= ?1
                UNION ALL
                SELECT m.gmail_id, m.person_email, m.original_sent_at, m.internal_date, m.ingested_at,
-                      an.threat, p.current_area_id
+                      an.threat, m.profile_area_id
                  FROM mail m JOIN analysis an ON an.mail_gmail_id = m.gmail_id
-                 JOIN person p ON p.email = m.person_email
-                WHERE an.threat >= ?1 AND p.current_area_id IS NOT NULL
+                WHERE an.threat >= ?1 AND m.profile_area_id IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM area_hit h WHERE h.mail_gmail_id = m.gmail_id)
              ) WHERE area_id IN (SELECT id FROM area)",
         )
@@ -264,8 +264,7 @@ pub fn recompute_touched(conn: &Connection, now: DateTime<Local>) -> Result<(), 
             "SELECT DISTINCT area_id FROM (
                SELECT h.area_id, m.ingested_at FROM mail m JOIN area_hit h ON h.mail_gmail_id = m.gmail_id
                UNION ALL
-               SELECT p.current_area_id, m.ingested_at FROM mail m JOIN person p ON p.email = m.person_email
-                WHERE p.current_area_id IS NOT NULL
+               SELECT m.profile_area_id, m.ingested_at FROM mail m WHERE m.profile_area_id IS NOT NULL
              ) WHERE area_id IS NOT NULL AND ingested_at >= ?1",
         )
         .map_err(|e| e.to_string())?;
@@ -487,9 +486,9 @@ mod tests {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO mail(gmail_id, run_id, person_email, attribution_method, original_sent_at, date_source, week_start, subject, raw_path, headers_text, body_text, analysis_state, ingested_at)
-             VALUES (?1,'r',?2,'direct',?3,'header','2026-12-20','s','p','','','analyzed','t')",
-            params![id, person, sent],
+            "INSERT INTO mail(gmail_id, run_id, person_email, attribution_method, original_sent_at, date_source, week_start, subject, raw_path, headers_text, body_text, analysis_state, ingested_at, profile_area_id)
+             VALUES (?1,'r',?2,'direct',?3,'header','2026-12-20','s','p','','','analyzed','t',?4)",
+            params![id, person, sent, area_profile],
         )
         .unwrap();
         c.execute(
@@ -522,6 +521,29 @@ mod tests {
         assert_eq!(inc[0].mails[0].summary_he.as_deref(), Some("סיכום"));
         assert_eq!(inc[0].started_at, "2026-12-20T10:00:00+02:00");
         assert_eq!(inc[0].ended_at, "2026-12-20T10:07:00+02:00");
+    }
+
+    #[test]
+    fn moving_a_person_does_not_change_a_past_incident() {
+        // AREA-2b at arrival: the area is the one stored on the mail, not the sender's current one
+        let c = db();
+        mail(&c, "m1", "p1@x", Some("a1"), "2026-12-20T10:00:00+02:00", 8, None);
+        mail(&c, "m2", "p2@x", Some("a1"), "2026-12-20T10:07:00+02:00", 8, None);
+        recompute(&c).unwrap();
+        let before = load_incidents(&c).unwrap();
+        assert_eq!((before.len(), before[0].area_id.as_str()), (1, "a1"));
+        c.execute("UPDATE person SET current_area_id='a2'", []).unwrap(); // both move to a2
+        recompute(&c).unwrap();
+        assert_eq!(load_incidents(&c).unwrap(), before, "the old incident stays in a1");
+        // a mail that arrives after the move belongs to a2, alone: no new incident
+        mail(&c, "m3", "p3@x", Some("a2"), "2026-12-20T10:10:00+02:00", 8, None);
+        recompute(&c).unwrap();
+        assert_eq!(counts(&c), (1, 2));
+        // a person with a profile area but a mail stored with none (arrived before any area): not counted
+        c.execute("UPDATE mail SET profile_area_id=NULL WHERE gmail_id='m3'", []).unwrap();
+        c.execute("UPDATE person SET current_area_id='a1' WHERE email='p3@x'", []).unwrap();
+        recompute(&c).unwrap();
+        assert_eq!(counts(&c), (1, 2));
     }
 
     #[test]
