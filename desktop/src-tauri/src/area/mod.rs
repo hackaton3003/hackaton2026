@@ -331,9 +331,6 @@ pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> 
         // The mails that named it now fall back to their sender's area (AREA-2b), and
         // incidents can't be grouped on an area that is gone (incident.area_id is a FK).
         tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [id]).map_err(db)?;
-        // mail.profile_area_id is a FK with no ON DELETE (Migration 003): those mails no
-        // longer have an area.
-        tx.execute("UPDATE mail SET profile_area_id = NULL WHERE profile_area_id = ?1", [id]).map_err(db)?;
         // mail.profile_area_id (Migration 003) is a FK too: the area at arrival of a removed
         // area is cleared like its hits, else the DELETE below fails with a FOREIGN KEY error.
         tx.execute("UPDATE mail SET profile_area_id = NULL WHERE profile_area_id = ?1", [id]).map_err(db)?;
