@@ -52,6 +52,24 @@ def test_normalize_strips_invisible_format_chars():
     assert normalize("evac\u00aduate\u2066") == "evacuate"
 
 
+@pytest.mark.parametrize(
+    "hidden",
+    ["\u034f", "\ufe0f", "\u17b4", "\u115f", "\u3164", "\uffa0", "\u180b", "\U000e0001", "\u20dd"],
+)
+def test_default_ignorable_and_enclosing_marks_cannot_split_a_keyword(hidden):
+    assert match_keywords(f"please evac{hidden}uate now", ["evacuate"]) == ["evacuate"]
+    assert match_keywords(f"זה דח{hidden}וף", ["דחוף"]) == ["דחוף"]
+
+
+@pytest.mark.parametrize("mark", ["\u08f0", "\u0898", "\ufe76", "\ufe70", "\ufe7f"])
+def test_arabic_extended_and_presentation_marks_ignored(mark):
+    assert match_keywords(f"هذا عا{mark}جل", ["عاجل"]) == ["عاجل"]
+
+
+def test_normalize_keeps_composed_latin_accents():
+    assert normalize("cafe\u0301") == normalize("café") == "café"
+
+
 def test_normalize_collapses_whitespace():
     assert normalize("North \t\n  Site") == "north site"
 
@@ -160,9 +178,11 @@ def test_load_keywords_reads_contract_shape(tmp_path):
     assert load_keywords(tmp_path) == ["דחוף", "عاجل", "evacuate"]
 
 
-def test_load_keywords_drops_non_strings(tmp_path):
-    (tmp_path / "keywords.json").write_text(json.dumps({"keywords": ["ok", 3, None, ["x"]]}), encoding="utf-8")
-    assert load_keywords(tmp_path) == ["ok"]
+@pytest.mark.parametrize("bad", [3, None, ["x"], {"text": "x"}])
+def test_load_keywords_non_string_entry_raises(tmp_path, bad):
+    (tmp_path / "keywords.json").write_text(json.dumps({"keywords": ["ok", bad]}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_keywords(tmp_path)
 
 
 def test_load_areas_reads_contract_shape_and_skips_bad_entries(tmp_path):
