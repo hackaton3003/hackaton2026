@@ -44,9 +44,11 @@ Attachment sources: src must be exactly $DATA/runs/<run_id>/attachments/<gmail_i
 it belongs to (CONTRACT §2), a regular file, with no symlink below runs/ and no control character. Its
 size and sha256 must match the plan, i.e. what the VM recorded in run.sqlite.
 Disc text: a header or body line that is exactly ========== or starts with "mail FROM:" gets one
-leading space (BRN-10), so mail content can't fake a block. Lookalikes count too: invisible format
-characters (Unicode Cf) and leading or trailing whitespace are ignored for the check, and "mail FROM :"
-with spaces before the colon matches. The line itself is otherwise unchanged.
+leading space (BRN-10), so mail content can't fake a block. Lookalikes count too (PRD BRN-10): every
+Default_Ignorable_Code_Point and U+2800 are ignored, and so is leading or trailing Unicode whitespace;
+"mail" and "FROM" may be separated by any whitespace, FROM may be followed by whitespace, the colon may
+be ":" or the fullwidth "：". U+2028, U+2029 and U+0085 are line breaks (written as CRLF), and each line
+is checked on its own. The line itself is otherwise unchanged.
 Exit status: 0 = staged; 2 = the plan is invalid (message on stderr).
 """
 import hashlib
@@ -66,10 +68,27 @@ DEVICE_RE = re.compile(r"/dev/sr[0-9]{1,2}")              # optical drives only:
 PLAN_ID_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}")  # the app's <UTC time>-<n>
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 EXT_RE = re.compile(r"[a-z0-9]{1,10}")                     # §8.1: the original extension, lower-cased
-# BRN-11: extensions Windows acts on when a folder is browsed or a file clicked. Same list as plan.rs.
-WINDOWS_ACTIVE = frozenset({"url", "lnk", "scf", "exe", "hta", "js", "vbs", "bat", "cmd", "ps1", "scr", "pif",
-                            "com", "msi", "jar", "wsf", "reg", "cpl", "library-ms", "search-ms"})
-BLOCK_START_RE = re.compile(r"mail FROM *:")             # BRN-10: "mail FROM :" counts too
+# BRN-11: extensions Windows acts on when a folder is browsed or a file clicked. The PRD's list, the same
+# as plan.rs's (a test compares the two).
+WINDOWS_ACTIVE = frozenset({
+    "url", "lnk", "scf", "exe", "hta", "js", "vbs", "bat", "cmd", "ps1", "scr", "pif", "com", "msi", "jar",
+    "wsf", "reg", "cpl", "library-ms", "search-ms", "website", "theme", "themepack", "vbe", "jse", "wsh",
+    "msc", "chm", "diagcab", "inf", "xll",
+})
+# BRN-10: what is ignored when a line is checked. Unicode's Default_Ignorable_Code_Point (the ranges of
+# DerivedCoreProperties.txt, which unicodedata does not expose) plus U+2800 (Braille blank).
+DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+    (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+    (0x2800, 0x2800),
+)
+IGNORABLE_RE = re.compile("[" + "".join(f"\\U{a:08x}-\\U{b:08x}" for a, b in DEFAULT_IGNORABLE) + "]")
+# Unicode White_Space (not Python's \s, which also takes \x1c-\x1f)
+WS = "[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"
+EDGE_WS_RE = re.compile(f"^{WS}+|{WS}+$")
+BLOCK_START_RE = re.compile(f"mail{WS}+FROM{WS}*[:\uff1a]")   # BRN-10: "mail FROM:", "mail  FROM :", "mail FROM："
+LINE_BREAK_RE = re.compile("\r\n|\r|\n|\u2028|\u2029|\u0085")
 TYPES = ("Image", "Video", "PDF", "File")
 COUNT_WORDS = {"Image": "pictures", "Video": "videos", "PDF": "PDFs", "File": "other files"}
 FORBIDDEN = set('/\\:*?"<>|;')         # Windows-forbidden, plus ';' which Joliet forbids
@@ -99,14 +118,14 @@ def text_name(person_name: str) -> str:
 
 
 def crlf(s: str) -> list[str]:
-    """Split on any line ending (lone \\n, lone \\r, \\r\\n) so the file has CRLF only."""
-    return s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    """Split on any line ending (lone \\n, lone \\r, \\r\\n, U+2028, U+2029, U+0085) so the file has CRLF only."""
+    return LINE_BREAK_RE.split(s)
 
 
 def fakes_a_block(line: str) -> bool:
-    """BRN-10: would this line pass for a block boundary? Invisible format characters (Cf) and leading or
-    trailing whitespace don't count, and "mail FROM :" matches like "mail FROM:"."""
-    key = "".join(c for c in line if unicodedata.category(c) != "Cf").strip()
+    """BRN-10: would this line pass for a block boundary? Default-ignorable characters and U+2800 don't
+    count, nor does whitespace at either end; see BLOCK_START_RE for the "mail FROM:" forms."""
+    key = EDGE_WS_RE.sub("", IGNORABLE_RE.sub("", line))
     return key == SEPARATOR or BLOCK_START_RE.match(key) is not None
 
 
