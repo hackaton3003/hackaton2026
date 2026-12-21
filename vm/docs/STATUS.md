@@ -31,13 +31,15 @@ fixed in 9f87388 (D75–D79); the security re-check of 9f87388 (2 M, 5 L) fixed 
 (fcntl signal to the parent, INJ missing a field's tail) are closed.
 
 ## Checks (system `/usr/bin/python3`, from `vm/`)
-- `tests/unit`: 569 passed, 3 skipped, ~5.8 s (D115; it had crept to 9.2 s). ruff clean. IN-2 grep clean.
+- `tests/unit`: 570 passed, 3 skipped, ~5.8 s (D115; it had crept to 9.2 s). ruff clean. IN-2 grep clean.
 - `fixtures/demo` regenerated (92 mails, identical files). `test_gate1_all_fixtures`: every `inject-*` mail (12) gets
   an `injection` trigger and no other mail does (INJ-3).
 - `host/tests` (flow2 worktree, from the repo root): 126 passed, ~11 s; ruff + `bash -n` clean.
 
 ## Open
 - Host side is PR #25 (`track-a-host-run`); its status is `vm/docs/STATUS-flow2.md` on that branch (D114 last).
+- Final `mail-security-reviewer` (D116): clean at MEDIUM+ on vm/ and host/. LOW 2 (token owner/mode check before
+  the mount) waits for `host/gmail-auth.py`. Track C: ingest must refuse symlinks under `runs/`.
 - Sandbox is a deny list (D77); an allow list needs each parser's syscalls measured on the demo PC.
 - Sniff: one 5 s worker run per mail; a libmagic-slow
   attachment makes its siblings use the signature table.
