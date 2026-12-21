@@ -207,6 +207,8 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
   const mine = burn.email === email && burn.week_start === week.week_start;
   const confirming = mine && burn.status === "confirm";
   const starting = mine && burn.status === "starting";
+  const [includeBurned, setIncludeBurned] = useState(false);
+  const canInclude = week.already_burned > 0 && week.unburned_count > 0;
   const bad = label === "" ? null : badLabelChar(label);
   const valid = LABEL_RE.test(label);
 
@@ -225,7 +227,7 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
       onSubmit={(e) => {
         e.preventDefault();
         // PER-3, BRN-3: the disabled button is not the only guard (start_burn checks again in Rust).
-        if (valid && named && !busyElsewhere && !week.plan_error) void burnStore.start(email, week.week_start, label, false);
+        if (valid && named && !busyElsewhere && !week.plan_error) void burnStore.start(email, week.week_start, label, canInclude && includeBurned);
       }}
     >
       <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
@@ -272,6 +274,21 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
           {burnHe.labelHint} <bdi className="font-mono">{burnHe.labelExample}</bdi>
         </p>
       </div>
+      {canInclude && (
+        <div className="flex flex-col gap-0.5">
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="size-4 accent-[var(--color-primary)]"
+              checked={includeBurned}
+              disabled={starting || confirming}
+              onChange={(e) => setIncludeBurned(e.target.checked)}
+            />
+            {burnHe.includeBurned(week.already_burned)}
+          </label>
+          <span className="ps-6 text-xs text-muted-foreground">{burnHe.includeBurnedHint}</span>
+        </div>
+      )}
       <p className="text-sm text-muted-foreground">{burnHe.insertBlank}</p>
 
       {confirming ? (

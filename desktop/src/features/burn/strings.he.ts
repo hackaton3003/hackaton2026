@@ -21,6 +21,8 @@ export const burnHe = {
   reburn: "צריבה מחדש של השבוע",
   starting: "מתחיל…",
   reburnQuestion: (n: number) => `חלק מהמיילים האלה כבר נצרבו (${n}). להמשיך?`,
+  includeBurned: (n: number) => `לצרוב גם את ${n} המיילים שכבר נצרבו`,
+  includeBurnedHint: "בלי זה נצרבים רק המיילים שעוד לא נצרבו.",
   reburnHint: "הצריבה מחדש יוצרת דיסק נוסף עם אותם מיילים.",
   reburnYes: "כן, לצרוב שוב",
   phases: { staging: "הכנת הקבצים", iso: "יצירת תמונת דיסק", burn: "צריבה", verify: "אימות בקריאה חוזרת" },
@@ -68,6 +70,9 @@ export const burnHe = {
     bad_label: "תווית לא תקינה",
     unknown_person: "האדם לא נמצא",
     unknown_week: "השבוע לא נמצא",
+    bad_week: "השבוע לא תקין",
+    record_failed: "הדיסק נצרב, אבל שמירת התוצאה נכשלה",
+    cancel_failed: "לא ניתן היה לבטל את הצריבה",
   } as Record<string, string>,
   notImplemented: "הצריבה עוד לא זמינה בגרסה הזו",
   history: {

@@ -4,15 +4,36 @@
 //! - `plan`: the disc planner, pure (§5.3)
 //! - `store`: what is burned and what to burn, from app.sqlite (§5.1, §5.2)
 //!
-//! `start_burn`, `cancel_burn` and `list_discs` are still B's stubs (§5.4–§5.6).
+//! - `run`: one burn at a time: plan, start `host/burn.sh`, relay progress, record the disc (§5.4, §5.5)
+//!
+//! `host/burn.sh` and its helpers ship with the app (`bundle.resources` in tauri.conf.json), so the
+//! installed app and the repo checkout use the same scripts.
 
 pub mod plan;
+pub mod run;
 pub mod store;
 
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::AppState;
+
+static BURNER: LazyLock<run::Burner> = LazyLock::new(run::Burner::new);
+
+/// `host/burn.sh` as shipped with the app (resource dir), or, running from a build tree, the repo's own.
+fn burn_script(app: &AppHandle) -> Result<PathBuf, String> {
+    let bundled = app.path().resource_dir().ok().map(|d| d.join("host/burn.sh"));
+    let in_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../host/burn.sh");
+    [bundled, Some(in_repo)]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or_else(|| "missing_tool: host/burn.sh is not part of this install".to_string())
+}
 
 /// One week of one person's mail (spec §5.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,19 +90,30 @@ pub async fn start_burn(
     label: String,
     confirm_reburn: bool,
 ) -> Result<BurnStarted, String> {
-    let _ = (app, state, email, week_start, label, confirm_reburn);
-    Err("not implemented".into())
+    let env = run::Env {
+        db: Arc::clone(&state.db),
+        script: burn_script(&app)?,
+        data: crate::paths::data_dir(),
+        emit: {
+            let app = app.clone();
+            Arc::new(move |e| match e {
+                run::Event::Progress(p) => drop(app.emit("burn://progress", p)),
+                run::Event::Done(d) => drop(app.emit("burn://done", d)),
+            })
+        },
+    };
+    BURNER.start(&env, &email, &week_start, &label, confirm_reburn)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn cancel_burn() -> Result<(), String> {
-    Err("not implemented".into())
+    BURNER.cancel()
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_discs(state: State<'_, AppState>, email: String) -> Result<Vec<DiscRow>, String> {
-    let _ = (state, email);
-    Err("not implemented".into())
+    let conn = state.conn()?;
+    store::list_discs(&conn, &email)
 }
 
 #[cfg(test)]
