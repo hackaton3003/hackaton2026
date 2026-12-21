@@ -232,7 +232,7 @@ def analyze(
                 )
                 resp.raise_for_status()
                 content = resp.json()["message"]["content"]
-            except httpx.TimeoutException as e:
+            except (httpx.ReadTimeout, httpx.WriteTimeout) as e:
                 if cut:  # cut short by the run deadline: the mail stays pending, not failed (IN-7)
                     raise BudgetExhausted from e
                 systemic = e if _systemic(e) else None

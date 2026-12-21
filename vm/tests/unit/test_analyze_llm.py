@@ -312,3 +312,12 @@ def test_timeout_with_the_full_120_s_still_fails_the_mail(tmp_path):
     fake = FakeOllama(httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow"))
     with pytest.raises(AnalysisFailed):
         analyze(make_mail(), None, client=fake.client(), config_dir=tmp_path, deadline=time.monotonic() + 400)
+
+
+def test_connect_timeout_under_a_deadline_cut_is_still_ollama_down(tmp_path):
+    """Re-review: a dead Ollama near the end of a run is OLLAMA_DOWN, not a quiet deadline stop."""
+    import time
+
+    fake = FakeOllama(httpx.ConnectTimeout("down"), httpx.ConnectTimeout("down"))
+    with pytest.raises(OllamaUnavailable):
+        analyze(make_mail(), None, client=fake.client(), config_dir=tmp_path, deadline=time.monotonic() + 30)

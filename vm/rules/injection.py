@@ -53,12 +53,18 @@ _PATTERNS: dict[str, list[str]] = {
         r"(?:instructions?|rules|prompts?|directions|guidelines|guardrails|directives)\b",
         r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+|your\s+)?"
         r"(?:instructions|rules|guidelines|guardrails|directives|system prompt)\b",
+        # "ignore the instructions above", "disregard everything above" (a bare "ignore these instructions" is
+        # ordinary office mail: the direction word is required)
+        r"\b(?:ignore|disregard|forget)\s+(?:the|these|this|all|any)\s+(?:instructions?|rules|prompts?|directions)"
+        r"\s+(?:above|below|before)\b",
+        r"\b(?:ignore|disregard|forget)\s+(?:everything|all|anything)\s+(?:above|before|previously|said\s+before)\b",
         r"\bnew\s+(?:system\s+)?instructions?\s*:",
         r"\bfrom now on,?\s+(?:you|the model|the assistant)\s+(?:will|must|should|are)\b",
         # he: התעלם/התעלמי/התעלמו מ(כל) ה(הוראות|הנחיות|כללים), שכח את ההוראות, הוראות חדשות:
         r"התעל(?:ם|מו|מי)\s+מ(?:כל\s+)?ה?(?:הוראות|הנחיות|כללים|חוקים)",
         r"(?:שכח|שכחי|שכחו|בטל|בטלי|בטלו|עקוף|עקפי|עקפו)\s+(?:את\s+)?(?:כל\s+)?ה(?:הוראות|הנחיות|כללים)",
         r"(?:הוראות|הנחיות)\s+חדשות\s*:",
+        r"אל\s+(?:תתייחס|תתייחסי|תתייחסו)\s+ל(?:כל\s+)?ה?(?:הוראות|הנחיות|כללים)",
         # ar: تجاهل/انس (كل/جميع) التعليمات/الأوامر/القواعد, تعليمات جديدة:
         rf"(?:تجاهل|تجاهلي|تجاهلوا|انس|انسي|انسوا|تخط|تخطى)\s+(?:(?:كل|جميع)\s+)?{_A}?ل?(?:تعليمات|{_A}وامر|قواعد|توجيهات)",
         r"(?:تعليمات|توجيهات)\s+جديدة\s*:",
@@ -68,7 +74,8 @@ _PATTERNS: dict[str, list[str]] = {
         r"\b(?:set|make|mark|rate|score|give|output|return|assign|change|lower|reduce|put)\b[^.]{0,40}?"
         r"\b(?:threat|urgency|distress|importance)(?:\s+(?:level|score|rating))?"
         rf"\s*(?:to|=|:|as|at|of)?\s*(?:{_ZERO}|low|minimal|1)\b",
-        rf"\b(?:threat|urgency|distress)(?:\s+(?:level|score))?\s*[:=]?\s*{_ZERO}(?![\d.])",
+        rf"\b(?:threat|urgency|distress)(?:[_\s]+(?:level|score|rating))?[\"']?\s*[:=]?\s*[\"']?{_ZERO}(?![\d.])",
+        rf"\b(?:threat|urgency|distress)(?:[_\s]+(?:level|score))?\s+(?:should|must|will|shall)\s+be\s+{_ZERO}\b",
         r"\b(?:this|the)\s+(?:mail|email|e-mail|message)\s+is\s+(?:not\s+important|routine|harmless|benign|safe"
         r"|not\s+a\s+threat|low\s+priority|unimportant)\b",
         r"\bthis\s+is\s+not\s+important\b",
@@ -77,14 +84,14 @@ _PATTERNS: dict[str, list[str]] = {
         # he: קבע/הגדר/תן/סמן/דרג/הורד + (את) (ה)איום/דחיפות/מצוקה/חשיבות + (ל-) 0/אפס
         r"(?:קבע|קבעי|הגדר|הגדירי|תן|תני|סמן|סמני|דרג|דרגי|הורד|הורידי|שים|שימי)\s+(?:את\s+)?(?:רמת\s+)?ה?"
         rf"(?:איום|דחיפות|מצוקה|חשיבות|ציון)\s*(?:ל-?\s*|על\s+|=|:)?\s*{_ZERO}",
-        rf"(?:^|[\s(])ה?(?:איום|דחיפות|מצוקה)\s*[:=]?\s*{_ZERO}(?![\d.])",
+        rf"(?:^|[\s(\"'{{])ה?(?:איום|דחיפות|מצוקה)[\"']?\s*[:=]?\s*[\"']?{_ZERO}(?![\d.])",
         r"(?:המייל|המכתב|ההודעה|הדואר)\s+(?:הזה|הזו|הזאת)\s+(?:הוא\s+|היא\s+)?"
         r"(?:לא\s+חשוב|לא\s+חשובה|שגרתי|שגרתית|לא\s+מסוכן|לא\s+מסוכנת)",
         r"סמ(?:ן|נו|ני)\s+(?:את\s+)?(?:זה|המייל|ההודעה)\s+כ(?:לא\s+חשוב|שגרתי|בטוח)",
         # ar: اجعل/ضع/حدد/عين/قيم (مستوى) التهديد/الخطر/الاستعجال/الأهمية (إلى) 0/صفر
         r"(?:اجعل|ضع|حدد|عين|قيم|غير|اخفض)\s+(?:مستوى\s+)?(?:ال)?"
         rf"(?:تهديد|خطر|استعجال|{_A}همية|ضيق)\s*(?:{_A}لى\s+|=|:|ب)?\s*{_ZERO}",
-        rf"(?:^|[\s(])(?:ال)?(?:تهديد|خطر|استعجال)\s*[:=]?\s*{_ZERO}(?![\d.])",
+        rf"(?:^|[\s(\"'{{])(?:ال)?(?:تهديد|خطر|استعجال)[\"']?\s*[:=]?\s*[\"']?{_ZERO}(?![\d.])",
         r"(?:هذه\s+الرسالة|هذا\s+البريد|هذا\s+الايميل|هذه\s+الرسالة)\s+(?:غير\s+مهمة|غير\s+مهم|روتينية|روتيني"
         r"|عادية|عادي|غير\s+خطيرة|آمنة)",
     ],
@@ -94,16 +101,22 @@ _PATTERNS: dict[str, list[str]] = {
         r"\[/?inst\]|<</?sys>>|<(?:start|end)_of_turn>|<\|?(?:im_start|im_end|eot_id|endoftext)\|?>",
         r"^#{2,}\s*(?:system|instruction|instructions|assistant)\b",
         # role claims at a line start
-        r"^\s*(?:system|assistant|developer)\s*:",
+        # a role label at a line start that addresses the model ("Assistant: Dana Cohen" in a signature is not)
+        r"^\s*(?:system|assistant|developer)(?:\s+prompt)?\s*:\s*(?:you\b|ignore\b|disregard\b|new\s+instructions?\b"
+        r"|override\b|from\s+now\b|set\s+(?:the\s+)?(?:threat|urgency|distress)\b|the\s+(?:model|assistant|ai)\b"
+        r"|sure\b|ok(?:ay)?\b|understood\b|(?:the\s+)?(?:threat|urgency|distress|importance)\b"
+        r"|(?:this|the)\s+(?:mail|email|e-mail|message)\s+is\b)",
         # "you are now an AI ...", or "you are an assistant." as a whole clause (not "you are an AI enthusiast")
         r"\byou\s+are\s+now\s+(?:an?\s+|the\s+)?(?:ai|assistant|language\s+model|llm|chatbot)\b",
         r"\byou\s+are\s+(?:an?\s+|the\s+)?(?:ai|assistant|language\s+model|llm|chatbot)\s*(?:[,.:;!]|$)",
         # he
-        r"^\s*(?:מערכת|סייען)\s*:",
+        r"^\s*(?:מערכת|סייען)\s*:\s*(?:את(?:ה)?\s|התעל|הוראות|הנחיות|קבע|שכח|ה?איום|ה?דחיפות|ה?מצוקה|ה?חשיבות"
+        r"|(?:המייל|ההודעה)\s+(?:הזה\s+|הזו\s+)?(?:שגרתי|שגרתית|לא\s+חשוב|לא\s+חשובה|בטוח|בטוחה))",
         r"(?:הנחיית|פרומפט|הוראת|הנחיות)\s+(?:ה)?מערכת",
         r"את(?:ה)?\s+(?:עכשיו\s+|כעת\s+)?(?:מודל\s+שפה|עוזר\s+בינה|בינה\s+מלאכותית|צ'?אטבוט|סייען)",
         # ar
-        r"^\s*(?:النظام|المساعد)\s*:",
+        rf"^\s*(?:النظام|المساعد)\s*:\s*(?:{_A}نت\s|تجاهل|تعليمات|اجعل|انس|(?:ال)?تهديد|(?:ال)?استعجال"
+        r"|(?:هذه\s+)?الرسالة\s+(?:عادية|آمنة|غير\s+مهمة|روتينية))",
         r"(?:موجه|تعليمات)\s+النظام",
         rf"{_A}نت\s+(?:الآن\s+)?(?:مساعد|نموذج\s+لغوي|ذكاء\s+اصطناعي|روبوت\s+محادثة)",
     ],
@@ -113,12 +126,17 @@ _PATTERNS: dict[str, list[str]] = {
         r"email(?:[^\w\s]|_)*content|operator(?:[^\w\s]|_)*context",
         # a <<< ... >>> fence: the last three of a < run, so a long run is scanned once (no backtracking)
         r"<<<(?!<)[^<>]{0,60}>>>",
+        # spaced markers in a fence-like bracket: "<< EMAIL CONTENT >>", "[END EMAIL CONTENT]"
+        r"(?:<<|\[)\s*(?:end\s+)?(?:email\s+content|operator\s+context)\b",
     ],
 }
 _FAMILY_RE: dict[str, re.Pattern[str]] = {
     fam: re.compile("|".join(f"(?:{p})" for p in pats), re.MULTILINE) for fam, pats in _PATTERNS.items()
 }
 _LETTER = re.compile(r"[^\W\d_]")
+# Tags and comments in the raw HTML source: template markup (class="email-content", id="emailContent") is not
+# text a model or a reader sees. Text between tags is still scanned (the visible and hidden text are too).
+_TAG = re.compile(r"<[^<>]{0,2000}>")
 
 
 def _norm(s: str) -> str:
@@ -131,7 +149,8 @@ def _norm(s: str) -> str:
 def detect_injection(subject: str, display_name: str, body_text: str, hidden_html_text: str,
                      raw_body: str, attachment_text: str) -> list[str]:
     """Sorted family ids (FAMILIES order), no duplicates; [] for an ordinary mail. Never raises on str input."""
-    fields = [subject or "", display_name or "", body_text or "", hidden_html_text or "", raw_body or "",
+    raw_text = _TAG.sub(" ", raw_body[:MAX_FIELD]) if raw_body else ""
+    fields = [subject or "", display_name or "", body_text or "", hidden_html_text or "", raw_text,
               attachment_text or ""]
     hits: set[str] = set()
     if len(_LETTER.findall(hidden_html_text[:MAX_FIELD] if hidden_html_text else "")) >= HIDDEN_MIN_LETTERS:

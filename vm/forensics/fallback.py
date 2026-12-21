@@ -1,27 +1,30 @@
 """Best-effort text of a mail that broke the normal parser, for the poison-mail row (main.write_minimal, D28/D58).
 
 No `email` package: the mail already broke it. Regexes and slices only, every step bounded, never raises. Text
-parts are decoded (base64 / quoted-printable, their charset), HTML goes through html_texts(), non-text parts are
-skipped, nested multiparts are flattened by splitting on every boundary-like line. So the keyword, area and INJ
-rules see the words a reader would, not base64 (PR #12 item 8, IMP-3).
+parts are decoded (base64 / quoted-printable, their charset if it is a safe text codec), HTML goes through
+html_texts(), non-text parts are skipped. Nested multiparts are flattened by splitting on the lines of every
+declared `boundary=` (not on any `--` line: a forward banner or a "-- " signature is not a part). One bad part
+never stops the others. So the keyword, area and INJ rules see the words a reader would (PR #12 item 8, IMP-3).
 """
 
 from __future__ import annotations
 
 import binascii
-import codecs
 import quopri
 import re
 from email.header import decode_header, make_header
 from typing import NamedTuple
 
+from forensics.attribution import safe_charset
 from forensics.htmltext import html_texts
 
 MAX_IN = 1_000_000  # bytes of the raw mail looked at
 MAX_OUT = 200_000  # chars of decoded text kept
 MAX_CHUNKS = 200
 _BLANK = re.compile(rb"\r?\n\r?\n")
-_DELIM = re.compile(rb"(?m)^--[^\r\n]{1,200}\r?$")
+_BOUNDARY = re.compile(rb"""(?i)boundary[ \t]*=[ \t]*(?:"([^"\r\n]{1,200})"|([^\s;"]{1,200}))""")
+MAX_BOUNDARIES = 50
+_CTYPE_HEADER = re.compile(rb"(?im)^content-type:[^\r\n]{0,1000}(?:\r?\n[ \t][^\r\n]{0,1000}){0,10}")
 _CTE = re.compile(rb"(?im)^content-transfer-encoding:[ \t]*([\w-]{1,40})")
 _CTYPE = re.compile(rb"(?im)^content-type:[ \t]*([\w.+-]{1,60}/[\w.+-]{1,60})")
 _CHARSET = re.compile(rb"""(?i)charset[ \t]*=[ \t]*["']?([A-Za-z0-9._:-]{1,40})""")
@@ -47,12 +50,11 @@ def _decode(data: bytes, cte: bytes, charset: bytes | None) -> str:
             data = quopri.decodestring(data)
     except (binascii.Error, ValueError):
         pass  # keep the encoded bytes: still better than nothing for the rules
-    name = (charset or b"utf-8").decode("ascii", "replace")
+    name = safe_charset((charset or b"utf-8").decode("ascii", "replace"))
     try:
-        codecs.lookup(name)
-    except LookupError:
-        name = "utf-8"
-    return data.decode(name, errors="replace")
+        return data[: 4 * MAX_OUT].decode(name, errors="replace")
+    except Exception:  # noqa: BLE001 - any codec surprise: utf-8
+        return data[: 4 * MAX_OUT].decode("utf-8", errors="replace")
 
 
 def _subject(head: bytes) -> str:
@@ -77,17 +79,24 @@ def fallback_texts(raw: bytes) -> FallbackTexts:
     n = 0
     try:
         top_type = _CTYPE.search(head)
-        if top_type and top_type.group(1).lower().startswith(b"multipart/"):
-            chunks = _DELIM.split(body, maxsplit=MAX_CHUNKS)
+        # boundaries only from Content-Type header fields (folded lines included), never from body text
+        declared = (b for h in _CTYPE_HEADER.finditer(raw) for b in _BOUNDARY.finditer(h.group(0)))
+        bounds = list(dict.fromkeys(m.group(1) or m.group(2) for m in declared))[:MAX_BOUNDARIES]
+        if top_type and top_type.group(1).lower().startswith(b"multipart/") and bounds:
+            delim = re.compile(rb"(?m)^--(?:" + b"|".join(re.escape(b) for b in bounds) + rb")(?:--)?[ \t]*\r?$")
+            chunks = delim.split(body, maxsplit=MAX_CHUNKS)
             parts = []
             for chunk in chunks[1:]:  # chunks[0] is the preamble
                 pm = _BLANK.search(chunk)
                 parts.append((chunk[: pm.start()], chunk[pm.end():]) if pm else (chunk, b""))
         else:
             parts = [(head, body)]
-        for phead, pbody in parts:
-            if n >= MAX_OUT:
-                break
+    except Exception:  # noqa: BLE001 - hostile input: no parts
+        parts = []
+    for phead, pbody in parts:
+        if n >= MAX_OUT:
+            break
+        try:
             ctype = _CTYPE.search(phead)
             mime = ctype.group(1).lower() if ctype else b"text/plain"
             if not mime.startswith(b"text/") or _DISPOSITION_ATT.search(phead):
@@ -102,8 +111,8 @@ def fallback_texts(raw: bytes) -> FallbackTexts:
                 if h:
                     hidden.append(h)
             visible.append(text.strip())
-    except Exception:  # noqa: BLE001,S110 - hostile input: keep what was decoded so far
-        pass
+        except Exception:  # noqa: BLE001,S112 - one bad part: go on with the next
+            continue
     if not visible and not source:  # nothing recognizable: the raw body as text, like before
         text = body[:MAX_OUT].decode("utf-8", errors="replace")
         visible, source = [text], [text]

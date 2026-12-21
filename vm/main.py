@@ -213,12 +213,15 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             att_text = "\n".join(a.text for a in atts if a.text)
             # AN-8: rules, INJ and the model see the whole visible text, not only the innermost body
             bt = body_texts(fm.raw)
-            visible = bt.visible or attribution.body_text
-            text = "\n".join([attribution.subject, visible, att_text])
+            # rules: every alternative undeduped plus the innermost body the operator reads and the disc gets
+            rules_body = "\n\n".join([bt.rules, attribution.body_text])
+            text = "\n".join([attribution.subject, rules_body, att_text])
             kw_hits = match_keywords(text, keywords)
             area_hits = match_areas(text, areas)
-            inj_hits = detect_injection(attribution.subject, attribution.display_name_hint or "",
-                                        visible, bt.hidden, bt.raw, att_text)  # INJ-1, code only
+            names = " ".join(dict.fromkeys(n for n in (attribution.display_name_hint, bt.from_name) if n))
+            inj_hits = detect_injection(attribution.subject, names, rules_body, bt.hidden, bt.raw,
+                                        att_text)  # INJ-1, code only
+            visible = bt.visible or attribution.body_text
             mail = MailForAnalysis(gmail_id=fm.gmail_id, attribution=attribution, attachments=atts,
                                    internal_date=fm.internal_date, visible_text=visible)
 

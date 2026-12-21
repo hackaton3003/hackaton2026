@@ -70,14 +70,16 @@ def build_gmail(token_path: Path) -> Any:
     http = _http()
     try:
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+    except (OSError, ValueError) as e:  # missing, unreadable or malformed token file
+        raise GmailReauthError(f"token unusable: {type(e).__name__}") from e
+    try:
         if not creds.valid:
             creds.refresh(Request(http))
     except RefreshError as e:
         raise GmailReauthError("refresh failed (invalid_grant)") from e
-    except TransportError as e:  # DNS, connect or timeout talking to oauth2.googleapis.com (SCHED-8)
+    except (TransportError, OSError) as e:  # DNS, connect or timeout to oauth2.googleapis.com (SCHED-8);
+        # httplib2 re-raises socket timeouts and refused connects as plain OSError, not TransportError
         raise GmailUnreachable(f"oauth: {type(e).__name__}") from e
-    except (OSError, ValueError) as e:
-        raise GmailReauthError(f"token unusable: {type(e).__name__}") from e
     # static_discovery: use the discovery doc bundled with google-api-python-client. The VM allowlist has no
     # www.googleapis.com, so fetching the doc at run time would fail (kata-nerdctl allowlist).
     return build("gmail", "v1", http=AuthorizedHttp(creds, http=http), cache_discovery=False, static_discovery=True)

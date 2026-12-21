@@ -15,6 +15,7 @@ import mimetypes
 import os
 import re
 import resource
+import selectors
 import signal
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import unicodedata
 from email.message import Message
 from pathlib import Path
 
-from forensics.attribution import iter_parts, parse_message
+from forensics.attribution import is_attachment, iter_parts, parse_message, part_filename
 from forensics.model import AttachmentInfo, TextStatus, TypeGroup
 
 MAX_BYTES = 25 * 1024 * 1024
@@ -135,29 +136,8 @@ def type_group(declared: str | None, sniffed: str | None) -> TypeGroup:
     return "File"
 
 
-def _is_attachment(part: Message) -> bool:
-    ctype = part.get_content_type()
-    if part.is_multipart() or ctype == "message/rfc822":
-        return False
-    try:
-        disposition = (part.get_content_disposition() or "").lower()
-    except Exception:  # noqa: BLE001
-        disposition = ""
-    if _filename(part) or disposition == "attachment":
-        return True
-    # Body text is text/plain or text/html; any other part (text/calendar, vcard, images...) is a file to keep.
-    return ctype not in ("text/plain", "text/html")
-
-
-def _filename(part: Message) -> str | None:
-    try:
-        return part.get_filename()
-    except Exception:  # noqa: BLE001 - malformed parameter: try the raw params, else no name
-        try:
-            params = part.get_params(header="content-disposition") or part.get_params() or []
-            return next((str(v) for k, v in params if k in ("filename", "name")), None)
-        except Exception:  # noqa: BLE001
-            return None
+_is_attachment = is_attachment
+_filename = part_filename
 
 
 class ExtractDeadline(Exception):  # noqa: N818 - a signal to the caller, not an error in the mail
@@ -279,23 +259,76 @@ def _worker_cmd(kind: str, charset: str | None) -> list[str]:
     return [sys.executable, "-E", "-P", str(WORKER), kind, charset or ""]
 
 
+MAX_WORKER_OUT = 4 * 1024 * 1024  # bytes of worker stdout (200k chars as JSON fit) and of stderr kept
+
+
+def _kill(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        p.kill()
+
+
 def _spawn(cmd: list[str], data: bytes, timeout: float) -> tuple[int, bytes, bytes]:
-    """Run the worker in its own session under rlimits; on timeout kill its whole process group, then raise
-    subprocess.TimeoutExpired. Raises OSError/ValueError if it can't start."""
+    """Run the worker in its own session under rlimits, feed it data, read at most MAX_WORKER_OUT bytes of each
+    output (a compromised worker can't flood the VM's memory). On timeout kill its whole process group and raise
+    subprocess.TimeoutExpired; past the output cap kill it and return -9. Raises OSError/ValueError if it can't
+    start."""
     p = subprocess.Popen(  # noqa: S603 - fixed argv, no shell; data goes through stdin
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ENV,
         preexec_fn=_limits, start_new_session=True,  # noqa: PLW1509
     )
+    end = time.monotonic() + timeout
+    out_fd, err_fd = p.stdout.fileno(), p.stderr.fileno()
+    bufs: dict[int, bytearray] = {out_fd: bytearray(), err_fd: bytearray()}
+    view, sent = memoryview(data), 0
+    sel = selectors.DefaultSelector()
     try:
-        out, err = p.communicate(data, timeout=timeout)
+        if data:
+            os.set_blocking(p.stdin.fileno(), False)
+            sel.register(p.stdin, selectors.EVENT_WRITE)
+        else:
+            p.stdin.close()
+        sel.register(p.stdout, selectors.EVENT_READ)
+        sel.register(p.stderr, selectors.EVENT_READ)
+        while sel.get_map():
+            left = end - time.monotonic()
+            if left <= 0:
+                _kill(p)
+                p.wait()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            for key, _ in sel.select(left):
+                if key.fileobj is p.stdin:
+                    try:
+                        sent += os.write(p.stdin.fileno(), view[sent : sent + 65536])
+                    except BrokenPipeError:
+                        sent = len(data)
+                    if sent >= len(data):
+                        sel.unregister(p.stdin)
+                        p.stdin.close()
+                    continue
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                buf = bufs[key.fd]
+                buf += chunk
+                if len(buf) > MAX_WORKER_OUT:
+                    _kill(p)
+                    p.wait()
+                    return -9, b"", b""
+    finally:
+        sel.close()
+        for f in (p.stdin, p.stdout, p.stderr):
+            if f and not f.closed:
+                f.close()
+    try:
+        rc = p.wait(max(0.1, end - time.monotonic()))
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            p.kill()
-        p.communicate()
+        _kill(p)
+        p.wait()
         raise
-    return p.returncode, out, err
+    return rc, bytes(bufs[out_fd]), bytes(bufs[err_fd])
 
 
 def run_worker(kind: str, data: bytes, charset: str | None = None,

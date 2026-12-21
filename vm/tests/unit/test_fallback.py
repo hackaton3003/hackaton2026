@@ -55,3 +55,18 @@ def test_bounded_and_fast_on_a_huge_mail():
     t = time.monotonic()
     ft = fallback_texts(raw)
     assert len(ft.visible) <= MAX_OUT and time.monotonic() - t < 1.0
+
+
+def test_forward_banner_and_signature_lines_are_not_part_boundaries():
+    """Re-review: a QP part with a forward banner stays one part and is decoded whole."""
+    text = "שלום\n---------- Forwarded message ---------\nFrom: x@y\n\nפצצה בתחנה מחר\n-- \nדנה"
+    body = quopri.encodestring(text.encode())
+    raw = _mail([("text/plain; charset=utf-8", "quoted-printable", body)])
+    assert "פצצה בתחנה מחר" in fallback_texts(raw).visible
+
+
+def test_a_bytes_codec_charset_doesnt_stop_later_parts():
+    raw = _mail([("text/plain", "7bit", b"hello first"), ("text/plain; charset=hex", "7bit", b"zz"),
+                 ("text/plain; charset=punycode", "7bit", b"x" * 1000), ("text/plain", "7bit", b"BOMB threat here")])
+    v = fallback_texts(raw).visible
+    assert "hello first" in v and "BOMB threat here" in v

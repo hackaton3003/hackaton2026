@@ -329,7 +329,7 @@ def test_defer_false_marks_not_read_instead_of_raising(monkeypatch):
 # ---------------------------------------------------------------- sandbox (PR #12 item 3, security L7)
 
 _PROBE = """
-import json, os, socket, sys
+import json, os, resource, socket, sys
 sys.path[:0] = [sys.argv[1]]
 from extract.sandbox import lock_down
 sys.stdin.buffer.read()
@@ -348,6 +348,11 @@ probe("create", lambda: open(sys.argv[3] + ".new", "w"))
 probe("signal_parent", lambda: os.kill(os.getppid(), 0))
 probe("fork", lambda: os.fork())
 probe("exec", lambda: os.execv("/bin/true", ["true"]))
+probe("prlimit_parent", lambda: resource.prlimit(os.getppid(), resource.RLIMIT_NOFILE, (7, 7)))
+probe("renice_parent", lambda: os.setpriority(os.PRIO_PROCESS, os.getppid(), 19))
+probe("utime", lambda: os.utime(sys.argv[3]))
+probe("setxattr", lambda: os.setxattr(sys.argv[3], "user.x", b"1"))
+probe("memfd", lambda: os.memfd_create("x"))
 sys.stdout.write(json.dumps(res))
 """
 
@@ -380,3 +385,12 @@ def test_sniff_runs_in_the_worker_and_falls_back_to_the_table(monkeypatch):
     monkeypatch.setattr(ex, "_spawn", lambda *a, **k: (_ for _ in ()).throw(OSError("no worker")))
     assert ex.sniff_all([b"%PDF-1.4 x"]) == ["application/pdf"]  # table only
 
+
+
+def test_worker_output_flood_is_cut_at_the_cap(tmp_path, monkeypatch):
+    """Security re-review M1: a compromised worker can't stream GBs into the parent's memory."""
+    monkeypatch.setattr(ex, "MAX_WORKER_OUT", 100_000)
+    flood = tmp_path / "flood.py"
+    flood.write_text("import sys\nwhile True:\n    sys.stdout.write('x' * 65536)\n")
+    rc, out, err = ex._spawn([ex.sys.executable, str(flood)], b"", 10)
+    assert rc == -9 and out == b""

@@ -240,27 +240,47 @@ def body_of(msg: Message) -> str:
 
 
 MAX_SCAN = 200_000  # chars of raw text-part content kept for the INJ-1 scan (rules/injection.MAX_FIELD)
-MAX_VISIBLE = MAX_BODY  # chars of text-part content read for the whole visible text (AN-8)
+MAX_VISIBLE = 4 * MAX_BODY  # chars of text-part input read in full, over all parts (AN-8)
+PART_HEAD = 4_000  # chars every later part still contributes once MAX_VISIBLE is spent: none is skipped
 MAX_ALT_DEDUPE = 10  # alternatives compared pairwise; a larger group is kept whole
-_URL = re.compile(r"(?:https?://|mailto:|www\.)\S{0,2000}", re.I)
-_WORD = re.compile(r"\w+")
+_ANGLE_URL = re.compile(r"<(?:https?://|mailto:)[^<>\s]{0,2000}>", re.I)  # Gmail's plain copy of a link
+_WS = re.compile(r"\s+")
 
 
 class BodyTexts(NamedTuple):
-    visible: str  # AN-8: every text part's visible text, both alternatives when they differ, forwards whole
+    rules: str  # AN-8, for keywords, areas and INJ: every text part's visible text, every alternative, no dedupe
+    visible: str  # AN-8, for the model: the same with alternatives that only repeat another dropped (budget)
     raw: str  # INJ-1: every text part decoded but not converted (HTML source included), at most MAX_SCAN chars
     hidden: str  # INJ-1: the text the HTML parts hide from a reader, at most MAX_HIDDEN chars
+    from_name: str  # INJ-1: the top-level From display name (attribution's name is the inner sender's)
 
 
-def _body_part(part: Message) -> bool:
-    """A text/plain or text/html part that is mail text, not a file: the complement of extract's _is_attachment,
-    so no text is read twice (once here, once as an attachment) and none is missed."""
+def part_filename(part: Message) -> str | None:
+    """The part's file name; on a malformed parameter, the raw filename/name param, else None."""
     try:
-        if part.is_multipart() or part.get_content_type() not in ("text/plain", "text/html"):
-            return False
-        return not part.get_filename() and (part.get_content_disposition() or "").lower() != "attachment"
-    except Exception:  # noqa: BLE001 - malformed parameters: extract treats it as a file
+        return part.get_filename()
+    except Exception:  # noqa: BLE001 - malformed parameter: try the raw params, else no name
+        try:
+            params = part.get_params(header="content-disposition") or part.get_params() or []
+            return next((str(v) for k, v in params if k in ("filename", "name")), None)
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def is_attachment(part: Message) -> bool:
+    """A file to keep and burn (extract.collect) as opposed to mail text (body_texts). One predicate for both,
+    so no part is read twice or missed: text/plain or text/html with no file name and no `attachment`
+    disposition is mail text; any other leaf (calendar, vcard, images...) is a file."""
+    ctype = part.get_content_type()
+    if part.is_multipart() or ctype == "message/rfc822":
         return False
+    try:
+        disposition = (part.get_content_disposition() or "").lower()
+    except Exception:  # noqa: BLE001
+        disposition = ""
+    if part_filename(part) or disposition == "attachment":
+        return True
+    return ctype not in ("text/plain", "text/html")
 
 
 def _text_parts(msg: Message) -> list[tuple[Message, int | None]]:
@@ -273,8 +293,11 @@ def _text_parts(msg: Message) -> list[tuple[Message, int | None]]:
         part, depth, group = todo.pop()
         seen += 1
         if not part.is_multipart():
-            if _body_part(part):
-                out.append((part, group))
+            try:
+                if not is_attachment(part):
+                    out.append((part, group))
+            except Exception:  # noqa: BLE001,S112 - unreadable part: extract keeps its bytes
+                continue
             continue
         if depth >= MAX_PART_DEPTH:
             continue
@@ -289,15 +312,17 @@ def _text_parts(msg: Message) -> list[tuple[Message, int | None]]:
     return out
 
 
-def _words(text: str) -> str:
-    """Word sequence for comparing alternatives: links dropped, case folded, one space between words."""
-    return " " + " ".join(_WORD.findall(_URL.sub(" ", text).casefold())) + " "
+def _key(text: str) -> str:
+    """Comparison key for alternatives: the rules' normalize() (zero-width, marks, case, spacing), Gmail's
+    <link> copies dropped."""
+    from rules.match import normalize
+
+    return f" {_WS.sub(' ', normalize(_ANGLE_URL.sub(' ', text))).strip()} "
 
 
 def _dedupe_alternatives(texts: list[tuple[str, int | None]]) -> list[str]:
-    """Drop an alternative whose word sequence is a contiguous run of another alternative's in the same group
-    (Gmail's plain and HTML copies of one text). Different texts are both kept: a phrase can't be hidden in one
-    alternative, and word order is kept, so a keyword phrase split across alternatives is never lost."""
+    """For the prompt only: drop an alternative whose normalized text is a substring of another alternative's in
+    the same group (Gmail's plain and HTML copies of one text). The dropped text is wholly inside a kept one."""
     groups: dict[int, list[int]] = {}
     for i, (_, g) in enumerate(texts):
         if g is not None:
@@ -306,7 +331,7 @@ def _dedupe_alternatives(texts: list[tuple[str, int | None]]) -> list[str]:
     for members in groups.values():
         if len(members) < 2 or len(members) > MAX_ALT_DEDUPE:
             continue
-        keys = {i: _words(texts[i][0]) for i in members}
+        keys = {i: _key(texts[i][0]) for i in members}
         for i in members:
             for j in members:
                 if i != j and j not in drop and keys[i] in keys[j] and (keys[i] != keys[j] or j < i):
@@ -319,20 +344,23 @@ def body_texts(raw: bytes) -> BodyTexts:
     """The mail's whole visible text (AN-8) and the INJ-1 scan inputs, from one walk. Never raises on hostile
     input: whatever was read before an error is kept.
 
-    visible: every text/plain and text/html part that isn't an attachment (forwarded messages included), HTML
-    converted with html_to_text, plain and HTML alternatives both kept unless one only repeats the other, and the
-    whole part, so a forwarder's note above a (real or fake) forward line is kept. Read up to MAX_VISIBLE chars.
-    Attribution and the disc text still use the innermost body (Attribution.body_text)."""
-    visible: list[tuple[str, int | None]] = []
+    Every text/plain and text/html part that isn't an attachment (forwarded messages included), HTML converted
+    with html_to_text, and the whole part, so a forwarder's note above a (real or fake) forward line is kept.
+    Parts are read in full up to MAX_VISIBLE chars in all; after that each part still gives its first PART_HEAD
+    chars, so one huge part can't push the others out. `rules` keeps every alternative; `visible` drops an
+    alternative that only repeats another. Attribution and the disc text use the innermost body
+    (Attribution.body_text); the caller adds it to the rules text too."""
+    texts: list[tuple[str, int | None]] = []
     raw_parts: list[str] = []
     hidden: list[str] = []
     n_in = n_raw = n_hidden = 0
+    from_name = ""
     try:
         msg, _ = parse_message(raw)
+        from_name = parse_address(_header(msg, "From"))[1] or ""
         for part, group in _text_parts(msg):
-            if n_in >= MAX_VISIBLE:
-                break
-            text = _part_text(part)[: MAX_VISIBLE - n_in]
+            limit = MAX_VISIBLE - n_in if n_in < MAX_VISIBLE else PART_HEAD
+            text = _part_text(part, max(limit, PART_HEAD))
             n_in += len(text)
             if n_raw < MAX_SCAN:
                 raw_parts.append(text[: MAX_SCAN - n_raw])
@@ -342,27 +370,46 @@ def body_texts(raw: bytes) -> BodyTexts:
                 if h and n_hidden < MAX_HIDDEN:
                     hidden.append(h[: MAX_HIDDEN - n_hidden])
                     n_hidden += len(hidden[-1])
-            visible.append((text.replace("\r\n", "\n").replace("\r", "\n").strip(), group))
+            texts.append((text.replace("\r\n", "\n").replace("\r", "\n").strip(), group))
     except Exception:  # noqa: BLE001,S110 - hostile MIME: keep what was read so far
         pass
-    return BodyTexts("\n\n".join(_dedupe_alternatives(visible)), "\n".join(raw_parts), " ".join(hidden))
+    return BodyTexts("\n\n".join(t for t, _ in texts if t), "\n\n".join(_dedupe_alternatives(texts)),
+                     "\n".join(raw_parts), " ".join(hidden), from_name)
 
 
-def _part_text(part: Message) -> str:
+# Body charsets are decoded only with real text codecs: bytes->bytes codecs (hex, zlib, rot13...) fail, and
+# punycode/idna decode in quadratic time (one mail could stall the run past its 9-minute limit).
+_BAD_CHARSETS = {"punycode", "idna"}
+
+
+def safe_charset(name: str | None) -> str:
+    """A text codec name for decoding mail bytes: the declared one if it is safe, else utf-8."""
+    import codecs
+
     try:
-        content = part.get_content()  # type: ignore[attr-defined]
-        if isinstance(content, str):
-            return content
-    except Exception:  # noqa: BLE001,S110 - unknown charset or bad encoding: decode the bytes ourselves
-        pass
-    payload = part.get_payload(decode=True)
-    if not isinstance(payload, bytes):
+        info = codecs.lookup(name or "utf-8")
+    except (LookupError, TypeError, ValueError):
+        return "utf-8"
+    if not getattr(info, "_is_text_encoding", True) or info.name in _BAD_CHARSETS:
+        return "utf-8"
+    return info.name
+
+
+def _part_text(part: Message, limit: int = MAX_BODY) -> str:
+    """The part's text, at most `limit` chars: transfer-decoded bytes cut to 4 x limit before the charset decode
+    (bounded time on a huge part), safe charsets only."""
+    try:
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes):
+            payload = part.get_payload()
+            return payload[:limit] if isinstance(payload, str) else ""
+    except Exception:  # noqa: BLE001 - hostile part: no text
         return ""
-    charset = part.get_content_charset() or "utf-8"
     try:
-        return payload.decode(charset, errors="replace")
-    except LookupError:
-        return payload.decode("utf-8", errors="replace")
+        charset = part.get_content_charset()
+    except Exception:  # noqa: BLE001
+        charset = None
+    return payload[: 4 * limit].decode(safe_charset(charset), errors="replace")[:limit]
 
 
 def _inline_forward(body: str) -> tuple[str, str | None, str, str] | None:

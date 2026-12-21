@@ -525,3 +525,36 @@ def test_make_source_rejects_unknown_values(value):
 
     with pytest.raises(SourceError):
         make_source({"MAIL_SOURCE": value}, None)
+
+
+@pytest.mark.parametrize("err", [TimeoutError("timed out"), ConnectionRefusedError()])
+def test_oauth_refresh_socket_error_is_unreachable_not_reauth(monkeypatch, tmp_path, err):
+    """Re-review: httplib2 re-raises socket timeouts and refused connects as plain OSError."""
+    class Creds:
+        valid = False
+
+        @classmethod
+        def from_authorized_user_file(cls, path, scopes):
+            return cls()
+
+        def refresh(self, request):
+            raise err
+
+    _fake_google(monkeypatch, Creds)
+    from fetch.gmail import build_gmail
+
+    with pytest.raises(GmailUnreachable):
+        build_gmail(tmp_path / "token.json")
+
+
+def test_unreadable_token_file_is_still_reauth(monkeypatch, tmp_path):
+    class Creds:
+        @classmethod
+        def from_authorized_user_file(cls, path, scopes):
+            raise FileNotFoundError(path)
+
+    _fake_google(monkeypatch, Creds)
+    from fetch.gmail import build_gmail
+
+    with pytest.raises(GmailReauthError):
+        build_gmail(tmp_path / "token.json")

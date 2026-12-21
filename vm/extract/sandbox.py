@@ -8,12 +8,16 @@ with EPERM:
 - opening anything (open, openat, openat2, creat, open_by_handle_at): no token, no /proc/<ppid>/mem, no /out;
 - network (socket, socketpair, connect, bind, listen, accept, sendto, sendmsg, sendmmsg);
 - new programs, processes and threads (execve, execveat, clone, clone3, fork, vfork; RLIMIT_NPROC 0 as well);
-- other processes (ptrace, process_vm_readv/writev, kill, tkill, tgkill, pidfd_*);
-- path changes (unlink, rename, link, symlink, mkdir, rmdir, mknod, truncate, chmod, chown and their *at forms);
+- other processes (ptrace, process_vm_readv/writev, kill, tkill, tgkill, rt_(tg)sigqueueinfo, pidfd_*,
+  prlimit64, setpriority, ioprio_set, sched_set*, migrate/move_pages, process_madvise/mrelease, kcmp);
+- path changes (unlink, rename, link, symlink, mkdir, rmdir, mknod, truncate, chmod, chown, utime*, xattr
+  writes and their *at forms), the new mount API (open_tree, fsopen...), memfd_create/memfd_secret;
 - io_uring (it would bypass the filter), namespaces, bpf, perf, keyrings, userfaultfd.
 Reading stdin and writing stdout (already open pipes) still work. A lazy import after lock_down() fails, so the
 worker imports what it needs first; a format that still needs one ends as 'error' (fail closed).
 
+This is a deny list, not an allow list: what the parsers need (read, write, mmap, futex, stat...) stays allowed,
+and a syscall nobody listed is allowed too. The parent also caps what it reads from the worker (attachments.py).
 x86_64 only (the demo PC). Any other architecture, or a kernel without seccomp, raises OSError, so the worker
 exits non-zero and no attachment is parsed unconfined. The filter kills the process on a foreign syscall ABI.
 """
@@ -55,6 +59,16 @@ DENY_X86_64 = {
     "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
     "unshare": 272, "setns": 308, "bpf": 321, "perf_event_open": 298, "userfaultfd": 323,
     "add_key": 248, "request_key": 249, "keyctl": 250,
+    # acting on other processes of the same uid (signals, limits, priority, memory) (re-review M1)
+    "rt_sigqueueinfo": 129, "rt_tgsigqueueinfo": 297, "prlimit64": 302, "setpriority": 141, "ioprio_set": 251,
+    "sched_setparam": 142, "sched_setscheduler": 144, "sched_setaffinity": 203, "sched_setattr": 314,
+    "migrate_pages": 256, "move_pages": 279, "process_madvise": 440, "process_mrelease": 448, "kcmp": 312,
+    "get_robust_list": 274,
+    # file metadata by path, the new mount API, anonymous executable memory files
+    "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280,
+    "setxattr": 188, "lsetxattr": 189, "fsetxattr": 190, "removexattr": 197, "lremovexattr": 198,
+    "fremovexattr": 199, "open_tree": 428, "move_mount": 429, "fsopen": 430, "fsconfig": 431, "fsmount": 432,
+    "fspick": 433, "mount_setattr": 442, "memfd_create": 319, "memfd_secret": 447,
 }
 
 
