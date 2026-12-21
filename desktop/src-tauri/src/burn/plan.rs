@@ -210,9 +210,10 @@ const MIME_EXT: &[(&str, &str)] = &[
 
 /// BRN-11: extensions Windows acts on when a folder is browsed or a file is clicked (the PRD's list).
 /// An attachment with one of them keeps its name with `.bin` appended. The same list as stage.py's.
-pub const WINDOWS_ACTIVE: [&str; 20] = [
+pub const WINDOWS_ACTIVE: [&str; 31] = [
     "url", "lnk", "scf", "exe", "hta", "js", "vbs", "bat", "cmd", "ps1", "scr", "pif", "com", "msi", "jar",
-    "wsf", "reg", "cpl", "library-ms", "search-ms",
+    "wsf", "reg", "cpl", "library-ms", "search-ms", "website", "theme", "themepack", "vbe", "jse", "wsh",
+    "msc", "chm", "diagcab", "inf", "xll",
 ];
 
 pub fn is_windows_active(e: &str) -> bool {
@@ -428,10 +429,10 @@ mod tests {
                 "File7FromDan",
             ]
         );
-        for e in ["url", "lnk", "scf", "exe", "hta", "js", "vbs", "bat", "cmd", "ps1", "scr", "pif", "com", "msi",
-            "jar", "wsf", "reg", "cpl", "library-ms", "search-ms"] {
+        for e in WINDOWS_ACTIVE {
             assert!(is_windows_active(e), "{e}");
         }
+        assert_eq!(WINDOWS_ACTIVE.len(), 31, "the PRD's list (BRN-11)");
         assert!(!is_windows_active("pdf") && !is_windows_active("bin") && !is_windows_active("URL"));
     }
 
