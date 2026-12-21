@@ -32,7 +32,7 @@ fn writes_areas_json_in_contract_shape() {
     names.sort();
     assert_eq!(names, vec!["areas.json", "people-context.json"]);
     // every id matches ^a[0-9]+$ (CONTRACT §3)
-    save_areas(&c, &[a("a1", "אתר צפון", &[]), a("", "b", &[])], dir.path()).unwrap();
+    save_areas(&c, &[a("a1", "אתר צפון", &[]), a("", "bb", &[])], dir.path()).unwrap();
     for e in read_json(&dir.path().join("areas.json"))["areas"].as_array().unwrap() {
         assert!(id_num(e["id"].as_str().unwrap()).is_some());
     }
@@ -54,10 +54,10 @@ fn rename_and_alias_edit_keep_the_id() {
 #[test]
 fn swapping_two_names_does_not_collide() {
     let c = db();
-    save_areas_db(&c, &[a("", "א", &[]), a("", "ב", &[])]).unwrap();
-    let got = save_areas_db(&c, &[a("a1", "ב", &[]), a("a2", "א", &[])]).unwrap().areas;
-    assert_eq!(got[0].name, "ב");
-    assert_eq!(got[1].name, "א");
+    save_areas_db(&c, &[a("", "אלף", &[]), a("", "בית", &[])]).unwrap();
+    let got = save_areas_db(&c, &[a("a1", "בית", &[]), a("a2", "אלף", &[])]).unwrap().areas;
+    assert_eq!(got[0].name, "בית");
+    assert_eq!(got[1].name, "אלף");
 }
 
 #[test]
@@ -81,24 +81,19 @@ fn removed_area_clears_profiles_and_rewrites_people_context() {
 #[test]
 fn ids_are_never_reused() {
     let c = db();
-    save_areas_db(&c, &[a("", "א", &[]), a("", "ב", &[])]).unwrap();
-    save_areas_db(&c, &[a("a1", "א", &[])]).unwrap(); // a2 removed, nothing refers to it
-    let got = save_areas_db(&c, &[a("a1", "א", &[]), a("", "ג", &[])]).unwrap().areas;
+    save_areas_db(&c, &[a("", "אלף", &[]), a("", "בית", &[])]).unwrap();
+    save_areas_db(&c, &[a("a1", "אלף", &[])]).unwrap(); // a2 removed, nothing refers to it
+    let got = save_areas_db(&c, &[a("a1", "אלף", &[]), a("", "גימל", &[])]).unwrap().areas;
     assert_eq!(got[1].id, "a3", "a run still holding the old areas.json must not hit a new area");
-    // an id seen only in area hits (a run that read an older list) counts too
-    mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
-    c.execute("INSERT INTO area_hit VALUES ('m1', 'a9', 'x')", []).unwrap();
-    let got = save_areas_db(&c, &[a("a1", "א", &[]), a("a3", "ג", &[]), a("", "ד", &[])]).unwrap().areas;
-    assert_eq!(got[2].id, "a10");
 }
 
 #[test]
 fn removing_an_area_removes_its_hits() {
     let c = db();
-    save_areas_db(&c, &[a("", "א", &[]), a("", "ב", &[])]).unwrap();
+    save_areas_db(&c, &[a("", "אלף", &[]), a("", "בית", &[])]).unwrap();
     mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
     c.execute("INSERT INTO area_hit VALUES ('m1', 'a1', 'א'), ('m1', 'a2', 'ב')", []).unwrap();
-    save_areas_db(&c, &[a("a2", "ב", &[])]).unwrap();
+    save_areas_db(&c, &[a("a2", "בית", &[])]).unwrap();
     let left: Vec<String> = c.prepare("SELECT area_id FROM area_hit").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(left, vec!["a2"]);
 }
@@ -116,7 +111,7 @@ fn an_alias_belongs_to_one_area_only() {
 #[test]
 fn alias_of_only_marks_is_rejected() {
     let c = db();
-    for bad in ["\u{0640}", "\u{05B4}", "\u{064E}\u{0640}", "\u{0301}"] {
+    for bad in ["\u{0640}", "\u{05B4}", "\u{064E}\u{0640}", "\u{0301}", "\u{FE71}"] {
         assert_eq!(save_areas_db(&c, &[a("", "צפון", &[bad])]).unwrap_err(), err::EMPTY_ALIAS, "{bad:?}");
     }
     assert_eq!(save_areas_db(&c, &[a("", "\u{05B4}\u{05B4}", &[])]).unwrap_err(), err::EMPTY_ALIAS);
@@ -153,12 +148,12 @@ fn validation() {
     assert_eq!(save_areas_db(&c, &[a("../x", "צפון", &[])]).unwrap_err(), err::BAD_ID);
     assert_eq!(save_areas_db(&c, &[a("a7", "צפון", &[])]).unwrap_err(), err::BAD_ID, "the app hands out ids");
     assert_eq!(save_areas_db(&c, &[a("", &"x".repeat(101), &[])]).unwrap_err(), err::LONG_NAME);
-    assert_eq!(save_areas_db(&c, &[a("", "x", &[&"y".repeat(101)])]).unwrap_err(), err::LONG_ALIAS);
+    assert_eq!(save_areas_db(&c, &[a("", "xx", &[&"y".repeat(101)])]).unwrap_err(), err::LONG_ALIAS);
     let many: Vec<String> = (0..31).map(|i| format!("al{i}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
-    assert_eq!(save_areas_db(&c, &[a("", "x", &many)]).unwrap_err(), err::TOO_MANY_ALIASES);
-    save_areas_db(&c, &[a("", "x", &[])]).unwrap();
-    assert_eq!(save_areas_db(&c, &[a("a1", "x", &[]), a("a1", "y", &[])]).unwrap_err(), err::DUP_ID);
+    assert_eq!(save_areas_db(&c, &[a("", "xx", &many)]).unwrap_err(), err::TOO_MANY_ALIASES);
+    save_areas_db(&c, &[a("", "xx", &[])]).unwrap();
+    assert_eq!(save_areas_db(&c, &[a("a1", "xx", &[]), a("a1", "yy", &[])]).unwrap_err(), err::DUP_ID);
     assert!(query_areas(&c).unwrap().len() == 1, "a failed save changes nothing");
 }
 
@@ -171,23 +166,178 @@ fn aliases_are_cleaned_and_deduplicated() {
 }
 
 #[test]
-fn huge_ids_from_area_hits_are_ignored() {
-    // area_hit rows come from the VM's run.sqlite: untrusted.
+fn area_hit_ids_never_move_new_ids() {
+    // area_hit rows come from the VM's run.sqlite: untrusted. A hostile run must not be able
+    // to push the next id (or lock area creation at the limit).
     let c = db();
     mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
-    c.execute("INSERT INTO area_hit VALUES ('m1', 'a18446744073709551615', 'x')", []).unwrap();
-    c.execute("INSERT INTO area_hit VALUES ('m1', 'a9999999999', 'x')", []).unwrap();
-    let got = save_areas_db(&c, &[a("", "א", &[]), a("", "ב", &[])]).unwrap().areas;
+    for id in ["a18446744073709551615", "a9999999999", "a999999999", "a50"] {
+        c.execute("INSERT INTO area_hit VALUES ('m1', ?1, 'x')", [id]).unwrap();
+    }
+    let got = save_areas_db(&c, &[a("", "אלף", &[]), a("", "בית", &[])]).unwrap().areas;
     assert_eq!((got[0].id.as_str(), got[1].id.as_str()), ("a1", "a2"));
-    // the largest valid number still can't wrap
-    c.execute("INSERT INTO area_hit VALUES ('m1', 'a999999999', 'x')", []).unwrap();
-    assert_eq!(save_areas_db(&c, &[a("a1", "א", &[]), a("a2", "ב", &[]), a("", "ג", &[])]).unwrap_err(), err::TOO_MANY_AREAS);
-    assert_eq!(query_areas(&c).unwrap().len(), 2);
+    let got = save_areas_db(&c, &[a("a1", "אלף", &[]), a("a2", "בית", &[]), a("", "גימל", &[])]).unwrap().areas;
+    assert_eq!(got[2].id, "a3");
+}
+
+#[test]
+fn the_id_limit_is_an_error_not_a_wrap() {
+    let c = db();
+    c.execute("INSERT OR REPLACE INTO settings VALUES ('area_last_id', '999999999')", []).unwrap();
+    assert_eq!(save_areas_db(&c, &[a("", "אלף", &[])]).unwrap_err(), err::TOO_MANY_AREAS);
+    assert!(query_areas(&c).unwrap().is_empty());
+}
+
+#[test]
+fn match_form_is_the_vms_normalize() {
+    // NFKC + marks and format characters dropped + whitespace collapsed + casefold
+    assert_eq!(match_form("ＰＯＲＴ"), "port");
+    assert_eq!(match_form("Straße"), "strasse");
+    assert_eq!(match_form("ΣΟΦΟΣ ς"), "σοφοσ σ");
+    assert_eq!(match_form("ﬁeld"), "field");
+    assert_eq!(match_form("נָמָל  \n ـ North"), "נמל north");
+    assert_eq!(match_form("الشَّمال\u{061C}"), "الشمال");
+    assert_eq!(match_form("ﺍﻟﺸﻤﺎﻝ"), "الشمال", "Arabic presentation forms");
+    assert_eq!(match_form("ﹱ"), "", "presentation-form mark dropped before NFKC");
+}
+
+#[test]
+fn aliases_need_two_letters() {
+    let c = db();
+    for bad in ["א", "x", "5", "12", "א-", "\u{0640}x"] {
+        assert_eq!(save_areas_db(&c, &[a("", "צפון", &[bad])]).unwrap_err(), err::SHORT_ALIAS, "{bad:?}");
+    }
+    assert_eq!(save_areas_db(&c, &[a("", "א", &[])]).unwrap_err(), err::SHORT_ALIAS, "the name is an alias too");
+    save_areas_db(&c, &[a("", "צפון", &["אב", "NE1", "الم"])]).unwrap();
+}
+
+#[test]
+fn shared_aliases_compare_in_match_form() {
+    let c = db();
+    assert_eq!(save_areas_db(&c, &[a("", "Port", &[]), a("", "דרום", &["ＰＯＲＴ"])]).unwrap_err(), err::SHARED_ALIAS);
+    assert_eq!(save_areas_db(&c, &[a("", "Strasse", &[]), a("", "דרום", &["STRAßE"])]).unwrap_err(), err::SHARED_ALIAS);
+}
+
+#[test]
+fn db_errors_are_hebrew() {
+    let c = db();
+    c.execute_batch("DROP TABLE area_alias;").unwrap();
+    assert_eq!(save_areas_db(&c, &[a("", "צפון", &[])]).unwrap_err(), err::DB);
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("config");
+    std::fs::write(&blocker, "x").unwrap(); // config "dir" is a file: writes fail
+    let c = db();
+    assert_eq!(save_areas(&c, &[a("", "צפון", &[])], &blocker).unwrap_err(), err::FILE);
 }
 
 #[test]
 fn invisible_format_characters_are_stripped() {
     let c = db();
-    let got = save_areas_db(&c, &[a("", "צפון", &["\u{061C}الشمال", "No\u{00AD}rth", "S\u{2060}ite", "\u{E0041}x"])]).unwrap().areas;
-    assert_eq!(got[0].aliases, vec!["צפון", "الشمال", "North", "Site", "x"]);
+    let got = save_areas_db(&c, &[a("", "צפון", &["\u{061C}الشمال", "No\u{00AD}rth", "S\u{2060}ite", "\u{E0041}xy"])]).unwrap().areas;
+    assert_eq!(got[0].aliases, vec!["צפון", "الشمال", "North", "Site", "xy"]);
+}
+
+mod levels {
+    use super::*;
+    use chrono::{Duration, Local};
+
+    fn ago(h: i64) -> String {
+        (Local::now() - Duration::hours(h)).fixed_offset().to_rfc3339()
+    }
+
+    fn threat(c: &Connection, id: &str, t: i64) {
+        c.execute("UPDATE analysis SET threat = ?2 WHERE mail_gmail_id = ?1", rusqlite::params![id, t]).unwrap();
+    }
+
+    /// a1 צפון, a2 דרום, a3 מזרח (empty). w@x lives in a1, v@x in a2.
+    fn setup() -> Connection {
+        let c = db();
+        save_areas_db(&c, &[a("", "צפון", &[]), a("", "דרום", &[]), a("", "מזרח", &[])]).unwrap();
+        for (id, who, h, t) in [("m1", "w@x", 1, 3), ("m2", "v@x", 2, 8), ("m3", "w@x", 3, 6), ("old", "v@x", 30, 10), ("prof", "w@x", 4, 7)] {
+            mail(&c, id, who, &ago(h), "{}", 0);
+            threat(&c, id, t);
+        }
+        c.execute_batch(
+            "UPDATE person SET current_area_id = 'a1' WHERE email = 'w@x';
+             UPDATE person SET current_area_id = 'a2' WHERE email = 'v@x';
+             INSERT INTO area_hit VALUES ('m1','a2','דרום'), ('m2','a2','דרום'), ('m3','a1','צפון'), ('m3','a2','דרום'), ('old','a1','צפון');",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn level_is_max_threat_in_window_with_counts_and_people() {
+        let c = setup();
+        let lv = query_levels(&c, Local::now()).unwrap();
+        let by = |id: &str| lv.iter().find(|l| l.id == id).unwrap().clone();
+        // a2: m1 (3), m2 (8), m3 (6) by hits; 2 people
+        assert_eq!((by("a2").level, by("a2").mail_count, by("a2").people_count), (8, 3, 2));
+        // a1: m3 (6) by hit, prof (7) by w@x's profile; "old" (10) is outside 24 h
+        assert_eq!((by("a1").level, by("a1").mail_count, by("a1").people_count), (7, 2, 1));
+        assert_eq!((by("a3").level, by("a3").mail_count), (0, 0));
+        let order: Vec<&str> = lv.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(order, ["a2", "a1", "a3"], "sorted by level");
+        assert!(lv.iter().all(|l| l.window_h == 24));
+    }
+
+    #[test]
+    fn window_is_a_setting() {
+        let c = setup();
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('area_window_h', '48')", []).unwrap();
+        let lv = query_levels(&c, Local::now()).unwrap();
+        let a1 = lv.iter().find(|l| l.id == "a1").unwrap();
+        assert_eq!((a1.level, a1.mail_count, a1.window_h), (10, 3, 48));
+    }
+
+    #[test]
+    fn a_mail_with_hits_does_not_also_count_for_the_profile_area() {
+        let c = setup();
+        let mails = query_area_mails(&c, "a1", Local::now()).unwrap();
+        let ids: Vec<&str> = mails.iter().map(|m| m.gmail_id.as_str()).collect();
+        assert_eq!(ids, ["m3", "prof", "old"], "m1 names a2, so it is not in w@x's profile area; newest first");
+        assert_eq!(mails[0].source, "mail");
+        assert_eq!(mails[1].source, "profile");
+        assert!(mails[1].in_window && !mails[2].in_window);
+    }
+
+    #[test]
+    fn hits_on_removed_or_unknown_areas_fall_back_to_profile() {
+        let c = setup();
+        mail(&c, "ghost", "w@x", &ago(1), "{}", 0);
+        threat(&c, "ghost", 9);
+        c.execute("INSERT INTO area_hit VALUES ('ghost','a77','x')", []).unwrap();
+        let mails = query_area_mails(&c, "a1", Local::now()).unwrap();
+        let g = mails.iter().find(|m| m.gmail_id == "ghost").expect("counted in the profile area");
+        assert_eq!(g.source, "profile");
+        assert_eq!(query_levels(&c, Local::now()).unwrap()[0].id, "a1", "level 9 now");
+    }
+
+    #[test]
+    fn hits_planted_before_an_area_exists_do_not_count() {
+        let c = setup();
+        mail(&c, "planted", "v@x", &ago(1), "{}", 0);
+        threat(&c, "planted", 10);
+        c.execute("INSERT INTO area_hit VALUES ('planted','a4','x'), ('planted','a5','x')", []).unwrap();
+        let mut list = query_areas(&c).unwrap();
+        list.push(a("", "מערב", &[]));
+        let got = save_areas_db(&c, &list).unwrap().areas;
+        assert_eq!(got[3].id, "a4");
+        assert!(query_area_mails(&c, "a4", Local::now()).unwrap().is_empty());
+        assert_eq!(query_levels(&c, Local::now()).unwrap().iter().find(|l| l.id == "a4").unwrap().level, 0);
+    }
+
+    #[test]
+    fn threat_is_clamped() {
+        let c = setup();
+        threat(&c, "m2", 99);
+        assert_eq!(query_area_mails(&c, "a2", Local::now()).unwrap().iter().find(|m| m.gmail_id == "m2").unwrap().threat, Some(10));
+    }
+
+    #[test]
+    fn unknown_area_has_no_mails() {
+        let c = setup();
+        assert!(query_area_mails(&c, "a99", Local::now()).unwrap().is_empty());
+        assert!(query_area_mails(&c, "' OR 1=1 --", Local::now()).unwrap().is_empty());
+    }
 }
