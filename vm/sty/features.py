@@ -106,21 +106,38 @@ def _send_hour(sent_at: datetime) -> float:
     return sent_at.hour + sent_at.minute / 60 + sent_at.second / 3600
 
 
+def _stripped_bounds(text: str) -> tuple[int, int]:
+    """(start, end) of text.strip() without copying a huge body."""
+    if len(text) <= 4 * _CAP:
+        start = len(text) - len(text.lstrip())
+        return start, max(start, len(text.rstrip()))
+    head = text[:_CAP]
+    start = len(head) - len(head.lstrip())
+    if start == len(head):  # very long leading whitespace: rare, fall back (still linear)
+        start = len(text) - len(text.lstrip())
+    tail = text[-_CAP:]
+    end = len(text) - (len(tail) - len(tail.rstrip()))
+    if end == len(text) - len(tail):
+        end = len(text.rstrip())
+    return start, max(start, end)
+
+
 def compute_style(text: str, sent_at: datetime) -> dict[str, float]:
     """Pure, deterministic, no I/O, < 5 ms. text = mail.body_text. Returns exactly FEATURE_KEYS."""
     out = dict.fromkeys(FEATURE_KEYS, 0.0)
     out["send_hour"] = float(_send_hour(sent_at))
 
-    body = (text or "").strip()
-    total_len = len(body)
-    if total_len == 0:
+    text = text or ""
+    start, end = _stripped_bounds(text)
+    total_len = end - start
+    if total_len <= 0:
         return out
 
     whole = total_len <= _CAP
-    raw = body[:_CAP]
+    raw = text[start:start + _CAP]
     n = len(raw)  # rates are per character of the body as written (marks included)
     sample = _MARKS_RE.sub("", raw.replace("\r\n", "\n").replace("\r", "\n"))
-    tail = sample if whole else _MARKS_RE.sub("", body[-_TAIL:].replace("\r\n", "\n").replace("\r", "\n"))
+    tail = sample if whole else _MARKS_RE.sub("", text[end - _TAIL:end].replace("\r\n", "\n").replace("\r", "\n"))
 
     lines = [ln for ln in sample.split("\n") if ln.strip()]
     tail_lines = [ln for ln in tail.split("\n") if ln.strip()]
