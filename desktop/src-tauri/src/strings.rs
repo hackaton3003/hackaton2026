@@ -1,6 +1,6 @@
 //! Hebrew strings produced by Rust (notifications, push). UI strings live in src/strings.he.ts.
 
-pub const NOTIFICATION_TITLE: &str = "Mail Sentinel";
+pub const NOTIFICATION_TITLE: &str = "Talos";
 
 pub fn notification_body(n: i64) -> String {
     if n == 1 {
@@ -12,7 +12,7 @@ pub fn notification_body(n: i64) -> String {
 
 /// PUSH-2: fixed Hebrew text plus the count only. Nothing from mail.
 pub fn push_body(n: i64) -> String {
-    format!("Mail Sentinel: {n} מיילים חשובים חדשים")
+    format!("Talos: {n} מיילים חשובים חדשים")
 }
 
-pub const PUSH_TEST_BODY: &str = "Mail Sentinel: הודעת בדיקה";
+pub const PUSH_TEST_BODY: &str = "Talos: הודעת בדיקה";

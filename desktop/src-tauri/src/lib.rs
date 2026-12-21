@@ -1,4 +1,4 @@
-//! Mail Sentinel desktop app (PRD §7). Command registration and startup.
+//! Talos desktop app (PRD §7; project name Mail Sentinel). Command registration and startup.
 //!
 //! Shared file, owned by track B (CONTRACT §1). Every command in CONTRACT §7 is registered here;
 //! C and D fill in their own modules (`burn`, `incident`, `sty`, `area`, `vault`) without editing
@@ -87,5 +87,5 @@ pub fn run() {
             area::area_mails,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Mail Sentinel");
+        .expect("error while running Talos");
 }

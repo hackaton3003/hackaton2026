@@ -2,7 +2,7 @@
 // Owned by track B. Feature strings live in features/<x>/strings.he.ts and are re-exported here.
 
 export const he = {
-  appName: "Mail Sentinel",
+  appName: "Talos",
   nav: {
     inbox: "דואר נכנס",
     important: "חשובים",

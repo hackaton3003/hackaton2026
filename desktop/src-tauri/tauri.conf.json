@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Mail Sentinel",
+  "productName": "Talos",
   "version": "0.1.0",
   "identifier": "il.hackathon.mailsentinel",
   "build": {
@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "title": "Mail Sentinel", "width": 1360, "height": 860, "minWidth": 1024, "minHeight": 640 }
+      { "title": "Talos", "width": 1360, "height": 860, "minWidth": 1024, "minHeight": 640 }
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'none'; object-src 'none'; frame-src 'none'; connect-src ipc: http://ipc.localhost",
