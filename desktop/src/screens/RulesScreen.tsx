@@ -1,4 +1,4 @@
-import { Plus, X } from "lucide-react";
+import { Play, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errText } from "@/api";
 import { Badge } from "@/components/ui/badge";
@@ -105,12 +105,14 @@ function NumberField({ id, label, value, onChange, step = 1, min, max }: { id: s
 }
 
 /** A card that edits some keys of the `settings` table and saves them together. */
-function SettingsCard({ title, description, keys, settings, onSaved, children }: {
+function SettingsCard({ title, description, keys, settings, onSaved, validate, children }: {
   title: string;
   description?: string;
   keys: { key: string; label: string; step?: number; min?: number; max?: number; text?: boolean }[];
   settings: Settings;
   onSaved: (s: Settings) => void;
+  /** Returns a Hebrew error for the draft, or null when it can be saved. */
+  validate?: (draft: Settings) => string | null;
   children?: ReactNode;
 }) {
   const [draft, setDraft] = useState<Settings>({});
@@ -121,6 +123,7 @@ function SettingsCard({ title, description, keys, settings, onSaved, children }:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings]);
   const dirty = keys.some(({ key }) => (draft[key] ?? "") !== (settings[key] ?? ""));
+  const invalid = dirty && validate ? validate(draft) : null;
 
   async function save() {
     setBusy(true);
@@ -163,16 +166,71 @@ function SettingsCard({ title, description, keys, settings, onSaved, children }:
               ),
             )}
           </div>
-          {children}
+          {invalid && (
+            <p role="alert" className="text-sm text-threat">
+              {invalid}
+            </p>
+          )}
           <div className="flex items-center gap-3">
-            <Button type="submit" disabled={busy || !dirty}>
+            <Button type="submit" disabled={busy || !dirty || !!invalid}>
               {he.common.save}
             </Button>
             <StatusLine msg={msg} />
           </div>
+          {children}
         </form>
       </CardContent>
     </Card>
+  );
+}
+
+const isInt = (v: string | undefined) => v !== undefined && /^\s*\d+\s*$/.test(v);
+
+/** SCHED-1/2: interval 2–240, jitter 0 to interval − 1 (checked again in Rust). */
+export function patrolError(d: Settings): string | null {
+  const i = Number(d.patrol_interval_min);
+  const j = Number(d.patrol_jitter_min);
+  const ok = isInt(d.patrol_interval_min) && isInt(d.patrol_jitter_min) && i >= 2 && i <= 240 && j >= 0 && j < i;
+  return ok ? null : he.rules.patrolInvalid(Math.max(0, Math.min(239, (Number.isFinite(i) ? i : 10) - 1)));
+}
+
+/** SCHED-3/4: "run now", disabled with its reason while a run is active or a request waits. */
+function RunNowButton() {
+  const { status, refresh } = useAppStatus();
+  const [msg, setMsg] = useState<Msg>(null);
+  const [busy, setBusy] = useState(false);
+  const sch = status?.scheduler;
+  const reason = sch?.running ? he.rules.runNowBusyRunning : sch?.request_pending ? he.rules.runNowBusyPending : null;
+
+  async function run() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.requestRun();
+      setMsg({ ok: true, text: he.rules.runNowRequested });
+    } catch (e) {
+      const t = errText(e);
+      setMsg({ ok: false, text: t === "busy" ? he.rules.runNowBusyPending : `${he.errors.save}: ${t}` });
+    } finally {
+      setBusy(false);
+      void refresh();
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-3 border-t border-border pt-3">
+      <Button type="button" variant="secondary" onClick={() => void run()} disabled={busy || !sch || !!reason} aria-describedby={reason ? "run-now-reason" : undefined}>
+        <Play aria-hidden />
+        {he.rules.runNow}
+      </Button>
+      {reason ? (
+        <p id="run-now-reason" className="text-sm text-muted-foreground">
+          {reason}
+        </p>
+      ) : (
+        <StatusLine msg={msg} />
+      )}
+    </div>
   );
 }
 
@@ -203,6 +261,18 @@ function RunStatusCard() {
           </dl>
         )}
         <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+          <dt className="text-muted-foreground">{he.rules.schedState}</dt>
+          <dd>
+            {status.scheduler.running ? (
+              <Badge variant="ok">{he.rules.schedRunning(status.scheduler.last_started_at ? formatDateTime(status.scheduler.last_started_at) : "")}</Badge>
+            ) : (
+              he.rules.schedIdle
+            )}
+          </dd>
+          <dt className="text-muted-foreground">{he.rules.schedRequest}</dt>
+          <dd>{status.scheduler.request_pending ? he.rules.schedRequestWaiting : he.rules.schedRequestNone}</dd>
+          <dt className="text-muted-foreground">{he.rules.nextRun}</dt>
+          <dd>{status.scheduler.next_run_at ? <bdi>{formatDateTime(status.scheduler.next_run_at)}</bdi> : he.rules.nextRunUnknown}</dd>
           <dt className="text-muted-foreground">{he.rules.pendingCount}</dt>
           <dd className="tabular-nums">{status.pending_count}</dd>
           <dt className="text-muted-foreground">{he.rules.unhandled}</dt>
@@ -238,6 +308,19 @@ export function RulesScreen() {
         {settings.error && <ErrorState message={`${he.errors.load}: ${settings.error}`} />}
         {s && (
           <>
+            <SettingsCard
+              title={he.rules.patrol}
+              description={he.rules.patrolHint}
+              settings={s}
+              onSaved={settings.setData}
+              validate={patrolError}
+              keys={[
+                { key: "patrol_interval_min", label: he.rules.patrolInterval, min: 2, max: 240 },
+                { key: "patrol_jitter_min", label: he.rules.patrolJitter, min: 0, max: Math.max(0, Number(s.patrol_interval_min ?? 10) - 1) },
+              ]}
+            >
+              <RunNowButton />
+            </SettingsCard>
             <SettingsCard title={he.rules.sound} description={he.rules.soundHint} settings={s} onSaved={settings.setData} keys={[{ key: "sound_interval_min", label: he.rules.soundInterval, min: 1, max: 120 }]} />
             <SettingsCard
               title={he.rules.analysis}

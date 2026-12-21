@@ -11,6 +11,7 @@ pub mod ingest;
 pub mod mail;
 pub mod paths;
 pub mod people;
+pub mod scheduler;
 pub mod push;
 pub mod state;
 pub mod strings;
@@ -53,6 +54,7 @@ pub fn run() {
                 app.handle().clone(),
                 ingest::Ctx { db: Arc::clone(&db), warnings: Arc::clone(&warnings), last_push: Arc::clone(&last_push) },
             );
+            scheduler::start_watcher(app.handle().clone());
             app.manage(AppState { db, warnings, last_push });
             Ok(())
         })
@@ -70,6 +72,7 @@ pub fn run() {
             config::get_settings,
             config::set_settings,
             config::run_status,
+            scheduler::request_run,
             push::push_test,
             // C
             burn::list_weeks,

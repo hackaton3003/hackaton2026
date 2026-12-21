@@ -36,10 +36,21 @@ pub fn keywords_value(conn: &Connection) -> rusqlite::Result<Value> {
     Ok(json!({ "keywords": list }))
 }
 
-pub fn settings_value(conn: &Connection) -> rusqlite::Result<Value> {
+/// settings.json. The patrol values (SCHED-1/2) live only in this file, because the host reads
+/// them; `patrol` is the pair to write, by default the one already in the file.
+pub fn settings_value_with(conn: &Connection, patrol: (i64, i64)) -> rusqlite::Result<Value> {
     let model = crate::db::get_setting(conn, "model")?.unwrap_or_default();
     let distress = crate::db::setting_i64(conn, "distress_threshold").unwrap_or(6);
-    Ok(json!({ "model": model, "distress_threshold": distress }))
+    Ok(json!({
+        "model": model,
+        "distress_threshold": distress,
+        "patrol_interval_min": patrol.0,
+        "patrol_jitter_min": patrol.1,
+    }))
+}
+
+pub fn settings_value(conn: &Connection) -> rusqlite::Result<Value> {
+    settings_value_with(conn, crate::scheduler::patrol_from_file(&paths::config_dir()))
 }
 
 /// Only people with a current area or notes appear; empty fields are left out.
@@ -77,6 +88,9 @@ pub fn write_keywords(conn: &Connection) -> Result<(), String> {
 }
 pub fn write_settings(conn: &Connection) -> Result<(), String> {
     write("settings.json", settings_value(conn))
+}
+pub fn write_settings_with(conn: &Connection, patrol: (i64, i64)) -> Result<(), String> {
+    write("settings.json", settings_value_with(conn, patrol))
 }
 pub fn write_people_context(conn: &Connection) -> Result<(), String> {
     write("people-context.json", people_context_value(conn))
@@ -116,7 +130,7 @@ mod tests {
         // No temp file left behind.
         assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
 
-        assert_eq!(settings_value(&conn).unwrap(), json!({"model": "aya-expanse:8b", "distress_threshold": 6}));
+        assert_eq!(settings_value_with(&conn, (10, 0)).unwrap(), json!({"model": "aya-expanse:8b", "distress_threshold": 6, "patrol_interval_min": 10, "patrol_jitter_min": 0}));
 
         conn.execute_batch(
             "INSERT INTO area VALUES ('a1','אתר צפון');
