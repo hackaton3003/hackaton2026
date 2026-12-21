@@ -1,0 +1,123 @@
+//! app.sqlite: open, migrate (CONTRACT §6) and settings defaults.
+
+use rand::Rng;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
+
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    init(&conn)?;
+    Ok(conn)
+}
+
+/// Pragmas, migrations and settings defaults. Also used by tests on in-memory DBs.
+pub fn init(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    migrate(conn)?;
+    ensure_setting_defaults(conn)?;
+    Ok(())
+}
+
+pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate() {
+        let v = i as i64 + 1;
+        if version < v {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", v)?;
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
+
+/// Defaults for the `settings` table (CONTRACT §6, PO-approved), plus the two keys that are
+/// mirrored into config/settings.json (`model`, `distress_threshold`).
+pub const SETTING_DEFAULTS: &[(&str, &str)] = &[
+    ("sound_interval_min", "5"),
+    ("sty_min_baseline", "5"),
+    ("sty_window", "30"),
+    ("sty_sigma", "2.0"),
+    ("sty_min_features", "2"),
+    ("area_window_h", "24"),
+    ("inc_window_h", "6"),
+    ("inc_min_people", "2"),
+    ("inc_threat_min", "5"),
+    ("distress_threshold", "6"),
+    ("model", "aya-expanse:8b"),
+];
+
+pub fn ensure_setting_defaults(conn: &Connection) -> rusqlite::Result<()> {
+    for (k, v) in SETTING_DEFAULTS {
+        conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)", params![k, v])?;
+    }
+    // ntfy_topic: random 24-character [a-z0-9], generated on the first start.
+    conn.execute(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES ('ntfy_topic', ?1)",
+        params![random_topic()],
+    )?;
+    Ok(())
+}
+
+pub fn random_topic() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::rng();
+    (0..24).map(|_| CHARS[rng.random_range(0..CHARS.len())] as char).collect()
+}
+
+/// Reads one setting, falling back to its default.
+pub fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    let v: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?;
+    Ok(v.or_else(|| SETTING_DEFAULTS.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())))
+}
+
+/// Typed helpers for other modules (C, D): `db::setting_f64(conn, "sty_sigma")`.
+pub fn setting_i64(conn: &Connection, key: &str) -> Option<i64> {
+    get_setting(conn, key).ok().flatten().and_then(|v| v.trim().parse().ok())
+}
+pub fn setting_f64(conn: &Connection, key: &str) -> Option<f64> {
+    get_setting(conn, key).ok().flatten().and_then(|v| v.trim().parse().ok())
+}
+
+pub fn now_iso() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_and_defaults() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        init(&conn).unwrap(); // idempotent
+        let topic = get_setting(&conn, "ntfy_topic").unwrap().unwrap();
+        assert_eq!(topic.len(), 24);
+        assert!(topic.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        assert_eq!(setting_i64(&conn, "sound_interval_min"), Some(5));
+        assert_eq!(setting_f64(&conn, "sty_sigma"), Some(2.0));
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 19);
+    }
+
+    #[test]
+    fn migration_matches_contract() {
+        // The migration must be exactly the CONTRACT §6 DDL block.
+        let contract = include_str!("../../../docs/CONTRACT.md");
+        let start = contract.find("## 6.").unwrap();
+        let rest = &contract[start..];
+        let block_start = rest.find("```sql\n").unwrap() + "```sql\n".len();
+        let block_end = rest[block_start..].find("```").unwrap();
+        assert_eq!(&rest[block_start..block_start + block_end], MIGRATIONS[0]);
+    }
+}

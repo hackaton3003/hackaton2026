@@ -1,0 +1,272 @@
+import { Plus, X } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { api, errText } from "@/api";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { ErrorState, LoadingState } from "@/components/ui/states";
+import { AreaEditor } from "@/features/area";
+import { useAsync } from "@/hooks/useAsync";
+import { useAppStatus } from "@/hooks/useAppStatus";
+import { cn, formatDateTime } from "@/lib/utils";
+import { he, runErrorText } from "@/strings.he";
+import type { Settings } from "@/types";
+
+type Msg = { ok: boolean; text: string } | null;
+
+function StatusLine({ msg }: { msg: Msg }) {
+  if (!msg) return null;
+  return (
+    <p role="status" className={cn("text-sm", msg.ok ? "text-ok" : "text-threat")}>
+      {msg.text}
+    </p>
+  );
+}
+
+function KeywordsCard() {
+  const { data, error, loading, setData } = useAsync(() => api.getKeywords(), []);
+  const [input, setInput] = useState("");
+  const [msg, setMsg] = useState<Msg>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function save(list: string[]) {
+    setBusy(true);
+    setMsg(null);
+    try {
+      setData(await api.setKeywords(list));
+      setMsg({ ok: true, text: he.common.saved });
+    } catch (e) {
+      setMsg({ ok: false, text: `${he.errors.save}: ${errText(e)}` });
+    } finally {
+      setBusy(false);
+    }
+  }
+  const list = data ?? [];
+  const k = input.trim();
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{he.rules.keywords}</CardTitle>
+        <CardDescription>{he.rules.keywordsHint}</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (k && !list.includes(k)) {
+              void save([...list, k]).then(() => setInput(""));
+            }
+          }}
+        >
+          <Input dir="auto" value={input} onChange={(e) => setInput(e.target.value)} placeholder={he.rules.keywordPlaceholder} aria-label={he.rules.keywordPlaceholder} maxLength={100} />
+          <Button type="submit" disabled={busy || !k || list.includes(k)}>
+            <Plus aria-hidden />
+            {he.common.add}
+          </Button>
+        </form>
+        {loading && !data && <LoadingState label={he.common.loading} className="p-2" />}
+        {error && <ErrorState message={`${he.errors.load}: ${error}`} />}
+        {data && list.length === 0 && <p className="text-sm text-muted-foreground">{he.rules.noKeywords}</p>}
+        <ul className="flex flex-wrap gap-2">
+          {list.map((kw) => (
+            <li key={kw}>
+              <Badge variant="keyword" className="py-1 ps-3 pe-1 text-sm">
+                <bdi>{kw}</bdi>
+                <button
+                  type="button"
+                  onClick={() => void save(list.filter((x) => x !== kw))}
+                  disabled={busy}
+                  aria-label={he.rules.removeKeyword(kw)}
+                  className="cursor-pointer rounded-full p-1 hover:bg-keyword/25"
+                >
+                  <X className="size-3.5" aria-hidden />
+                </button>
+              </Badge>
+            </li>
+          ))}
+        </ul>
+        <StatusLine msg={msg} />
+      </CardContent>
+    </Card>
+  );
+}
+
+function NumberField({ id, label, value, onChange, step = 1, min, max }: { id: string; label: string; value: string; onChange: (v: string) => void; step?: number; min?: number; max?: number }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Label htmlFor={id}>{label}</Label>
+      <Input id={id} type="number" dir="ltr" className="w-32 text-end" value={value} step={step} min={min} max={max} onChange={(e) => onChange(e.target.value)} />
+    </div>
+  );
+}
+
+/** A card that edits some keys of the `settings` table and saves them together. */
+function SettingsCard({ title, description, keys, settings, onSaved, children }: {
+  title: string;
+  description?: string;
+  keys: { key: string; label: string; step?: number; min?: number; max?: number; text?: boolean }[];
+  settings: Settings;
+  onSaved: (s: Settings) => void;
+  children?: ReactNode;
+}) {
+  const [draft, setDraft] = useState<Settings>({});
+  const [msg, setMsg] = useState<Msg>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setDraft(Object.fromEntries(keys.map(({ key }) => [key, settings[key] ?? ""])));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings]);
+  const dirty = keys.some(({ key }) => (draft[key] ?? "") !== (settings[key] ?? ""));
+
+  async function save() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const changed = Object.fromEntries(keys.filter(({ key }) => draft[key] !== settings[key]).map(({ key }) => [key, draft[key]]));
+      await api.setSettings(changed);
+      onSaved({ ...settings, ...changed });
+      setMsg({ ok: true, text: he.common.saved });
+    } catch (e) {
+      setMsg({ ok: false, text: `${he.errors.save}: ${errText(e)}` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{title}</CardTitle>
+        {description && <CardDescription>{description}</CardDescription>}
+      </CardHeader>
+      <CardContent>
+        <form
+          className="flex flex-col gap-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <div className="flex flex-wrap gap-4">
+            {keys.map((k) =>
+              k.text ? (
+                <div key={k.key} className="flex flex-col gap-1.5">
+                  <Label htmlFor={`s-${k.key}`}>{k.label}</Label>
+                  <Input id={`s-${k.key}`} dir="ltr" className="w-72" value={draft[k.key] ?? ""} onChange={(e) => setDraft({ ...draft, [k.key]: e.target.value })} />
+                </div>
+              ) : (
+                <NumberField key={k.key} id={`s-${k.key}`} label={k.label} value={draft[k.key] ?? ""} step={k.step} min={k.min} max={k.max} onChange={(v) => setDraft({ ...draft, [k.key]: v })} />
+              ),
+            )}
+          </div>
+          {children}
+          <div className="flex items-center gap-3">
+            <Button type="submit" disabled={busy || !dirty}>
+              {he.common.save}
+            </Button>
+            <StatusLine msg={msg} />
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
+function RunStatusCard() {
+  const { status } = useAppStatus();
+  if (!status) return <LoadingState label={he.common.loading} />;
+  const r = status.last_run;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{he.rules.runStatus}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {!r ? (
+          <p className="text-sm text-muted-foreground">{he.rules.noRuns}</p>
+        ) : (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+            <dt className="text-muted-foreground">{he.rules.lastRun}</dt>
+            <dd>
+              <bdi>{formatDateTime(r.ingested_at)}</bdi> <span className="text-muted-foreground">({he.rules.source[r.source] ?? r.source})</span>
+            </dd>
+            <dt className="text-muted-foreground">{he.rules.result}</dt>
+            <dd className="flex flex-wrap items-center gap-2">
+              {r.result === "ok" ? <Badge variant="ok">{he.rules.resultOk}</Badge> : <Badge variant="threat">{he.rules.resultError}</Badge>}
+              {r.result === "error" && <span>{runErrorText(r.error_code)}</span>}
+              {r.first_run && <span className="text-muted-foreground">{he.rules.firstRun}</span>}
+            </dd>
+          </dl>
+        )}
+        <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+          <dt className="text-muted-foreground">{he.rules.pendingCount}</dt>
+          <dd className="tabular-nums">{status.pending_count}</dd>
+          <dt className="text-muted-foreground">{he.rules.unhandled}</dt>
+          <dd className="tabular-nums">{status.unhandled_important}</dd>
+          <dt className="text-muted-foreground">{he.rules.runsTotal}</dt>
+          <dd className="tabular-nums">{status.runs_total}</dd>
+          <dt className="text-muted-foreground">{he.rules.dataDir}</dt>
+          <dd dir="ltr" className="text-start">
+            {status.data_dir}
+          </dd>
+        </dl>
+        {status.last_error && status.last_error.error_message && (
+          <ErrorState className="mt-3" message={`${runErrorText(status.last_error.error_code)}`} />
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Rules + Settings (APP-4). */
+export function RulesScreen() {
+  const settings = useAsync(() => api.getSettings(), []);
+  const s = settings.data;
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto flex max-w-5xl flex-col gap-4 p-5">
+        <h1 className="text-xl font-bold">{he.rules.title}</h1>
+        <RunStatusCard />
+        <KeywordsCard />
+        <section aria-label={he.rules.areas}>
+          <AreaEditor />
+        </section>
+        {settings.error && <ErrorState message={`${he.errors.load}: ${settings.error}`} />}
+        {s && (
+          <>
+            <SettingsCard title={he.rules.sound} description={he.rules.soundHint} settings={s} onSaved={settings.setData} keys={[{ key: "sound_interval_min", label: he.rules.soundInterval, min: 1, max: 120 }]} />
+            <SettingsCard
+              title={he.rules.analysis}
+              settings={s}
+              onSaved={settings.setData}
+              keys={[
+                { key: "distress_threshold", label: he.rules.distressThreshold, min: 0, max: 10 },
+                { key: "model", label: he.rules.model, text: true },
+              ]}
+            />
+            <SettingsCard
+              title={he.rules.thresholds}
+              description={he.rules.thresholdsHint}
+              settings={s}
+              onSaved={settings.setData}
+              keys={[
+                { key: "sty_min_baseline", label: he.rules.settingLabels.sty_min_baseline, min: 1 },
+                { key: "sty_window", label: he.rules.settingLabels.sty_window, min: 2 },
+                { key: "sty_sigma", label: he.rules.settingLabels.sty_sigma, step: 0.1, min: 0.5, max: 10 },
+                { key: "sty_min_features", label: he.rules.settingLabels.sty_min_features, min: 1, max: 15 },
+                { key: "area_window_h", label: he.rules.settingLabels.area_window_h, min: 1 },
+                { key: "inc_window_h", label: he.rules.settingLabels.inc_window_h, min: 1 },
+                { key: "inc_min_people", label: he.rules.settingLabels.inc_min_people, min: 2 },
+                { key: "inc_threat_min", label: he.rules.settingLabels.inc_threat_min, min: 0, max: 10 },
+              ]}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
