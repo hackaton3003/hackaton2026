@@ -269,3 +269,56 @@ fn nothing_world_writable() {
     }
     assert!(seen > 5);
 }
+
+#[test]
+fn unique_names_never_collide() {
+    let mut used = HashSet::new();
+    let a = unique("Dana".into(), &mut used);
+    let b = unique("Dana".into(), &mut used);
+    let c = unique("Dana 2".into(), &mut used); // an operator-named "Dana 2" after the suffixed one
+    let d = unique("dana".into(), &mut used);
+    let all = [a, b, c, d];
+    let set: HashSet<String> = all.iter().map(|s| s.to_lowercase()).collect();
+    assert_eq!(set.len(), 4, "{all:?}");
+    let long = "א".repeat(MAX_FILE);
+    let mut used = HashSet::new();
+    let names: Vec<String> = (0..1001).map(|_| unique(long.clone(), &mut used)).collect();
+    assert!(names.iter().all(|n| n.chars().count() <= MAX_FILE));
+    assert_eq!(names.iter().map(|n| n.to_lowercase()).collect::<HashSet<_>>().len(), 1001);
+}
+
+#[test]
+fn same_minute_flags_get_separate_notes() {
+    let c = setup();
+    let now = Local::now();
+    let at = (now - Duration::minutes(5)).fixed_offset().to_rfc3339();
+    for id in ["f1", "f2", "f3"] {
+        mail(&c, id, "noa@x.com", &at, &feats(), 7);
+        c.execute("INSERT INTO important_trigger(mail_gmail_id,type,score,reason_he) VALUES (?1,'distress',7,'r')", [id]).unwrap();
+    }
+    // two with an unparseable date share the fallback stamp
+    for id in ["g1", "g2"] {
+        mail(&c, id, "noa@x.com", "not a date", &feats(), 7);
+        c.execute("INSERT INTO important_trigger(mail_gmail_id,type,score,reason_he) VALUES (?1,'distress',7,'r')", [id]).unwrap();
+    }
+    let (_d, v) = build(&c);
+    assert_eq!(fs::read_dir(v.join("Flags")).unwrap().count(), 1 + 3 + 2);
+}
+
+#[test]
+fn obsidian_settings_carried_but_never_plugins() {
+    let c = setup();
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("vault");
+    rebuild_into(&c, &v).unwrap();
+    fs::write(v.join(".obsidian/workspace.json"), "{\"w\":1}").unwrap();
+    fs::write(v.join(".obsidian/community-plugins.json"), "[\"evil\"]").unwrap();
+    fs::create_dir_all(v.join(".obsidian/plugins/evil")).unwrap();
+    fs::write(v.join(".obsidian/plugins/evil/main.js"), "x").unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", v.join(".obsidian/link.json")).unwrap();
+    rebuild_into(&c, &v).unwrap();
+    assert_eq!(fs::read_to_string(v.join(".obsidian/workspace.json")).unwrap(), "{\"w\":1}");
+    assert_eq!(fs::read_to_string(v.join(".obsidian/community-plugins.json")).unwrap(), "[]");
+    assert!(!v.join(".obsidian/plugins").exists());
+    assert!(fs::symlink_metadata(v.join(".obsidian/link.json")).is_err(), "symlinks are not carried");
+}

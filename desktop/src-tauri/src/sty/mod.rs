@@ -95,11 +95,8 @@ fn person_rows(c: &Connection, email: &str) -> rusqlite::Result<Vec<Row>> {
         })?
         .collect::<Result<_, _>>()?;
     rows.retain(|r| r.features.is_some());
-    rows.sort_by(|a, b| match (a.at, b.at) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        _ => a.at_raw.cmp(&b.at_raw),
-    }
-    .then_with(|| a.id.cmp(&b.id)));
+    // One total order: real instant (unparseable dates first), then raw text, then id.
+    rows.sort_by_cached_key(|r| (r.at.map(|d| d.timestamp_micros()), r.at_raw.clone(), r.id.clone()));
     Ok(rows)
 }
 

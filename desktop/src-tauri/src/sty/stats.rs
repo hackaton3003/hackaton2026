@@ -127,7 +127,8 @@ pub fn zscores(stats: &[Stat], f: &Features) -> Vec<Signal> {
 /// flagged, else None. `prior_analyzed` = count of all earlier analyzed mails (flagged
 /// included), which gates the flag per CONTRACT §6.
 pub fn evaluate(history_newest_first: &[Features], prior_analyzed: usize, f: &Features, t: &Thresholds) -> Option<Vec<Signal>> {
-    if prior_analyzed < t.min_baseline || history_newest_first.len() < t.min_baseline.max(2) {
+    // CONTRACT §6: gate on all earlier analyzed mails; the std needs at least 2 unflagged ones.
+    if prior_analyzed < t.min_baseline || history_newest_first.len() < 2 {
         return None;
     }
     let window = &history_newest_first[..history_newest_first.len().min(t.window.max(1))];
@@ -165,6 +166,15 @@ mod tests {
         let odd = feats(&[("char_len", 20.0), ("ratio_en", 1.0)]);
         assert!(evaluate(&regular(4), 4, &odd, &t).is_none());
         assert!(evaluate(&regular(5), 5, &odd, &t).is_some());
+    }
+
+    #[test]
+    fn earlier_flagged_mails_count_toward_min_baseline() {
+        // 5 earlier analyzed mails, 1 of them flagged (so only 4 in the history): still eligible
+        let t = Thresholds::default();
+        let odd = feats(&[("char_len", 20.0), ("ratio_en", 1.0)]);
+        assert!(evaluate(&regular(4), 5, &odd, &t).is_some());
+        assert!(evaluate(&regular(1), 5, &odd, &t).is_none(), "std needs 2 mails");
     }
 
     #[test]

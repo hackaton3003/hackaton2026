@@ -235,3 +235,26 @@ fn works_through_a_savepoint() {
     tx.commit().unwrap();
     assert_eq!(count(&c, "SELECT COUNT(*) FROM important WHERE mail_gmail_id='odd1'"), 1);
 }
+
+#[test]
+fn unparseable_dates_do_not_panic() {
+    let c = db();
+    for (i, at) in ["2026-12-01T09:00:00+02:00", "garbage", "2026-12-02T07:00:00+00:00", "", "2026-12-03T09:00:00-05:00", "x", "2026-12-04T09:00:00+02:00"].iter().enumerate() {
+        mail(&c, &format!("m{i}"), "w@x", at, &calm(i), 1);
+    }
+    let ids: Vec<String> = (0..7).map(|i| format!("m{i}")).collect();
+    flag_new(&c, &ids).unwrap();
+    assert!(person_style(&c, "w@x").unwrap().has_baseline);
+}
+
+#[test]
+fn flagged_earlier_mail_still_counts_toward_min_baseline() {
+    let c = db();
+    let ids = seed(&c, "w@x", 5);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 2);
+    flag_new(&c, &["odd1".into()]).unwrap();
+    mail(&c, "odd2", "w@x", &at(11), &odd(), 2);
+    flag_new(&c, &["odd2".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 2);
+}

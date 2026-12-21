@@ -12,7 +12,8 @@
 //!   is a symlink to `.vault-gen-<n>`, replaced with one rename(2). Errors are logged by the
 //!   caller and never block ingest (VAULT-4).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -152,15 +153,26 @@ pub struct Stats {
     pub flags: usize,
 }
 
-fn unique(base: String, used: &mut HashMap<String, usize>) -> String {
-    let key = base.to_lowercase();
-    let n = used.entry(key).or_insert(0);
-    *n += 1;
-    if *n == 1 { base } else { sanitize_file(&format!("{} {}", base.chars().take(MAX_FILE - 4).collect::<String>(), n)) }
+/// A file name not yet in `used` (case-insensitive): `base`, else `base 2`, `base 3`, ...
+/// The base is shortened so the whole name, suffix included, stays within MAX_FILE.
+fn unique(base: String, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_lowercase()) {
+        return base;
+    }
+    for n in 2usize.. {
+        let suffix = format!(" {n}");
+        let keep = MAX_FILE.saturating_sub(suffix.chars().count());
+        let stem: String = base.chars().take(keep).collect();
+        let name = format!("{}{suffix}", stem.trim_end_matches(['.', ' ']));
+        if used.insert(name.to_lowercase()) {
+            return name;
+        }
+    }
+    unreachable!()
 }
 
 fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<MailRow>)> {
-    let mut used = HashMap::new();
+    let mut used = HashSet::new();
     let mut st = conn.prepare("SELECT email, name, current_area_id, notes_he FROM person ORDER BY email")?;
     let people: Vec<Person> = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?)))?
@@ -173,7 +185,7 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
         })
         .collect();
 
-    let mut used = HashMap::new();
+    let mut used = HashSet::new();
     let mut st = conn.prepare("SELECT id, name FROM area ORDER BY name, id")?;
     let areas: Vec<Area> = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -217,11 +229,8 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
     for m in &mut mails {
         m.areas = hits.remove(&m.id).unwrap_or_default();
     }
-    mails.sort_by(|a, b| match (a.sent, b.sent) {
-        (Some(x), Some(y)) => y.cmp(&x),
-        _ => b.sent_raw.cmp(&a.sent_raw),
-    }
-    .then_with(|| a.id.cmp(&b.id)));
+    // Newest first, one total order: real instant (unparseable dates last), raw text, id.
+    mails.sort_by_cached_key(|m| (std::cmp::Reverse((m.sent.map(|d| d.timestamp_micros()), m.sent_raw.clone())), m.id.clone()));
     Ok((people, areas, mails))
 }
 
@@ -241,7 +250,7 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
 
     // Flag notes: one per mail with a style flag or a distress trigger.
     let mut flag_file: HashMap<&str, String> = HashMap::new();
-    let mut used = HashMap::new();
+    let mut used = HashSet::new();
     for m in mails.iter().rev() {
         if m.style_signals.is_none() && !m.distress_trigger {
             continue;
@@ -452,6 +461,7 @@ fn write_and_swap(files: &BTreeMap<PathBuf, String>, target: &Path) -> std::io::
             fs::write(&path, content)?;
             set_mode(&path, FILE_MODE)?;
         }
+        carry_obsidian_settings(target, &gen);
         std::os::unix::fs::symlink(&gen_name, &link_tmp)?;
         let meta = fs::symlink_metadata(target);
         if meta.as_ref().is_ok_and(|m| m.is_dir()) {
@@ -470,20 +480,63 @@ fn write_and_swap(files: &BTreeMap<PathBuf, String>, target: &Path) -> std::io::
         let _ = fs::remove_dir_all(&gen);
         return result;
     }
-    prune_generations(parent, &gen_name);
+    // Keep the generation the link points to now (ours, unless a racing writer swapped since).
+    let current = fs::read_link(target).ok().map(|p| p.to_string_lossy().to_string());
+    prune_generations(parent, &gen_name, current.as_deref());
     Ok(())
+}
+
+/// Carry the operator's Obsidian settings (workspace, graph, appearance) into the new
+/// generation, so a rebuild doesn't reset them. Regular files only (no symlinks), never
+/// `plugins/` or `community-plugins.json` (VAULT-3), at most 2 levels deep, best effort.
+fn carry_obsidian_settings(target: &Path, gen: &Path) {
+    fn copy_dir(src: &Path, dst: &Path, depth: usize) {
+        let Ok(rd) = fs::read_dir(src) else { return };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s == "plugins" || name_s == "community-plugins.json" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue }; // lstat: symlinks are not followed
+            let to = dst.join(&name);
+            if ft.is_file() {
+                if !to.exists() && fs::copy(entry.path(), &to).is_ok() {
+                    let _ = set_mode(&to, FILE_MODE);
+                }
+            } else if ft.is_dir() && depth > 0 && (to.exists() || mkdir(&to).is_ok()) {
+                copy_dir(&entry.path(), &to, depth - 1);
+            }
+        }
+    }
+    let Ok(meta) = fs::symlink_metadata(target) else { return };
+    let old = if meta.file_type().is_symlink() {
+        match fs::read_link(target) {
+            Ok(l) if l.components().count() == 1 => target.with_file_name(l), // our own `.vault-gen-*`
+            _ => return,
+        }
+    } else if meta.is_dir() {
+        target.to_path_buf()
+    } else {
+        return;
+    };
+    let src = old.join(".obsidian");
+    let dst = gen.join(".obsidian");
+    if fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) && (dst.exists() || mkdir(&dst).is_ok()) {
+        copy_dir(&src, &dst, 2);
+    }
 }
 
 /// Keep the newest `KEEP_GENERATIONS` generation dirs (the live one always), remove the rest,
 /// including leftovers from a crash. Generation names sort by creation time.
-fn prune_generations(parent: &Path, live: &str) {
+fn prune_generations(parent: &Path, live: &str, current: Option<&str>) {
     let Ok(rd) = fs::read_dir(parent) else { return };
     let mut gens: Vec<(std::time::SystemTime, String)> = rd
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let meta = e.metadata().ok()?;
-            (name.starts_with(GEN_PREFIX) && meta.is_dir() && name != live).then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), name))
+            (name.starts_with(GEN_PREFIX) && meta.is_dir() && name != live && Some(name.as_str()) != current).then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), name))
         })
         .collect();
     gens.sort();
@@ -495,7 +548,18 @@ fn prune_generations(parent: &Path, live: &str) {
 }
 
 /// Build the vault into `target` (e.g. `$DATA/vault`). Returns what was written.
+/// One rebuild at a time: render, write and swap happen under this lock, so a manual
+/// rebuild can't swap in older data after an ingest rebuild, or prune a dir being written.
+static VAULT_LOCK: Mutex<()> = Mutex::new(());
+
+fn vault_lock() -> std::sync::MutexGuard<'static, ()> {
+    VAULT_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Lock order is always the DB first, then the vault lock (ingest calls `rebuild` while it
+/// holds the DB), so the two can't deadlock.
 pub fn rebuild_into(conn: &Connection, target: &Path) -> Result<Stats, VaultError> {
+    let _guard = vault_lock();
     let (files, stats) = render(conn, Local::now())?;
     write_and_swap(&files, target)?;
     Ok(stats)
@@ -509,13 +573,13 @@ pub fn rebuild(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// The DB lock is held only while rendering, not while writing files.
+/// The DB lock is held only while rendering; the vault lock covers render, write and swap.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn rebuild_vault(state: State<'_, AppState>) -> Result<(), String> {
-    let (files, _) = {
-        let c = state.conn()?;
-        render(&c, Local::now()).map_err(|e| VaultError::from(e).to_string())?
-    };
+    let c = state.conn()?;
+    let _guard = vault_lock(); // DB, then vault: same order as ingest
+    let (files, _) = render(&c, Local::now()).map_err(|e| VaultError::from(e).to_string())?;
+    drop(c); // the DB is free again; the vault lock keeps a newer rebuild waiting until we swap
     write_and_swap(&files, &crate::paths::vault_dir()).map_err(|e| VaultError::from(e).to_string())
 }
 
