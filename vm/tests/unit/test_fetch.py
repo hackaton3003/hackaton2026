@@ -12,7 +12,7 @@ import pytest
 
 from fetch import source as src
 from fetch.fixtures import FixtureSource
-from fetch.gmail import GmailSource
+from fetch.gmail import OAUTH_ENDPOINT, GmailSource
 from fetch.source import GmailReauthError, GmailUnreachable, StateError, load_state, make_source
 
 VM = Path(__file__).resolve().parents[2]
@@ -235,6 +235,8 @@ def test_build_gmail_uses_static_discovery(monkeypatch, tmp_path):
     class Creds:
         valid = True
 
+        token_uri = OAUTH_ENDPOINT
+
         @classmethod
         def from_authorized_user_file(cls, path, scopes):
             assert scopes == ["https://www.googleapis.com/auth/gmail.modify"]
@@ -290,6 +292,8 @@ def test_oauth_refresh_network_failure_is_gmail_unreachable(monkeypatch, tmp_pat
 
     class Creds:
         valid = False
+
+        token_uri = OAUTH_ENDPOINT
 
         @classmethod
         def from_authorized_user_file(cls, path, scopes):
@@ -533,6 +537,8 @@ def test_oauth_refresh_socket_error_is_unreachable_not_reauth(monkeypatch, tmp_p
     class Creds:
         valid = False
 
+        token_uri = OAUTH_ENDPOINT
+
         @classmethod
         def from_authorized_user_file(cls, path, scopes):
             return cls()
@@ -549,6 +555,8 @@ def test_oauth_refresh_socket_error_is_unreachable_not_reauth(monkeypatch, tmp_p
 
 def test_unreadable_token_file_is_still_reauth(monkeypatch, tmp_path):
     class Creds:
+        token_uri = OAUTH_ENDPOINT
+
         @classmethod
         def from_authorized_user_file(cls, path, scopes):
             raise FileNotFoundError(path)
@@ -558,3 +566,29 @@ def test_unreadable_token_file_is_still_reauth(monkeypatch, tmp_path):
 
     with pytest.raises(GmailReauthError):
         build_gmail(tmp_path / "token.json")
+
+
+@pytest.mark.parametrize("uri", [None, "", "https://evil.example/token", "http://oauth2.googleapis.com/token",
+                                 "https://oauth2.googleapis.com.evil.example/token",
+                                 "https://oauth2.googleapis.com:8443/token", "https://oauth2.googleapis.com/x"])
+def test_token_uri_other_than_googles_is_reauth(monkeypatch, tmp_path, uri):
+    """D117: a token file whose token_uri isn't Google's is refused before any refresh (secrets never sent)."""
+    refreshed = []
+
+    class Creds:
+        valid = False
+        token_uri = uri
+
+        @classmethod
+        def from_authorized_user_file(cls, path, scopes):
+            return cls()
+
+        def refresh(self, request):
+            refreshed.append(1)
+
+    _fake_google(monkeypatch, Creds)
+    from fetch.gmail import build_gmail
+
+    with pytest.raises(GmailReauthError):
+        build_gmail(tmp_path / "token.json")
+    assert refreshed == []
