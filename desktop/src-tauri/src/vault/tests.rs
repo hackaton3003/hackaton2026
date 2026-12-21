@@ -102,7 +102,7 @@ fn layout_and_no_plugins() {
     let (_d, v) = build(&c);
     assert_eq!(fs::read_to_string(v.join(".obsidian/community-plugins.json")).unwrap(), "[]");
     assert!(!v.join(".obsidian/plugins").exists());
-    assert!(v.join("Index.md").exists());
+    assert!(fs::read_to_string(v.join("Index.md")).unwrap().starts_with("# Talos\n"), "operator-facing name (PO)");
     assert!(v.join("People/נועה.md").exists());
     assert!(v.join("Areas/אתר צפון.md").exists());
     let flags: Vec<_> = fs::read_dir(v.join("Flags")).unwrap().collect();
@@ -173,6 +173,16 @@ fn area_level_uses_window_and_profile_fallback() {
     // evil (threat 7, 1 h ago, no area hit -> profile area a1) is in the window; m1/m2 are 29-28 h old
     assert!(a.contains("level: 7\nmails: 1\n"), "{a}");
     assert!(a.contains("[[People/נועה]]"));
+}
+
+#[test]
+fn hit_on_a_removed_area_falls_back_to_profile() {
+    // A run that read an older areas.json can leave a hit on an area that is gone.
+    let c = setup();
+    c.execute("INSERT INTO area_hit VALUES ('evil', 'a99', 'x')", []).unwrap();
+    let (_d, v) = build(&c);
+    let a = fs::read_to_string(v.join("Areas/אתר צפון.md")).unwrap();
+    assert!(a.contains("level: 7\nmails: 1\n"), "{a}");
 }
 
 #[test]

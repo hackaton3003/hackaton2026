@@ -197,7 +197,9 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
         .collect();
 
     let mut hits: HashMap<String, Vec<String>> = HashMap::new();
-    let mut st = conn.prepare("SELECT mail_gmail_id, area_id FROM area_hit ORDER BY area_id")?;
+    // Only hits on areas that still exist (CONTRACT §6 area rule): a hit left by a run that
+    // read an older areas.json must not keep the mail out of its sender's profile area.
+    let mut st = conn.prepare("SELECT h.mail_gmail_id, h.area_id FROM area_hit h JOIN area a ON a.id = h.area_id ORDER BY h.area_id")?;
     for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (m, a) = row?;
         hits.entry(m).or_default().push(a);
@@ -381,7 +383,7 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
     }
 
     let mut idx = String::new();
-    let _ = writeln!(idx, "# Mail Sentinel\n\nעודכן: {}\n\n## אנשים\n", now.format("%Y-%m-%d %H:%M"));
+    let _ = writeln!(idx, "# Talos\n\nעודכן: {}\n\n## אנשים\n", now.format("%Y-%m-%d %H:%M"));
     for p in &people {
         let _ = writeln!(idx, "- [[People/{}]]", p.file);
     }
