@@ -1,0 +1,237 @@
+use super::*;
+use super::testutil::{db, mail};
+
+fn fj(pairs: &[(&str, f64)]) -> String {
+    let mut f: Features = stats::FEATURE_KEYS.iter().map(|k| (k.to_string(), 0.0)).collect();
+    f.insert("send_hour".into(), 10.0);
+    for (k, v) in pairs {
+        f.insert(k.to_string(), *v);
+    }
+    serde_json::to_string(&f).unwrap()
+}
+
+fn calm(i: usize) -> String {
+    fj(&[("char_len", 300.0 + 7.0 * i as f64), ("avg_sentence_len", 15.0 + (i % 3) as f64), ("ratio_he", 1.0), ("has_greeting", 1.0), ("has_signoff", 1.0)])
+}
+
+fn odd() -> String {
+    fj(&[("char_len", 90.0), ("avg_sentence_len", 5.0), ("ratio_he", 1.0)])
+}
+
+fn at(i: usize) -> String {
+    format!("2026-12-{:02}T09:00:00+02:00", 1 + i)
+}
+
+fn seed(c: &Connection, email: &str, n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let id = format!("{email}-{i}");
+            mail(c, &id, email, &at(i), &calm(i), 1);
+            id
+        })
+        .collect()
+}
+
+fn count(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn no_flag_before_min_baseline_then_flag() {
+    let c = db();
+    let ids = seed(&c, "w@x", 4);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 8);
+    flag_new(&c, &["odd1".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 0, "only 4 earlier mails");
+    assert!(!person_style(&c, "w@x").unwrap().has_baseline || count(&c, "SELECT COUNT(*) FROM mail") >= 5);
+
+    let c = db();
+    let ids = seed(&c, "w@x", 5);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 8);
+    flag_new(&c, &["odd1".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag WHERE mail_gmail_id='odd1'"), 1);
+}
+
+#[test]
+fn flag_writes_trigger_and_important() {
+    let c = db();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 8);
+    flag_new(&c, &["odd1".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM important WHERE mail_gmail_id='odd1'"), 1);
+    let (reason, sj): (String, String) = c
+        .query_row("SELECT reason_he, signals_json FROM important_trigger WHERE mail_gmail_id='odd1' AND type='style'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(reason, STYLE_REASON_HE);
+    let sig: Vec<SignalJson> = serde_json::from_str(&sj).unwrap();
+    assert!(sig.iter().any(|s| s.feature == "has_greeting" && s.z.is_some()));
+    assert!(sig.iter().any(|s| s.feature == "distress" && s.value == 8.0 && s.z.is_none()));
+    // nothing flagged among the calm seeds
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 1);
+    // idempotent: second call doesn't duplicate
+    flag_new(&c, &["odd1".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM important_trigger WHERE type='style'"), 1);
+}
+
+#[test]
+fn existing_important_row_is_kept() {
+    let c = db();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 8);
+    c.execute("INSERT INTO important VALUES ('odd1','2020-01-01T00:00:00+02:00','2020-01-02T00:00:00+02:00')", []).unwrap();
+    flag_new(&c, &["odd1".into()]).unwrap();
+    let (first, handled): (String, Option<String>) =
+        c.query_row("SELECT first_triggered_at, handled_at FROM important WHERE mail_gmail_id='odd1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(first, "2020-01-01T00:00:00+02:00");
+    assert!(handled.is_some());
+}
+
+#[test]
+fn flagged_mails_left_out_of_baseline() {
+    let c = db();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    // 3 odd mails in a row: each is flagged and none shifts the baseline
+    for k in 0..3 {
+        let id = format!("odd{k}");
+        mail(&c, &id, "w@x", &at(10 + k), &odd(), 2);
+        flag_new(&c, &[id]).unwrap();
+    }
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 3);
+    let p = person_style(&c, "w@x").unwrap();
+    assert_eq!(p.baseline_n, 6);
+    let g = p.features.iter().find(|f| f.feature == "has_greeting").unwrap();
+    assert_eq!(g.mean, 1.0);
+    assert_eq!(p.recent_flags.len(), 3);
+    assert_eq!(p.recent_flags[0].mail_id, "odd2"); // newest first
+}
+
+#[test]
+fn whole_run_in_one_call_uses_sent_order() {
+    // first ingest contains seeds AND the odd mail; order is by sent time, not by id list
+    let c = db();
+    let mut ids = seed(&c, "w@x", 6);
+    mail(&c, "aaa-odd", "w@x", &at(10), &odd(), 2);
+    ids.insert(0, "aaa-odd".into());
+    flag_new(&c, &ids).unwrap();
+    let flagged: Vec<String> = c.prepare("SELECT mail_gmail_id FROM style_flag").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(flagged, vec!["aaa-odd".to_string()]);
+}
+
+#[test]
+fn sent_order_uses_real_instant_across_offsets() {
+    let c = db();
+    let ids = seed(&c, "w@x", 5);
+    flag_new(&c, &ids).unwrap();
+    // 2026-12-06T08:30+00:00 is 10:30+02:00: after the seeds
+    mail(&c, "late", "w@x", "2026-12-06T08:30:00+00:00", &odd(), 2);
+    flag_new(&c, &["late".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 1);
+}
+
+#[test]
+fn settings_drive_thresholds() {
+    let c = db();
+    c.execute("INSERT OR REPLACE INTO settings VALUES ('sty_min_baseline','8')", []).unwrap();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 2);
+    flag_new(&c, &["odd1".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 0);
+    assert!(!person_style(&c, "w@x").unwrap().has_baseline);
+
+    let c = db();
+    c.execute("INSERT OR REPLACE INTO settings VALUES ('sty_min_features','9')", []).unwrap();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 2);
+    flag_new(&c, &["odd1".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 0);
+}
+
+#[test]
+fn garbage_settings_fall_back_to_defaults() {
+    let c = db();
+    c.execute_batch("INSERT OR REPLACE INTO settings VALUES ('sty_sigma','abc'),('sty_window','-3'),('sty_min_features','0');").unwrap();
+    let t = thresholds(&c);
+    assert_eq!(t.sigma, 2.0);
+    assert_eq!(t.window, 30);
+    assert_eq!(t.min_features, 1);
+}
+
+#[test]
+fn bad_feature_json_is_ignored() {
+    let c = db();
+    let ids = seed(&c, "w@x", 6);
+    mail(&c, "bad", "w@x", &at(10), "not json", 2);
+    let mut all = ids.clone();
+    all.push("bad".into());
+    flag_new(&c, &all).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 0);
+}
+
+#[test]
+fn pending_mail_is_skipped() {
+    let c = db();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "p", "w@x", &at(10), &odd(), 2);
+    c.execute("UPDATE mail SET analysis_state='pending_analysis' WHERE gmail_id='p'", []).unwrap();
+    flag_new(&c, &["p".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 0);
+}
+
+#[test]
+fn get_style_reports_flag_and_distress() {
+    let c = db();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 8);
+    c.execute("INSERT INTO important_trigger(mail_gmail_id,type,score,reason_he) VALUES ('odd1','distress',8,'סיבה')", []).unwrap();
+    flag_new(&c, &["odd1".into()]).unwrap();
+    let s = mail_style(&c, "odd1").unwrap();
+    assert!(s.flagged && s.distress_triggered);
+    assert_eq!(s.distress, Some(8));
+    let calm = mail_style(&c, &ids[0]).unwrap();
+    assert!(!calm.flagged && !calm.distress_triggered && calm.signals.is_empty());
+    let none = mail_style(&c, "nope").unwrap();
+    assert_eq!(none.distress, None);
+}
+
+#[test]
+fn new_person_has_no_baseline() {
+    let c = db();
+    super::testutil::person(&c, "new@x");
+    let p = person_style(&c, "new@x").unwrap();
+    assert!(!p.has_baseline);
+    assert_eq!(p.baseline_n, 0);
+    assert!(p.features.is_empty() && p.recent_flags.is_empty());
+}
+
+#[test]
+fn hook_signature_returns_string_error() {
+    let c = rusqlite::Connection::open_in_memory().unwrap(); // no tables
+    assert!(on_ingested(&c, &["x".into()]).is_err());
+    let c = db();
+    assert!(on_ingested(&c, &[]).is_ok());
+}
+
+#[test]
+fn works_through_a_savepoint() {
+    let mut c = db();
+    let ids = seed(&c, "w@x", 6);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "odd1", "w@x", &at(10), &odd(), 8);
+    let mut tx = c.transaction().unwrap();
+    {
+        let sp = tx.savepoint().unwrap();
+        on_ingested(&sp, &["odd1".into()]).unwrap();
+        sp.commit().unwrap();
+    }
+    tx.commit().unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM important WHERE mail_gmail_id='odd1'"), 1);
+}

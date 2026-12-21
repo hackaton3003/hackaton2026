@@ -1,2 +1,37 @@
 // Hebrew strings for this feature. Re-exported from ../../strings.he.ts.
-export const styHe = {} as const;
+// STY-4: signals only, never personality wording.
+export const styHe = {
+  styleTag: "שינוי בדפוס כתיבה",
+  distressTag: (score: number) => `מצוקה ${score}/10`,
+  moreSignals: (n: number) => `ועוד ${n}`,
+  panelTitle: "דפוס כתיבה",
+  loading: "טוען…",
+  hoursShort: "ש׳",
+  noBaseline: "אין עדיין בסיס",
+  noBaselineHint: (have: number, need: number) => `נדרשים לפחות ${need} מיילים מנותחים (יש ${have})`,
+  baselineN: (n: number) => `בסיס מ־${n} מיילים`,
+  colFeature: "מאפיין",
+  colMean: "ערך רגיל",
+  colStd: "טווח רגיל (±)",
+  recentFlags: "דגלים אחרונים",
+  noFlags: "אין דגלים",
+  loadError: "לא ניתן לטעון את נתוני דפוס הכתיבה",
+  features: {
+    char_len: "אורך (תווים)",
+    word_count: "מספר מילים",
+    avg_sentence_len: "אורך משפט ממוצע (מילים)",
+    newline_rate: "שבירות שורה (ל־100 תווים)",
+    ratio_he: "חלק העברית",
+    ratio_ar: "חלק הערבית",
+    ratio_en: "חלק האנגלית",
+    punct_rate: "סימני פיסוק (ל־100 תווים)",
+    exclaim_rate: "סימני קריאה (ל־100 תווים)",
+    question_rate: "סימני שאלה (ל־100 תווים)",
+    emoji_rate: "אימוג'י (ל־100 תווים)",
+    upper_ratio: "אותיות גדולות (לטינית)",
+    has_greeting: "פתיחה בברכה",
+    has_signoff: "חתימה",
+    send_hour: "שעת שליחה",
+    distress: "מצוקה",
+  } as Record<string, string>,
+} as const;
