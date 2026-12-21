@@ -176,6 +176,16 @@ fn area_level_uses_window_and_profile_fallback() {
 }
 
 #[test]
+fn hit_on_a_removed_area_falls_back_to_profile() {
+    // A run that read an older areas.json can leave a hit on an area that is gone.
+    let c = setup();
+    c.execute("INSERT INTO area_hit VALUES ('evil', 'a99', 'x')", []).unwrap();
+    let (_d, v) = build(&c);
+    let a = fs::read_to_string(v.join("Areas/אתר צפון.md")).unwrap();
+    assert!(a.contains("level: 7\nmails: 1\n"), "{a}");
+}
+
+#[test]
 fn code_block_cannot_be_closed_by_content() {
     let b = code_block("a\n````\n[[x]]");
     assert!(b.starts_with("`````text\n"));

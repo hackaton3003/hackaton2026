@@ -28,8 +28,9 @@ fn writes_areas_json_in_contract_shape() {
         json!({"areas": [{"id": "a1", "name": "אתר צפון", "aliases": ["אתר צפון", "North Site"]}]})
     );
     // atomic: no temp file left
-    let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
-    assert_eq!(names, vec!["areas.json"]);
+    let mut names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+    names.sort();
+    assert_eq!(names, vec!["areas.json", "people-context.json"]);
     // every id matches ^a[0-9]+$ (CONTRACT §3)
     save_areas(&c, &[a("a1", "אתר צפון", &[]), a("", "b", &[])], dir.path()).unwrap();
     for e in read_json(&dir.path().join("areas.json"))["areas"].as_array().unwrap() {
@@ -78,17 +79,60 @@ fn removed_area_clears_profiles_and_rewrites_people_context() {
 }
 
 #[test]
-fn ids_still_referenced_by_area_hits_are_not_reused() {
+fn ids_are_never_reused() {
     let c = db();
     save_areas_db(&c, &[a("", "א", &[]), a("", "ב", &[])]).unwrap();
-    mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
-    c.execute("INSERT INTO area_hit VALUES ('m1', 'a2', 'ב')", []).unwrap();
-    save_areas_db(&c, &[a("a1", "א", &[])]).unwrap(); // a2 removed, but old mails still name it
+    save_areas_db(&c, &[a("a1", "א", &[])]).unwrap(); // a2 removed, nothing refers to it
     let got = save_areas_db(&c, &[a("a1", "א", &[]), a("", "ג", &[])]).unwrap().areas;
-    assert_eq!(got[1].id, "a3", "old hits must not move to the new area");
+    assert_eq!(got[1].id, "a3", "a run still holding the old areas.json must not hit a new area");
+    // an id seen only in area hits (a run that read an older list) counts too
+    mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
     c.execute("INSERT INTO area_hit VALUES ('m1', 'a9', 'x')", []).unwrap();
     let got = save_areas_db(&c, &[a("a1", "א", &[]), a("a3", "ג", &[]), a("", "ד", &[])]).unwrap().areas;
     assert_eq!(got[2].id, "a10");
+}
+
+#[test]
+fn removing_an_area_removes_its_hits() {
+    let c = db();
+    save_areas_db(&c, &[a("", "א", &[]), a("", "ב", &[])]).unwrap();
+    mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
+    c.execute("INSERT INTO area_hit VALUES ('m1', 'a1', 'א'), ('m1', 'a2', 'ב')", []).unwrap();
+    save_areas_db(&c, &[a("a2", "ב", &[])]).unwrap();
+    let left: Vec<String> = c.prepare("SELECT area_id FROM area_hit").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(left, vec!["a2"]);
+}
+
+#[test]
+fn an_alias_belongs_to_one_area_only() {
+    let c = db();
+    assert_eq!(save_areas_db(&c, &[a("", "נמל צפוני", &["נמל"]), a("", "נמל", &[])]).unwrap_err(), err::SHARED_ALIAS);
+    assert_eq!(save_areas_db(&c, &[a("", "North", &["Port"]), a("", "South", &["port"])]).unwrap_err(), err::SHARED_ALIAS);
+    // with niqqud it is still the same text for AREA-2
+    assert_eq!(save_areas_db(&c, &[a("", "נמל", &[]), a("", "דרום", &["נָמָל"])]).unwrap_err(), err::SHARED_ALIAS);
+    assert!(query_areas(&c).unwrap().is_empty());
+}
+
+#[test]
+fn alias_of_only_marks_is_rejected() {
+    let c = db();
+    for bad in ["\u{0640}", "\u{05B4}", "\u{064E}\u{0640}", "\u{0301}"] {
+        assert_eq!(save_areas_db(&c, &[a("", "צפון", &[bad])]).unwrap_err(), err::EMPTY_ALIAS, "{bad:?}");
+    }
+    assert_eq!(save_areas_db(&c, &[a("", "\u{05B4}\u{05B4}", &[])]).unwrap_err(), err::EMPTY_ALIAS);
+    assert_eq!(match_form("נָמָל ـ Port"), "נמל port");
+}
+
+#[test]
+fn both_config_files_are_rewritten_on_every_save() {
+    let c = db();
+    let dir = tempfile::tempdir().unwrap();
+    save_areas(&c, &[a("", "צפון", &[])], dir.path()).unwrap();
+    std::fs::remove_file(dir.path().join("people-context.json")).unwrap();
+    std::fs::remove_file(dir.path().join("areas.json")).unwrap();
+    save_areas(&c, &[a("a1", "צפון", &[])], dir.path()).unwrap();
+    assert_eq!(read_json(&dir.path().join("people-context.json")), json!({"people": {}}));
+    assert!(dir.path().join("areas.json").exists());
 }
 
 #[test]
@@ -124,4 +168,26 @@ fn aliases_are_cleaned_and_deduplicated() {
     let got = save_areas_db(&c, &[a("", "  North \n Site ", &["north site", "", "  ", "\u{202E}evil\u{202C}", "Port\u{200B}", "PORT"])]).unwrap().areas;
     assert_eq!(got[0].name, "North Site");
     assert_eq!(got[0].aliases, vec!["North Site", "evil", "Port"]);
+}
+
+#[test]
+fn huge_ids_from_area_hits_are_ignored() {
+    // area_hit rows come from the VM's run.sqlite: untrusted.
+    let c = db();
+    mail(&c, "m1", "w@x", "2026-12-01T09:00:00+02:00", "{}", 0);
+    c.execute("INSERT INTO area_hit VALUES ('m1', 'a18446744073709551615', 'x')", []).unwrap();
+    c.execute("INSERT INTO area_hit VALUES ('m1', 'a9999999999', 'x')", []).unwrap();
+    let got = save_areas_db(&c, &[a("", "א", &[]), a("", "ב", &[])]).unwrap().areas;
+    assert_eq!((got[0].id.as_str(), got[1].id.as_str()), ("a1", "a2"));
+    // the largest valid number still can't wrap
+    c.execute("INSERT INTO area_hit VALUES ('m1', 'a999999999', 'x')", []).unwrap();
+    assert_eq!(save_areas_db(&c, &[a("a1", "א", &[]), a("a2", "ב", &[]), a("", "ג", &[])]).unwrap_err(), err::TOO_MANY_AREAS);
+    assert_eq!(query_areas(&c).unwrap().len(), 2);
+}
+
+#[test]
+fn invisible_format_characters_are_stripped() {
+    let c = db();
+    let got = save_areas_db(&c, &[a("", "צפון", &["\u{061C}الشمال", "No\u{00AD}rth", "S\u{2060}ite", "\u{E0041}x"])]).unwrap().areas;
+    assert_eq!(got[0].aliases, vec!["צפון", "الشمال", "North", "Site", "x"]);
 }

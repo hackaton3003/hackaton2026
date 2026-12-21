@@ -42,14 +42,31 @@ pub mod err {
     pub const BAD_ID: &str = "מזהה אזור לא תקין";
     pub const DUP_ID: &str = "אותו אזור מופיע פעמיים";
     pub const HAS_INCIDENTS: &str = "אי אפשר למחוק אזור שיש לו אירועים";
+    pub const EMPTY_ALIAS: &str = "כינוי חייב לכלול אותיות, לא רק ניקוד או סימנים";
+    pub const SHARED_ALIAS: &str = "הכינוי הזה כבר שייך לאזור אחר";
 }
+
+/// Area numbers stay below a billion: ids that the VM wrote into area hits are untrusted,
+/// and a huge one must not push (or overflow) the next id.
+const MAX_ID_DIGITS: usize = 9;
 
 fn id_num(id: &str) -> Option<u64> {
     let digits = id.strip_prefix('a')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() || digits.len() > MAX_ID_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Unicode format (Cf) and other invisible characters that would make an alias look right but
+/// never match the VM's normalised text (AREA-2): soft hyphen, combining grapheme joiner,
+/// Arabic letter mark, Hangul fillers, Mongolian vowel separator, zero-width and bidi marks,
+/// word joiner and invisible operators, BOM, interlinear annotation, tags.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
 }
 
 /// Collapse whitespace and drop control, zero-width and bidi-override characters (they would
@@ -58,9 +75,29 @@ fn clean_text(s: &str) -> String {
     let kept: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .filter(|c| !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
+        .filter(|c| !is_invisible(*c))
         .collect();
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The text AREA-2 / IMP-2 compares: lower case, without niqqud and Hebrew cantillation,
+/// Arabic harakat and tatweel, or other combining marks. Used here to reject aliases that
+/// match nothing but would match everything once normalised to "", and to find aliases that
+/// two areas share.
+pub fn match_form(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !matches!(c,
+                '\u{0300}'..='\u{036F}' | '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}' | '\u{05C2}' | '\u{05C4}' | '\u{05C5}' | '\u{05C7}'
+                | '\u{0610}'..='\u{061A}' | '\u{0640}' | '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06DC}' | '\u{06DF}'..='\u{06E4}'
+                | '\u{06E7}' | '\u{06E8}' | '\u{06EA}'..='\u{06ED}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}')
+        })
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Validate and normalise the editor's list. The name is always one of the aliases (as in the
@@ -72,6 +109,9 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
     let mut out = Vec::with_capacity(list.len());
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
+    // match form -> index of the area that has it: one alias text belongs to one area only,
+    // or a mail naming it would count in both (AREA-3, INC-1).
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for a in list {
         let id = a.id.trim().to_string();
         if !id.is_empty() {
@@ -92,7 +132,7 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
         if !names.insert(name.to_lowercase()) {
             return Err(err::DUP_NAME.into());
         }
-        let mut seen = HashSet::new();
+        let me = out.len();
         let mut aliases = Vec::new();
         for al in std::iter::once(&name).chain(a.aliases.iter()) {
             let al = clean_text(al);
@@ -102,8 +142,17 @@ pub fn clean_areas(list: &[Area]) -> Result<Vec<Area>, String> {
             if al.chars().count() > MAX_ALIAS {
                 return Err(err::LONG_ALIAS.into());
             }
-            if seen.insert(al.to_lowercase()) {
-                aliases.push(al);
+            let key = match_form(&al);
+            if key.is_empty() {
+                return Err(err::EMPTY_ALIAS.into());
+            }
+            match owner.get(&key) {
+                Some(&o) if o != me => return Err(err::SHARED_ALIAS.into()),
+                Some(_) => {} // same text twice in one area: keep the first
+                None => {
+                    owner.insert(key, me);
+                    aliases.push(al);
+                }
             }
         }
         if aliases.len() > MAX_ALIASES {
@@ -128,11 +177,14 @@ pub fn query_areas(c: &Connection) -> rusqlite::Result<Vec<Area>> {
     Ok(areas)
 }
 
-/// Highest area number in use, including ids that only survive in area hits or incidents, so
-/// old mails that named a removed area never move to a new one. (A removed id that nothing
-/// refers to any more may be handed out again: profiles were cleared, aliases cascaded.)
+/// D's own row in `settings`: the highest area number ever handed out. Ids are never reused,
+/// so a run still in flight with an older areas.json can't put its hits on a new area.
+const LAST_ID_KEY: &str = "area_last_id";
+
+/// Highest area number ever used: the stored mark, and any id still in area, area hits or
+/// incidents (area hits come from the VM and are untrusted: only `a` + up to 9 digits counts).
 fn max_used_id(c: &Connection) -> rusqlite::Result<u64> {
-    let mut max = 0;
+    let mut max = crate::db::get_setting(c, LAST_ID_KEY)?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     for sql in ["SELECT id FROM area", "SELECT DISTINCT area_id FROM area_hit", "SELECT DISTINCT area_id FROM incident"] {
         let ids: Vec<String> = c.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         max = ids.iter().filter_map(|i| id_num(i)).fold(max, u64::max);
@@ -140,11 +192,11 @@ fn max_used_id(c: &Connection) -> rusqlite::Result<u64> {
     Ok(max)
 }
 
-/// What `save_areas_db` did, so the caller knows which config files to rewrite.
+/// What `save_areas_db` did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Saved {
     pub areas: Vec<Area>,
-    /// People whose current area was removed (now NULL): people-context.json must be rewritten.
+    /// People whose current area was removed (now NULL).
     pub cleared_profiles: usize,
 }
 
@@ -167,19 +219,22 @@ pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> 
             return Err(err::HAS_INCIDENTS.into());
         }
     }
+    let mut next = max_used_id(&tx).map_err(e)?;
     let mut cleared = 0;
     for id in &removed {
         cleared += tx.execute("UPDATE person SET current_area_id = NULL WHERE current_area_id = ?1", [id]).map_err(e)?;
+        // The mails that named it now fall back to their sender's area (AREA-2b), and
+        // incidents can't be grouped on an area that is gone (incident.area_id is a FK).
+        tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [id]).map_err(e)?;
         tx.execute("DELETE FROM area WHERE id = ?1", [id]).map_err(e)?; // aliases cascade
     }
     // Names are UNIQUE: park the kept ones first, so swapping two names doesn't collide.
     for id in &keep {
         tx.execute("UPDATE area SET name = char(1) || id WHERE id = ?1", [id]).map_err(e)?;
     }
-    let mut next = max_used_id(&tx).map_err(e)?;
     for mut a in list {
         if a.id.is_empty() {
-            next += 1;
+            next = next.checked_add(1).filter(|n| *n < 10u64.pow(MAX_ID_DIGITS as u32)).ok_or_else(|| err::TOO_MANY_AREAS.to_string())?;
             a.id = format!("a{next}");
             tx.execute("INSERT INTO area(id, name) VALUES (?1, ?2)", params![a.id, a.name]).map_err(e)?;
         } else {
@@ -190,6 +245,7 @@ pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> 
             tx.execute("INSERT INTO area_alias(area_id, alias) VALUES (?1, ?2)", params![a.id, al]).map_err(e)?;
         }
     }
+    tx.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)", params![LAST_ID_KEY, next.to_string()]).map_err(e)?;
     tx.commit().map_err(e)?;
     Ok(Saved { areas: query_areas(conn).map_err(e)?, cleared_profiles: cleared })
 }
@@ -205,14 +261,15 @@ pub fn write_areas_json(conn: &Connection, config_dir: &Path) -> Result<(), Stri
 }
 
 /// DB first, then the files the VM reads. If a file write fails, the DB is already saved and
-/// the error says which file; the next save writes it again.
+/// the error says which file; the next save writes both again.
 pub fn save_areas(conn: &Connection, list: &[Area], config_dir: &Path) -> Result<Vec<Area>, String> {
     let saved = save_areas_db(conn, list)?;
+    // Both files on every save, so a failed write is repaired by the next save. People first:
+    // a profile must never point at an area that areas.json no longer lists (a removed id
+    // still listed for a moment is harmless).
+    let v = configfiles::people_context_value(conn).map_err(e)?;
+    configfiles::write_json_atomic(&config_dir.join("people-context.json"), &v).map_err(|err| format!("people-context.json: {err}"))?;
     write_areas_json(conn, config_dir)?;
-    if saved.cleared_profiles > 0 {
-        let v = configfiles::people_context_value(conn).map_err(e)?;
-        configfiles::write_json_atomic(&config_dir.join("people-context.json"), &v).map_err(|err| format!("people-context.json: {err}"))?;
-    }
     Ok(saved.areas)
 }
 
