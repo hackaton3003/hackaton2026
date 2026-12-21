@@ -15,6 +15,7 @@ import { cn, formatBytes } from "@/lib/utils";
 import { he } from "@/strings.he";
 import { burnApi, LABEL_RE } from "./api";
 import { badLabelChar, errorText, weekRange } from "./format";
+import { showsProgress, seriesNext } from "./flow";
 import { labelAfterPick, suggestLabel } from "./label";
 import { burnStore, useBurnState, type BurnState } from "./store";
 import { burnHe } from "./strings.he";
@@ -50,8 +51,10 @@ function PersonBurnPanel({ email }: { email: string }) {
   const person = people.data?.find((p) => p.email === email);
   const named = !!person?.name?.trim();
   const active = burn.status === "starting" || burn.status === "running";
-  // starting too: a retry or "verify again" must not flash back to the form (and lose focus) until it runs
-  const showProgress = mine && (burn.status === "starting" || burn.status === "running" || burn.status === "done");
+  // A retry or "verify again" starts from the progress panel and stays on it (no flash back to the form and
+  // no lost focus). A first start stays on the form until start_burn answers: it may ask the one re-burn
+  // question (BRN-5) or refuse, and the panel must not flash before that.
+  const showProgress = mine && showsProgress(burn.status, burn.retrying);
   const busyElsewhere = !mine && (active || burn.status === "confirm");
 
   function closeResult() {
@@ -240,7 +243,9 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
   const [includeBurned, setIncludeBurned] = useState(false);
   const [askInclude, setAskInclude] = useState(false); // the BRN-5 question for the tick box
   // While a week is burned over several discs the backend knows the next one (numbering and size).
-  const next = week.next;
+  // A series is only a series with more than one disc: after a failed single disc the week is a plain
+  // week again (the form says "burn", not "disc 1 of 1", and "include burned" is offered).
+  const next = seriesNext(week.next);
   const canInclude = week.already_burned > 0 && week.unburned_count > 0 && !next;
   const whole = !next && ((canInclude && includeBurned) || week.unburned_count === 0);
   // What this burn takes: the next disc of a running series, the whole week for a re-burn, else what is
@@ -258,6 +263,13 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
   useEffect(() => {
     if (asking) focus("yes");
   }, [asking]);
+  // start_burn said no: the form is still here with what the operator set (label, "include burned"); the
+  // focus goes back to the button that was pressed, next to the error.
+  const refused = mine && burn.status === "refused";
+  useEffect(() => {
+    if (refused) focus("submit");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refused]);
 
   function noReburn() {
     // Only this form's question: dismiss() would also wipe another person's finished result.
@@ -445,7 +457,7 @@ function BurnProgress({ burn, onNext, onClose }: { burn: BurnState; onNext: () =
 
   const retry = (verifyOnly = false) => {
     if (burn.email && burn.week_start) {
-      void burnStore.start(burn.email, burn.week_start, burn.label, burn.confirm_reburn, verifyOnly);
+      void burnStore.start(burn.email, burn.week_start, burn.label, burn.confirm_reburn, verifyOnly, true);
     }
   };
 
@@ -550,12 +562,13 @@ function BurnProgress({ burn, onNext, onClose }: { burn: BurnState; onNext: () =
             {burnHe.reinsertTitle}
           </p>
           <p className="text-sm">{burnHe.reinsertHint}</p>
+          <p className="text-sm text-muted-foreground">{burnHe.closeUnverifiedNote}</p>
           <div className="flex gap-2">
             <Button size="sm" onClick={() => retry(true)}>
               <RotateCcw aria-hidden />
               {burnHe.verifyAgain}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => void onCloseWaiting()}>{burnHe.close}</Button>
+            <Button size="sm" variant="outline" onClick={() => void onCloseWaiting()}>{burnHe.closeUnverified}</Button>
           </div>
           {cancelError && <ErrorState message={cancelError} />}
         </div>

@@ -26,13 +26,15 @@ export interface BurnState {
   phase: BurnPhase | null;
   percent: number;
   result: BurnDoneEvent | null;
+  /** The start came from the progress panel (Retry, verify again): it stays on the panel, not the form. */
+  retrying: boolean;
   /** Counts finished burns, so lists reload once per burn. */
   finished: number;
 }
 
 const IDLE: Omit<BurnState, "finished"> = {
   status: "idle", email: null, week_start: null, label: "", confirm_reburn: false, reburn_n: 0, error: null,
-  started: null, phase: null, percent: 0, result: null,
+  started: null, phase: null, percent: 0, result: null, retrying: false,
 };
 
 let state: BurnState = { ...IDLE, finished: 0 };
@@ -74,12 +76,12 @@ export const burnStore = {
     };
   },
   /** `verifyOnly`: the retry after reinsert_disc, which only reads the written disc back. */
-  async start(email: string, week_start: string, label: string, confirm_reburn: boolean, verifyOnly = false) {
+  async start(email: string, week_start: string, label: string, confirm_reburn: boolean, verifyOnly = false, retrying = false) {
     if (active()) return;
     const gen = ++generation;
     const current = () => gen === generation && state.email === email && state.week_start === week_start;
     // Verifying again: staging, ISO and burn are behind us, so they show as done from the start.
-    set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn, ...(verifyOnly ? { phase: "verify" as const } : {}) });
+    set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn, retrying, ...(verifyOnly ? { phase: "verify" as const } : {}) });
     try {
       const s = await burnApi.startBurn(email, week_start, label, confirm_reburn, verifyOnly);
       if (current()) set({ started: s, status: state.status === "starting" ? "running" : state.status });
