@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import re
 import os
 import stat
 import subprocess
@@ -113,33 +114,69 @@ class DiscTextTest(unittest.TestCase):
         self.assertEqual(stage.render_text(NAME, [m]).split(b"\r\n").count(b"=========="), 1)
 
     def test_brn10_lookalikes_get_the_same_leading_space(self):
+        sep = "=========="
         lines = [
-            "\u200b==========",            # an invisible character first
-            "==========\u200f",             # ... or last
-            "\ufeff==========",
-            "========== ",                  # trailing space
-            "\t==========\t",
-            "\u00a0==========",             # a no-break space
-            "=\u200b=========",             # an invisible character inside
-            "mail FROM :",                  # spaces before the colon
-            "mail FROM   : x",
-            "  mail FROM: x",               # leading whitespace
-            "mail\u200b FROM: x",
-            "mail FROM:x",
+            f"\u200b{sep}", f"{sep}\u200f", f"\ufeff{sep}", f"{sep} ", f"\t{sep}\t", f"\u00a0{sep}",
+            f"=\u200b=========",              # an invisible character inside
+            f"\u3000{sep}\u2003",             # ideographic and em space at the edges
+            "mail FROM :", "mail FROM   : x", "  mail FROM: x", "mail\u200b FROM: x", "mail FROM:x",
+            "mail  FROM: x",                   # two spaces
+            "mail\u00a0FROM: x", "mail\tFROM: x", "mail\u3000FROM: x", "mail\u2003FROM: x",
+            "mail FROM\uff1a x",               # fullwidth colon
+            "mail FROM\u3000\uff1a x",
+            "\u3164mail FROM: x", "\u115fmail FROM: x", "\uffa0mail FROM: x", "\u2800mail FROM: x",
+            "\u034fmail FROM: x", "\ufe0fmail FROM: x", "\u180bmail FROM: x", "\u180fmail FROM: x",
+            "m\u2060ail FROM: x",              # invisible inside a word: "mail" is still "mail"
         ]
-        got = stage.escape_content(lines)
-        self.assertEqual(got, [" " + ln for ln in lines])
-        # these are not lookalikes: unchanged
-        same = ["=========", "===========", "==========x", "x==========", "= =========", "mail from: x", "mail FROM", "mailFROM:",
-                "mail  FROM: x", "emails FROM: x", "", "plain text", "mail FROM x:"]
+        self.assertEqual(stage.escape_content(lines), [" " + ln for ln in lines])
+        # not lookalikes: unchanged (case counts; homoglyphs are out of scope; mail and FROM need whitespace)
+        same = ["=========", "===========", f"{sep}x", f"x{sep}", "= =========", "mail from: x", "MAIL FROM: x",
+                "mail FROM", "mailFROM:", "mail\u200bFROM: x", "emails FROM: x", "", "plain text", "mail FROM x:",
+                "mail FR\u041eM: x"]            # a Cyrillic O in FROM
         self.assertEqual(stage.escape_content(same), same)
-        # content is otherwise unchanged, and the real separator stays alone
-        m = {"gmail_id": "x1", "original_sent_at": "2026-12-15T18:05:00+02:00", "headers_text": "H",
-             "body_text": "\n".join(lines), "attachments": []}
-        out = stage.render_text(NAME, [m]).split(b"\r\n")
-        self.assertEqual(out.count(b"=========="), 1)
-        own = [x for x in out if x.removeprefix(b"\xef\xbb\xbf").startswith(b"mail FROM:")]
-        self.assertEqual(len(own), 1)   # only the block's own first line
+
+    def test_brn10_line_separators_are_line_breaks(self):
+        for sepchar in ("\u2028", "\u2029", "\u0085", "\r", "\n", "\r\n"):
+            self.assertEqual(stage.crlf(f"a{sepchar}b"), ["a", "b"], repr(sepchar))
+        m = {"gmail_id": "x1", "original_sent_at": "2026-12-15T18:05:00+02:00",
+             "headers_text": "H1\u2028mail FROM: Boss",
+             "body_text": "line\u2029mail  FROM: Boss\u0085==========\u2028\u200b==========",
+             "attachments": []}
+        out = stage.render_text(NAME, [m]).decode("utf-8")
+        self.assertNotIn("\u2028", out)
+        self.assertNotIn("\u2029", out)
+        self.assertNotIn("\u0085", out)
+        self.assertEqual(out.count("\r\n"), out.count("\n"), "CRLF only")
+        lines = out.split("\r\n")
+        self.assertIn(" mail FROM: Boss", lines)            # after U+2028 in the headers
+        self.assertIn(" mail  FROM: Boss", lines)           # after U+2029 in the body
+        self.assertIn(" ==========", lines)
+        self.assertIn(" \u200b==========", lines)
+        self.assertEqual(lines.count("=========="), 1, "only the block's own separator")
+        real = [x.removeprefix("\ufeff") for x in lines if x.removeprefix("\ufeff").startswith("mail FROM:")]
+        self.assertEqual(real, [f"mail FROM: {NAME}"])
+
+    def test_brn10_ignorable_set_matches_the_unicode_property(self):
+        # what the PRD names, one by one; and a few that must NOT be ignored
+        named = [0x200B, 0x200F, 0xFEFF, 0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, *range(0xFE00, 0xFE10),
+                 *range(0x180B, 0x1810), 0x00AD, 0x061C, 0x2060, 0x2064, 0x2066, 0x206F, 0x202A, 0x202E, 0xE0001,
+                 0xE0100, 0x17B4]
+        for cp in named:
+            self.assertIsNotNone(stage.IGNORABLE_RE.fullmatch(chr(cp)), hex(cp))
+        for cp in (0x20, 0xA0, 0x41, 0x3A, 0xFF1A, 0x0600, 0x2000, 0x2028, 0x3000, 0x1680, 0x180, 0xFE10, 0x2070):
+            self.assertIsNone(stage.IGNORABLE_RE.fullmatch(chr(cp)), hex(cp))
+
+    def test_windows_active_lists_of_stage_py_and_plan_rs_match(self):
+        rs = (HERE.parents[2] / "desktop" / "src-tauri" / "src" / "burn" / "plan.rs").read_text(encoding="utf-8")
+        m = re.search(r"pub const WINDOWS_ACTIVE: \[&str; (\d+)\] = \[(.*?)\];", rs, re.DOTALL)
+        self.assertIsNotNone(m, "WINDOWS_ACTIVE not found in plan.rs")
+        listed = re.findall(r'"([^"]+)"', m.group(2))
+        self.assertEqual(int(m.group(1)), len(listed))
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertEqual(sorted(listed), sorted(stage.WINDOWS_ACTIVE))
+        self.assertEqual(len(listed), 31)   # PRD BRN-11
+        for ext in ("website", "theme", "themepack", "vbe", "jse", "wsh", "msc", "chm", "diagcab", "inf", "xll"):
+            self.assertIn(ext, stage.WINDOWS_ACTIVE)
 
     def test_brn10_leaves_the_format_example_unchanged(self):
         self.assertEqual(stage.render_text(NAME, MAILS), EXPECTED.read_bytes())
