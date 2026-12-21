@@ -14,7 +14,8 @@ import { useAsync } from "@/hooks/useAsync";
 import { cn, formatBytes } from "@/lib/utils";
 import { he } from "@/strings.he";
 import { burnApi, LABEL_RE } from "./api";
-import { badLabelChar, errorText, suggestLabel, weekRange } from "./format";
+import { badLabelChar, errorText, weekRange } from "./format";
+import { labelAfterPick, suggestLabel } from "./label";
 import { burnStore, useBurnState, type BurnState } from "./store";
 import { burnHe } from "./strings.he";
 import { BURN_PHASES, type WeekSummary } from "./types";
@@ -115,9 +116,11 @@ function PersonBurnPanel({ email }: { email: string }) {
             locked={mine && burn.status !== "idle" && burn.status !== "refused"}
             onSelect={(w) => {
               setSelected(w);
+              // the previous suggestion is read now: the updater below runs after the ref has moved on
+              const previous = suggested.current;
               const next = suggestLabel(w);
-              setLabel((cur) => (cur === "" || cur === suggested.current ? next : cur));
               suggested.current = next;
+              setLabel((cur) => labelAfterPick(cur, previous, next));
               if (mine && burn.status === "refused") burnStore.dismiss();
             }}
             detail={(w) =>

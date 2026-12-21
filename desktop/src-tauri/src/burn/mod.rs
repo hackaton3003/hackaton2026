@@ -94,9 +94,13 @@ pub struct BurnStarted {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_weeks(state: State<'_, AppState>, email: String) -> Result<Vec<WeekSummary>, String> {
     clean_stale_plans();
-    let conn = state.conn()?;
-    let mut weeks = store::week_summaries(&conn, &email)?;
-    if let Some((week, next)) = BURNER.next_disc(&conn, &email) {
+    // One lock order for the burn code: the burner's own lock first, then the database (`Burner::start`
+    // does that). So the connection is let go before `next_disc` runs, and `next_disc` takes it itself.
+    let mut weeks = {
+        let conn = state.conn()?;
+        store::week_summaries(&conn, &email)?
+    };
+    if let Some((week, next)) = BURNER.next_disc(|| state.conn(), &email) {
         if let Some(w) = weeks.iter_mut().find(|w| w.week_start == week) {
             w.next = Some(next);
         }

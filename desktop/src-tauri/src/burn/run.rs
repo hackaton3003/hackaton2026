@@ -7,6 +7,10 @@
 //!
 //! Mails count as burned only on an `ok` disc, i.e. after `burn.sh` verified the read-back (BRN-8). Every
 //! other end is recorded as a `bad` disc with its reason, so the history shows every attempt (Q7), except
+//! Lock order, for every function here and in mod.rs: the burner's `inner` first, then the database
+//! (`start` reads the database while it holds `inner`). Nothing may take `inner` while it holds the
+//! connection; `next_disc` therefore asks for the connection itself, after letting `inner` go.
+//!
 //! `reinsert_disc`: the disc was written but could not be read yet. That is not a bad disc, so no row is
 //! written and the next `start_burn` for the same person, week and label runs `burn.sh` on the same plan
 //! file, which then only verifies (host/burn.sh).
@@ -422,12 +426,22 @@ impl Burner {
 
     /// The week of this person that is being burned over several discs, and what its next disc is.
     /// None when no such session is going on (it ended, expired, or the week is done).
-    pub fn next_disc(&self, conn: &Connection, email: &str) -> Option<(String, NextDisc)> {
+    ///
+    /// LOCK ORDER (one for the whole module): `inner` first, then the database. `start` holds `inner` while
+    /// it reads the database, so a caller must never hold the connection while it takes `inner`. This reads
+    /// the session under `inner`, lets go of it, and only then asks `db` for the connection: pass a closure
+    /// that locks it (`|| state.conn()`), not a guard you already hold.
+    pub fn next_disc<'a>(
+        &self,
+        db: impl FnOnce() -> Result<MutexGuard<'a, Connection>, String>,
+        email: &str,
+    ) -> Option<(String, NextDisc)> {
         let session = {
             let inner = lock(&self.inner);
             inner.session.clone().filter(|s| s.email == email && s.at.elapsed() < SESSION_TTL)?
-        };
-        let p = prepare(conn, Some(&session), email, &session.week_start, false).ok()?;
+        }; // `inner` is released here
+        let conn = db().ok()?;
+        let p = prepare(&conn, Some(&session), email, &session.week_start, false).ok()?;
         let disc = p.plan.discs.first()?;
         Some((
             session.week_start,
@@ -1023,6 +1037,65 @@ mod tests {
     }
 
     #[test]
+    fn list_weeks_and_start_at_the_same_time_do_not_deadlock() {
+        // `start` holds `inner` and then the database; `list_weeks` reads the session under `inner`, lets go,
+        // and only then takes the database (CONTRACT: one lock order). A week that never starts keeps both
+        // paths cheap; each path runs many times on its own thread.
+        let r = rig(&ok_script());
+        let (burner, env) = (Arc::new(Burner::new()), r.env.clone()); // the rig's receiver can't be shared
+        {
+            // a live session, so next_disc really goes through both locks
+            let mut inner = lock(&burner.inner);
+            inner.session = Some(Session {
+                email: "noa@example.com".into(),
+                week_start: "2026-12-13".into(),
+                since: 0,
+                reburn: false,
+                at: Instant::now(),
+            });
+        }
+        // Deterministic part: when next_disc asks for the connection, the burner's lock is already free.
+        // (With it held, a start holding the lock and waiting for the connection would deadlock with it.)
+        let asked = std::cell::Cell::new(false);
+        let got = burner.next_disc(
+            || {
+                asked.set(true);
+                assert!(burner.inner.try_lock().is_ok(), "next_disc took the connection while holding `inner`");
+                db(&env)
+            },
+            "noa@example.com",
+        );
+        assert!(asked.get(), "the session was read, then the connection asked for");
+        let _ = got;
+        let (tx, rx) = mpsc::channel();
+        let mut workers = Vec::new();
+        for kind in 0..2 {
+            let (burner, env, tx) = (Arc::clone(&burner), env.clone(), tx.clone());
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..300 {
+                    if kind == 0 {
+                        // the list reload: what list_weeks does
+                        let _ = burner.next_disc(|| db(&env), "noa@example.com");
+                        drop(db(&env)); // week_summaries holds only the connection
+                    } else {
+                        // pressing Burn on a week with no mail: refused after reading the database under `inner`
+                        let e = burner.start(&env, "noa@example.com", "2026-01-04", "W", false).unwrap_err();
+                        assert!(e.starts_with("unknown_week"), "{e}");
+                    }
+                }
+                tx.send(kind).unwrap();
+            }));
+        }
+        drop(tx);
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(30)).expect("deadlock: list_weeks and start_burn blocked each other");
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+    }
+
+    #[test]
     fn closing_the_notice_lets_the_waiting_disc_go() {
         let r = rig("echo 'RESULT bad reinsert_disc'; exit 1");
         let first = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
@@ -1053,7 +1126,7 @@ mod tests {
             conn.execute("UPDATE attachment SET size = 3000000000", []).unwrap();
             add_mail(&conn, "m3", "noa@example.com", "2026-12-13", "2026-12-16T10:00:00+02:00", &[("b.jpg", "Image", 3_000_000_000)]);
         }
-        let next = |r: &Rig| r.burner.next_disc(&r.env.db.lock().unwrap(), "noa@example.com");
+        let next = |r: &Rig| r.burner.next_disc(|| db(&r.env), "noa@example.com");
         assert_eq!(next(&r), None, "no session yet");
         r.burner.start(&r.env, "noa@example.com", "2026-12-13", "D1", false).unwrap();
         assert!(done(&r).ok);
