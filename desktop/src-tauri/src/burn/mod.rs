@@ -61,6 +61,10 @@ pub struct WeekSummary {
     pub all_discs: i64,
     /// Set when the unburned mails can't be planned, e.g. `mail_too_large:<gmail_id>: ...`.
     pub plan_error: Option<String>,
+    /// Set when the whole week can't be planned (a re-burn takes all of it).
+    pub all_plan_error: Option<String>,
+    /// Set while this week is being burned over several discs: the next disc, as `start_burn` will number it.
+    pub next: Option<run::NextDisc>,
 }
 
 /// One burned disc, ok or bad (spec §5.6).
@@ -91,7 +95,13 @@ pub struct BurnStarted {
 pub async fn list_weeks(state: State<'_, AppState>, email: String) -> Result<Vec<WeekSummary>, String> {
     clean_stale_plans();
     let conn = state.conn()?;
-    store::week_summaries(&conn, &email)
+    let mut weeks = store::week_summaries(&conn, &email)?;
+    if let Some((week, next)) = BURNER.next_disc(&conn, &email) {
+        if let Some(w) = weeks.iter_mut().find(|w| w.week_start == week) {
+            w.next = Some(next);
+        }
+    }
+    Ok(weeks)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -102,6 +112,7 @@ pub async fn start_burn(
     week_start: String,
     label: String,
     confirm_reburn: bool,
+    verify_only: bool,
 ) -> Result<BurnStarted, String> {
     let env = run::Env {
         db: Arc::clone(&state.db),
@@ -116,7 +127,12 @@ pub async fn start_burn(
         },
     };
     clean_stale_plans();
-    BURNER.start(&env, &email, &week_start, &label, confirm_reburn)
+    if verify_only {
+        // the retry after reinsert_disc: only reads the written disc back; refused when none waits
+        BURNER.verify(&env, &email, &week_start, &label)
+    } else {
+        BURNER.start(&env, &email, &week_start, &label, confirm_reburn)
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
