@@ -1,0 +1,44 @@
+﻿mail FROM: נועה
+date and time: 13/12/2026 09:41
++ 1 pictures
+Image1Fromנועה.jpg
+
+Details Gmail Added
+Delivered-To: hackaton1001@example.com
+Received: by 2002:a05:6a10:1 with SMTP id x; Sun, 13 Dec 2026
+ 09:41:07 +0200
+From: =?utf-8?b?16DXldei15Q=?= <hackaton2002@example.com>
+Subject: =?utf-8?b?16rXnteV16DXlA==?=
+
+THE MAIL ITSELF
+שלום רב,
+
+תמונה מצורפת.
+
+בברכה, נועה
+==========
+mail FROM: נועה
+date and time: 15/12/2026 18:05
++ 0 files
+
+Details Gmail Added
+From: =?utf-8?b?16DXldei15Q=?= <hackaton2002@example.com>
+Subject: no attachments
+
+THE MAIL ITSELF
+short text
+second line
+==========
+mail FROM: נועה
+date and time: 19/12/2026 23:59
++ 2 pictures + 1 videos + 1 PDFs + 1 other files
+Image2Fromנועה.png, Image3Fromנועה.jpg, Video1Fromנועה.mp4, PDF1Fromנועה.pdf, File1Fromנועה.docx
+
+Details Gmail Added
+Delivered-To: hackaton1001@example.com
+From: Forwarder <hackaton4004@example.com>
+Subject: Fwd: report
+
+THE MAIL ITSELF
+the innermost original text
+==========
