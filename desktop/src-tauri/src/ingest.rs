@@ -466,7 +466,7 @@ fn read_run(run_dir: &Path) -> Result<RunData, Fail> {
                 original_sent_at: txt(x, 4)?,
                 date_source: txt(x, 5)?,
                 week_start: txt(x, 6)?,
-                internal_date: x.get(7).unwrap_or(None),
+                internal_date: x.get(7)?, // a wrong type fails the run as invalid (schema), never None
                 subject: txt(x, 8)?,
                 raw_path: PathBuf::new(),
                 headers_text: txt(x, 9)?,

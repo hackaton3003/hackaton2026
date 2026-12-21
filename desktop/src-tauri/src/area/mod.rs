@@ -202,8 +202,11 @@ pub fn clean_areas(list: &[Area], saved: &[Area]) -> Result<Vec<Area>, String> {
                 return Err(about(err::LONG_ALIAS, &al, &name));
             }
             let is_new = !known.contains(&(id.as_str(), al.as_str()));
-            let key = match_form(&al);
-            if is_new && key.trim().is_empty() {
+            // match_form is an exact copy of the VM's normalize(), which keeps edge spaces
+            // ("ـ Port" -> " port"). The checks use the trimmed key: every mail containing
+            // " port" also contains "port", so the two would double count, and spaces aren't letters.
+            let key = match_form(&al).trim().to_string();
+            if is_new && key.is_empty() {
                 return Err(about(err::EMPTY_ALIAS, &al, &name));
             }
             if is_new && key.chars().filter(|c| c.is_alphabetic()).count() < MIN_ALIAS_LETTERS {
@@ -446,6 +449,9 @@ pub const AREA_MAILS_LIMIT: usize = 200;
 /// as the earlier of the current time and the mail's ingest time: clamping to the current time
 /// alone would make a future-dated mail look brand new on every evaluation, so it would never
 /// leave the window. `None` if no time is usable.
+// PRD AREA-3 clamps internal_date to "no later than now". It is clamped to the earlier of now
+// and the first ingest time here, which also meets that and keeps a future value from a
+// compromised run from pinning an area (the same reason as the fixture-mode clamp).
 pub fn received_at(
     internal_ms: Option<i64>,
     sent_raw: &str,

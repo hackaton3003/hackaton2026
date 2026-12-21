@@ -124,12 +124,12 @@ pub fn week_summaries(conn: &Connection, email: &str) -> Result<Vec<WeekSummary>
             }
         }
         // What a whole-week re-burn (BRN-5) would take. The same plan as above when nothing is burned yet.
-        let (all_bytes, all_discs) = if already_burned == 0 {
-            (unburned_bytes, discs_needed)
+        let (all_bytes, all_discs, all_plan_error) = if already_burned == 0 {
+            (unburned_bytes, discs_needed, plan_error.clone())
         } else {
             match plan_week(Some(name.as_deref().unwrap_or(ESTIMATE_NAME)), everything, PAYLOAD_LIMIT) {
-                Ok(p) => (p.discs.iter().map(|d| d.bytes as i64).sum(), p.discs.len() as i64),
-                Err(_) => (0, 0), // the UI then shows no figure
+                Ok(p) => (p.discs.iter().map(|d| d.bytes as i64).sum(), p.discs.len() as i64, None),
+                Err(e) => (0, 0, Some(e.to_string())),
             }
         };
         out.push(WeekSummary {
@@ -142,6 +142,8 @@ pub fn week_summaries(conn: &Connection, email: &str) -> Result<Vec<WeekSummary>
             all_bytes,
             all_discs,
             plan_error,
+            all_plan_error,
+            next: None,
         });
     }
     Ok(out)
