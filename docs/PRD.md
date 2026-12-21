@@ -261,3 +261,8 @@ Approved by the PO on 2026-12-21. It adds to §6.1: the silent protections stay,
 | INJ-2 | A hit adds a fifth importance trigger, `injection`. The mail is important, with the tag **"ניסיון הטעיה"** and a fixed Hebrew reason naming the family (never the matched mail text). Banner, notification, sound and phone push behave as for the other triggers. The model's scores are still computed and shown, and the model can't cancel the trigger. |
 | INJ-3 | The scan is deterministic and fast (under 5 ms per typical mail). Every `inject-*` demo fixture must get the trigger, and the ordinary demo fixtures (the seeds and the normal cases) must not. The eval reports both. |
 | INJ-4 | The vault (12.5) records only that a mail has the trigger and its family, never the matched text. |
+
+### 12.8 Deferred until after the demo
+The operator asked for these on the demo PC on 2026-12-21. The PO decided the same day: **not before the freeze**. They are not requirements yet. Each needs a spec and approval first.
+- **Inbox tab "New":** mails not yet opened in the app. Opening a mail removes it from New, and it stays in All. This would need an opened mark (a migration) and changes to the Inbox screen and the list.
+- **Full Hebrew translation of the mail body:** the translation would come only from the VM's analysis, never from the host or the app (§6.1). It would need a new run-schema field, a token cap and truncation rule, an eval, and the injection guard applied to the translated text.
