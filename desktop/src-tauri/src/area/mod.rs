@@ -331,6 +331,9 @@ pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> 
         // The mails that named it now fall back to their sender's area (AREA-2b), and
         // incidents can't be grouped on an area that is gone (incident.area_id is a FK).
         tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [id]).map_err(db)?;
+        // mail.profile_area_id is a FK with no ON DELETE (Migration 003): those mails no
+        // longer have an area.
+        tx.execute("UPDATE mail SET profile_area_id = NULL WHERE profile_area_id = ?1", [id]).map_err(db)?;
         // mail.profile_area_id (Migration 003) is a FK too: the area at arrival of a removed
         // area is cleared like its hits, else the DELETE below fails with a FOREIGN KEY error.
         tx.execute("UPDATE mail SET profile_area_id = NULL WHERE profile_area_id = ?1", [id]).map_err(db)?;
@@ -439,7 +442,7 @@ pub struct AreaMail {
     pub summary_he: Option<String>,
     pub original_sent_at: String,
     pub threat: Option<i64>,
-    /// "mail" (an alias was named) or "profile" (AREA-2b: the sender's current area).
+    /// "mail" (an alias was named) or "profile" (AREA-2b: the sender's area when it arrived).
     pub source: &'static str,
     pub in_window: bool,
 }
@@ -499,7 +502,7 @@ fn members(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rusqlite::Re
     }
     let mut st = c.prepare(
         "SELECT m.gmail_id, m.person_email, p.name, m.subject, a.summary_he, m.original_sent_at, m.internal_date, a.threat,
-                (SELECT x.id FROM area x WHERE x.id = p.current_area_id), m.ingested_at
+                (SELECT x.id FROM area x WHERE x.id = m.profile_area_id), m.ingested_at
          FROM mail m JOIN person p ON p.email = m.person_email LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id",
     )?;
     let rows = st.query_map([], |r| {
