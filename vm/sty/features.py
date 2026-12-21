@@ -42,7 +42,7 @@ _TAIL = 1000
 _MARKS = (
     "[\u0591-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7"
     "\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E4\u06E7\u06E8\u06EA-\u06ED"
-    "\u0640\u200C\u200D\u200E\u200F\uFE0E\uFE0F]"
+    "\u0640\u200B-\u200F\u2060\uFE0E\uFE0F\uFEFF]"
 )
 _MARKS_RE = re.compile(_MARKS)
 
@@ -101,6 +101,7 @@ _SIGNOFF_WEAK_RE = _phrase_re(_SIGNOFFS_WEAK)
 _DASH_SIG_RE = re.compile(r"(?:^|\s)[-\u2013\u2014~]\s?[^\W\d_]{1,20}\.?\s*$")
 _SENT_END_RE = re.compile(r"[.!?\u061F:;]")
 _NAME_MAX_WORDS = 3
+_TRAILING_PUNCT = ",\u060C.!"
 
 
 def _norm_line(line: str) -> str:
@@ -112,13 +113,18 @@ def _is_name_like(rest: str) -> bool:
     return len(_WORD_RE.findall(rest)) <= _NAME_MAX_WORDS and not _SENT_END_RE.search(rest)
 
 
-def _is_signoff_line(line: str) -> bool:
+def _is_signoff_line(line: str, last: bool) -> bool:
     n = _norm_line(line)
     m = _SIGNOFF_WEAK_RE.match(n)
-    if m and not _WORD_RE.search(n[m.end():]):
-        return True  # the phrase alone: "Thanks,", "תודה", "best"
+    if m:
+        rest = n[m.end():]
+        if not _WORD_RE.search(rest):
+            return True  # the phrase alone: "Thanks,", "תודה", "best!"
+        if last and rest.lstrip()[:1] in (",", "\u060C") and _is_name_like(rest.lstrip()[1:]):
+            return True  # "Thanks, Dan" / "תודה, נועה" as the very last line
     m = _SIGNOFF_STRONG_RE.match(n)
-    return bool(m) and _is_name_like(n[m.end():])  # "Best regards,", "בברכה, נועה"
+    # "Best regards,", "Cheers!", "Regards.", "בברכה, נועה"
+    return bool(m) and _is_name_like(n[m.end():].strip().strip(_TRAILING_PUNCT))
 
 
 def _nl(s: str) -> str:
@@ -173,7 +179,7 @@ def compute_style(text: str, sent_at: datetime) -> dict[str, float]:
     # name-like lines ("Best regards," / "Maya Cohen"), or a dash signature at the end.
     signoff_at = None  # index into tail_lines where the sign-off block starts
     for i in range(len(tail_lines) - 1, max(-1, len(tail_lines) - 4), -1):
-        if _is_signoff_line(tail_lines[i]):
+        if _is_signoff_line(tail_lines[i], last=i == len(tail_lines) - 1):
             signoff_at = i
             break
         if not _is_name_like(tail_lines[i]):
@@ -199,11 +205,14 @@ def compute_style(text: str, sent_at: datetime) -> dict[str, float]:
     out["char_len"] = float(total_len)
     out["word_count"] = float(words if whole else round(words * total_len / n))
 
-    letters = len(_LETTER_RE.findall(sample))
-    latin = _LATIN_RE.findall(sample)
+    # Script shares are taken over letters only, so digits, signs and marks of a
+    # script's block can't push a share above 1.
+    letter_str = "".join(_LETTER_RE.findall(sample))
+    letters = len(letter_str)
+    latin = _LATIN_RE.findall(letter_str)
     if letters:
-        out["ratio_he"] = len(_HE_RE.findall(sample)) / letters
-        out["ratio_ar"] = len(_AR_RE.findall(sample)) / letters
+        out["ratio_he"] = len(_HE_RE.findall(letter_str)) / letters
+        out["ratio_ar"] = len(_AR_RE.findall(letter_str)) / letters
         out["ratio_en"] = len(latin) / letters
     if latin:
         out["upper_ratio"] = len(_UPPER_RE.findall("".join(latin))) / len(latin)

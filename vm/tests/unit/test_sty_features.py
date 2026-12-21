@@ -211,6 +211,30 @@ def test_signoff_standalone_or_with_name():
     assert out["has_signoff"] == 0.0
 
 
+def test_script_shares_never_exceed_one_and_bom_is_ignored():
+    out = style("\ufeffHi team, \u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9")
+    assert out["ratio_ar"] == 0.0 and out["ratio_en"] == 1.0
+    assert out["has_greeting"] == 1.0
+    for text in ("\u0660\u0661 \u066a \u06d4 \ufdfd abc", "\u05be\u05c3 שלום", "\ufeff\ufeff", SAMI, NOA, AVI):
+        o = style(text)
+        assert o["ratio_he"] + o["ratio_ar"] + o["ratio_en"] <= 1.0 + 1e-9
+        assert all(0.0 <= o[k] <= 1.0 for k in ("ratio_he", "ratio_ar", "ratio_en"))
+
+
+def test_strong_signoff_with_trailing_punctuation():
+    assert style("done.\nCheers!")["has_signoff"] == 1.0
+    assert style("done.\nRegards.")["has_signoff"] == 1.0
+
+
+def test_weak_signoff_with_name_on_last_line():
+    assert style("the report is ready.\nThanks, Dan")["has_signoff"] == 1.0
+    assert style("ok.\nBest, Maya")["has_signoff"] == 1.0
+    assert style("הדוח מוכן.\nתודה, נועה")["has_signoff"] == 1.0
+    # not on the last line, and not followed by a sentence
+    assert style("Thanks, Dan\nthe report is due friday.")["has_signoff"] == 0.0
+    assert style("ok.\nThanks, got it.")["has_signoff"] == 0.0
+
+
 def test_signoff_block_excluded_from_sentences():
     assert style("the report is ready now.\nBest regards,\nMaya Cohen")["avg_sentence_len"] == 5.0
 
