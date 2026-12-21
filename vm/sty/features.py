@@ -1,9 +1,31 @@
 """Writing-style features (PRD STY-1, docs/CONTRACT.md §5.1).
 
-STUB created by the coordinator so track A can call it before track D lands.
-Track D replaces the body of compute_style(); the signature and FEATURE_KEYS are frozen.
+Pure code, no model, no I/O. The app (desktop/src-tauri/src/sty/) turns these into
+per-person baselines and flags (STY-3). The features describe *how* a mail is written,
+never what it says, and no personality judgement is derived from them (STY-4).
+
+Definitions (all values are floats; 0.0 when undefined, e.g. an empty body):
+- char_len          characters of the stripped body
+- word_count        runs of letters/digits (niqqud, harakat and tatweel ignored)
+- avg_sentence_len  words per sentence; sentences end at . ! ? ؟ or a newline.
+                    The greeting line and the sign-off lines are left out, so they
+                    don't drag down the average of a formal writer.
+- newline_rate, punct_rate, exclaim_rate, question_rate, emoji_rate
+                    count per character of the stripped body
+- ratio_he/ar/en    share of all letters that are Hebrew / Arabic / Latin script
+- upper_ratio       uppercase share of Latin letters
+- has_greeting      1.0 if the first non-empty line opens with a greeting (he/en/ar)
+- has_signoff       1.0 if one of the last 3 non-empty lines is a short sign-off,
+                    or the last line ends in a dash signature such as "-d"
+- send_hour         local hour of sent_at as a float (23:45 -> 23.75). sent_at
+                    carries the operator's local offset (CONTRACT §4); a naive
+                    datetime is taken as already local.
+
+Bodies longer than _CAP characters are measured on their first _CAP characters (plus
+the tail for the sign-off), and word_count is scaled up, to keep this under 5 ms.
 """
 
+import re
 from datetime import datetime
 
 FEATURE_KEYS: tuple[str, ...] = (
@@ -13,7 +35,139 @@ FEATURE_KEYS: tuple[str, ...] = (
     "has_greeting", "has_signoff", "send_hour",
 )
 
+_CAP = 8000
+_TAIL = 1000
+
+# Niqqud / cantillation, harakat and other Arabic marks, tatweel: dropped before measuring.
+_MARKS = (
+    "[\u0591-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7"
+    "\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E4\u06E7\u06E8\u06EA-\u06ED"
+    "\u0640\u200C\u200D\u200E\u200F\uFE0E\uFE0F]"
+)
+_MARKS_RE = re.compile(_MARKS)
+
+_WORD_RE = re.compile(r"[^\W_]+")
+_LETTER_RE = re.compile(r"[^\W\d_]")
+_HE_RE = re.compile("[\u05D0-\u05EA\u05EF-\u05F2\uFB1D-\uFB4F]")
+_AR_RE = re.compile("[\u0620-\u064A\u066E-\u06D3\u06D5\u06EE-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+_LATIN_RE = re.compile("[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]")
+_UPPER_RE = re.compile("[A-Z\u00C0-\u00D6\u00D8-\u00DE]")
+_SENT_SPLIT_RE = re.compile(r"[.!?\u061F\n]+")
+_PUNCT_RE = re.compile(
+    "[!-/:-@\\[-`{-~\u00A1-\u00BF\u05BE\u05C0\u05C3\u05C6\u05F3\u05F4"
+    "\u060C\u061B\u061F\u066A-\u066D\u06D4\u2010-\u2027\u2030-\u205E\u3001\u3002]"
+)
+# Emoji code points; skin-tone modifiers, ZWJ and variation selectors are not counted.
+_EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001F3FA\U0001F400-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF"
+    "\u2190-\u21FF\u2300-\u23FF\u3030\u303D\u3297\u3299\u00A9\u00AE\u203C\u2049\u2122\u2139]"
+)
+
+_GREETINGS = (
+    # Hebrew
+    "שלום רב", "שלום", "היי", "הי", "אהלן", "בוקר טוב", "צהריים טובים", "ערב טוב", "לכבוד", "שלום לכולם",
+    # English
+    "hi", "hello", "hey", "dear", "good morning", "good afternoon", "good evening", "greetings", "hiya",
+    # Arabic (harakat already stripped)
+    "السلام عليكم", "سلام", "مرحبا", "مرحبًا", "أهلا", "اهلا", "صباح الخير", "مساء الخير", "عزيزي", "عزيزتي", "تحية طيبة",
+)
+_SIGNOFFS = (
+    # Hebrew
+    "בברכה", "בברכת", "בתודה", "תודה", "להתראות", "שלך", "שלכם", "בהוקרה", "ביי", "המשך יום טוב", "יום טוב",
+    # English
+    "best regards", "kind regards", "warm regards", "regards", "best", "all the best", "thanks", "thank you",
+    "many thanks", "cheers", "sincerely", "yours", "br", "talk soon",
+    # Arabic
+    "مع خالص التحية", "مع التحية", "مع تحياتي", "تحياتي", "مع الشكر", "شكرا", "وشكرا", "مع السلامة", "دمتم بخير",
+)
+
+
+def _phrase_re(phrases: tuple[str, ...]) -> re.Pattern[str]:
+    alts = "|".join(re.escape(p) for p in sorted(phrases, key=len, reverse=True))
+    return re.compile(rf"^(?:{alts})(?![^\W\d_])")
+
+
+_GREETING_RE = _phrase_re(_GREETINGS)
+_SIGNOFF_RE = _phrase_re(_SIGNOFFS)
+_DASH_SIG_RE = re.compile(r"(?:^|\s)[-\u2013\u2014~]\s?[^\W\d_]{1,20}\.?\s*$")
+_SIGNOFF_MAX_WORDS = 5
+
+
+def _norm_line(line: str) -> str:
+    return line.strip().casefold()
+
+
+def _is_signoff_line(line: str) -> bool:
+    n = _norm_line(line)
+    return bool(_SIGNOFF_RE.match(n)) and len(_WORD_RE.findall(n)) <= _SIGNOFF_MAX_WORDS
+
+
+def _send_hour(sent_at: datetime) -> float:
+    return sent_at.hour + sent_at.minute / 60 + sent_at.second / 3600
+
 
 def compute_style(text: str, sent_at: datetime) -> dict[str, float]:
     """Pure, deterministic, no I/O, < 5 ms. text = mail.body_text. Returns exactly FEATURE_KEYS."""
-    return {key: 0.0 for key in FEATURE_KEYS}
+    out = dict.fromkeys(FEATURE_KEYS, 0.0)
+    out["send_hour"] = float(_send_hour(sent_at))
+
+    body = (text or "").strip()
+    total_len = len(body)
+    if total_len == 0:
+        return out
+
+    whole = total_len <= _CAP
+    raw = body[:_CAP]
+    n = len(raw)  # rates are per character of the body as written (marks included)
+    sample = _MARKS_RE.sub("", raw.replace("\r\n", "\n").replace("\r", "\n"))
+    tail = sample if whole else _MARKS_RE.sub("", body[-_TAIL:].replace("\r\n", "\n").replace("\r", "\n"))
+
+    lines = [ln for ln in sample.split("\n") if ln.strip()]
+    tail_lines = [ln for ln in tail.split("\n") if ln.strip()]
+
+    has_greeting = bool(lines) and bool(_GREETING_RE.match(_norm_line(lines[0])))
+
+    # Sign-off: a short closing line among the last 3, or a dash signature at the very end.
+    signoff_at = None  # index into tail_lines where the sign-off block starts
+    for i in range(max(0, len(tail_lines) - 3), len(tail_lines)):
+        if _is_signoff_line(tail_lines[i]):
+            signoff_at = i
+            break
+    dash_sig = bool(tail_lines) and bool(_DASH_SIG_RE.search(tail_lines[-1]))
+    has_signoff = signoff_at is not None or dash_sig
+
+    # Text for sentence statistics: without greeting line and sign-off block.
+    sent_lines = lines
+    if whole:
+        if signoff_at is not None:
+            sent_lines = sent_lines[:signoff_at]
+        elif dash_sig:
+            sent_lines = [*sent_lines[:-1], _DASH_SIG_RE.sub("", sent_lines[-1])]
+    if has_greeting and len(sent_lines) > 1:
+        sent_lines = sent_lines[1:]
+    sentence_words = [len(_WORD_RE.findall(s)) for s in _SENT_SPLIT_RE.split("\n".join(sent_lines))]
+    sentence_words = [w for w in sentence_words if w]
+    if sentence_words:
+        out["avg_sentence_len"] = sum(sentence_words) / len(sentence_words)
+
+    words = len(_WORD_RE.findall(sample))
+    out["char_len"] = float(total_len)
+    out["word_count"] = float(words if whole else round(words * total_len / n))
+
+    letters = len(_LETTER_RE.findall(sample))
+    latin = _LATIN_RE.findall(sample)
+    if letters:
+        out["ratio_he"] = len(_HE_RE.findall(sample)) / letters
+        out["ratio_ar"] = len(_AR_RE.findall(sample)) / letters
+        out["ratio_en"] = len(latin) / letters
+    if latin:
+        out["upper_ratio"] = len(_UPPER_RE.findall("".join(latin))) / len(latin)
+
+    out["newline_rate"] = sample.count("\n") / n
+    out["punct_rate"] = len(_PUNCT_RE.findall(sample)) / n
+    out["exclaim_rate"] = sample.count("!") / n
+    out["question_rate"] = (sample.count("?") + sample.count("\u061F")) / n
+    out["emoji_rate"] = len(_EMOJI_RE.findall(sample)) / n
+    out["has_greeting"] = 1.0 if has_greeting else 0.0
+    out["has_signoff"] = 1.0 if has_signoff else 0.0
+    return {k: float(v) for k, v in out.items()}
