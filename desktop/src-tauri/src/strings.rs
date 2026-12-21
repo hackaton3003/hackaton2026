@@ -12,7 +12,11 @@ pub fn notification_body(n: i64) -> String {
 
 /// PUSH-2: fixed Hebrew text plus the count only. Nothing from mail.
 pub fn push_body(n: i64) -> String {
-    format!("Talos: {n} מיילים חשובים חדשים")
+    if n == 1 {
+        "Talos: מייל חשוב חדש".to_string()
+    } else {
+        format!("Talos: {n} מיילים חשובים חדשים")
+    }
 }
 
 pub const PUSH_TEST_BODY: &str = "Talos: הודעת בדיקה";

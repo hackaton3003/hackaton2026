@@ -1,5 +1,6 @@
-import { AlertTriangle, Loader2, Play, Plus, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { AlertTriangle, Loader2, Play, Plus, Send, X } from "lucide-react";
+import { encode } from "uqr";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, errText } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,16 +12,16 @@ import { AreaEditor } from "@/features/area";
 import { useAsync } from "@/hooks/useAsync";
 import { useAppStatus } from "@/hooks/useAppStatus";
 import { cn, formatDateTime } from "@/lib/utils";
-import { he, runErrorText } from "@/strings.he";
+import { he, pushErrorText, runErrorText } from "@/strings.he";
 import type { SchedulerStatus, Settings } from "@/types";
 
 type Msg = { ok: boolean; text: string } | null;
 
-function StatusLine({ msg }: { msg: Msg }) {
-  if (!msg) return null;
+/** The live region stays mounted and only its text changes, so screen readers announce it. */
+function StatusLine({ msg, id }: { msg: Msg; id?: string }) {
   return (
-    <p role="status" className={cn("text-sm", msg.ok ? "text-ok" : "text-threat")}>
-      {msg.text}
+    <p id={id} role="status" className={cn("min-h-5 text-sm", msg?.ok ? "text-ok" : "text-threat")}>
+      {msg?.text}
     </p>
   );
 }
@@ -105,15 +106,17 @@ function NumberField({ id, label, value, onChange, step = 1, min, max, errorId }
 }
 
 /** A card that edits some keys of the `settings` table and saves them together. */
-function SettingsCard({ title, description, keys, settings, onSaved, validate, children }: {
+function SettingsCard({ title, description, keys, settings, onSaved, validate, onDirty, children }: {
   title: string;
   description?: string;
   /** `max` may depend on the draft (e.g. the jitter's max follows the interval being edited). */
-  keys: { key: string; label: string; step?: number; min?: number; max?: number | ((draft: Settings) => number); text?: boolean }[];
+  keys: { key: string; label: string; step?: number; min?: number; max?: number | ((draft: Settings) => number); text?: boolean; maxLength?: number; lower?: boolean }[];
   settings: Settings;
   onSaved: (s: Settings) => void;
   /** Returns a Hebrew error for the draft (and the key it is about), or null when it can be saved. */
   validate?: (draft: Settings) => { key: string; text: string } | null;
+  /** Told whenever the draft starts or stops differing from the saved settings. */
+  onDirty?: (dirty: boolean) => void;
   children?: ReactNode;
 }) {
   const [draft, setDraft] = useState<Settings>({});
@@ -126,14 +129,19 @@ function SettingsCard({ title, description, keys, settings, onSaved, validate, c
   const dirty = keys.some(({ key }) => (draft[key] ?? "") !== (settings[key] ?? ""));
   const invalid = dirty && validate ? validate(draft) : null;
   const errId = `err-${keys[0]?.key}`;
+  useEffect(() => onDirty?.(dirty), [dirty, onDirty]);
 
   async function save() {
     setBusy(true);
     setMsg(null);
     try {
-      const changed = Object.fromEntries(keys.filter(({ key }) => draft[key] !== settings[key]).map(({ key }) => [key, draft[key]]));
+      // Trimmed here as Rust does, so the UI's copy matches what is stored.
+      const changed = Object.fromEntries(
+        keys.filter(({ key }) => (draft[key] ?? "").trim() !== settings[key]).map(({ key }) => [key, (draft[key] ?? "").trim()]),
+      );
       await api.setSettings(changed);
       onSaved({ ...settings, ...changed });
+      setDraft((d) => ({ ...d, ...changed }));
       setMsg({ ok: true, text: he.common.saved });
     } catch (e) {
       const t = errText(e);
@@ -164,7 +172,19 @@ function SettingsCard({ title, description, keys, settings, onSaved, validate, c
               k.text ? (
                 <div key={k.key} className="flex flex-col gap-1.5">
                   <Label htmlFor={`s-${k.key}`}>{k.label}</Label>
-                  <Input id={`s-${k.key}`} dir="ltr" className="w-72" value={draft[k.key] ?? ""} onChange={(e) => setDraft({ ...draft, [k.key]: e.target.value })} />
+                  <Input
+                    id={`s-${k.key}`}
+                    dir="ltr"
+                    className={cn("w-72", invalid?.key === k.key && "border-threat")}
+                    aria-invalid={invalid?.key === k.key}
+                    aria-describedby={invalid?.key === k.key ? errId : undefined}
+                    spellCheck={false}
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    maxLength={k.maxLength}
+                    value={draft[k.key] ?? ""}
+                    onChange={(e) => setDraft({ ...draft, [k.key]: k.lower ? e.target.value.toLowerCase() : e.target.value })}
+                  />
                 </div>
               ) : (
                 <NumberField key={k.key} id={`s-${k.key}`} label={k.label} value={draft[k.key] ?? ""} step={k.step} min={k.min} max={typeof k.max === "function" ? k.max(draft) : k.max} errorId={invalid?.key === k.key ? errId : undefined} onChange={(v) => setDraft({ ...draft, [k.key]: v })} />
@@ -380,6 +400,18 @@ function RunStatusCard() {
           <dd className="tabular-nums">{status.pending_count}</dd>
           <dt className="text-muted-foreground">{he.rules.unhandled}</dt>
           <dd className="tabular-nums">{status.unhandled_important}</dd>
+          <dt className="text-muted-foreground">{he.rules.lastPush}</dt>
+          <dd className="flex flex-wrap items-center gap-2">
+            {!status.last_push ? (
+              <span className="text-muted-foreground">{he.rules.lastPushNone}</span>
+            ) : (
+              <>
+                {status.last_push.ok ? <Badge variant="ok">{he.rules.lastPushOk}</Badge> : <Badge variant="threat">{he.rules.lastPushFailed}</Badge>}
+                <bdi className="text-muted-foreground">{formatDateTime(status.last_push.at)}</bdi>
+                {!status.last_push.ok && <span>{pushErrorText(status.last_push.error)}</span>}
+              </>
+            )}
+          </dd>
           <dt className="text-muted-foreground">{he.rules.runsTotal}</dt>
           <dd className="tabular-nums">{status.runs_total}</dd>
           <dt className="text-muted-foreground">{he.rules.dataDir}</dt>
@@ -392,6 +424,104 @@ function RunStatusCard() {
         )}
       </CardContent>
     </Card>
+  );
+}
+
+const TOPIC_RE = /^[a-z0-9_-]{16,64}$/;
+
+/** QR code drawn locally as SVG from uqr's module matrix: no remote service, no HTML strings.
+ *  Always dark on white whatever the theme (cameras need it), with the 4-module quiet zone. */
+function TopicQr({ text, stale }: { text: string; stale: boolean }) {
+  const path = useMemo(() => {
+    const { data, size } = encode(text, { border: 4 });
+    let d = "";
+    data.forEach((row, y) => row.forEach((on, x) => on && (d += `M${x} ${y}h1v1h-1z`)));
+    return { d, size };
+  }, [text]);
+  return (
+    <svg
+      role="img"
+      aria-label={he.rules.pushQrAlt}
+      viewBox={`0 0 ${path.size} ${path.size}`}
+      width={176}
+      height={176}
+      className={cn("rounded-md", stale && "opacity-40")}
+      shapeRendering="crispEdges"
+    >
+      <rect width={path.size} height={path.size} className="fill-white" />
+      <path d={path.d} className="fill-background" />
+    </svg>
+  );
+}
+
+/** PUSH-3: the ntfy topic (editable, so an existing phone subscription can be reused), its QR
+ *  code made locally (no remote service), and a test push. Test and QR use the SAVED topic,
+ *  so while the field holds unsaved changes the test is unavailable and the QR is marked stale. */
+function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Settings) => void }) {
+  const { refresh } = useAppStatus();
+  const saved = settings.ntfy_topic ?? "";
+  const valid = TOPIC_RE.test(saved);
+  const [msg, setMsg] = useState<Msg>(null);
+  const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => setMsg(null), [saved]);
+  const reason = busy ? null : !valid ? he.rules.pushTestNeedsTopic : dirty ? he.rules.pushTestNeedsSave : null;
+  const unavailable = busy || reason !== null;
+
+  async function test() {
+    if (unavailable) return; // aria-disabled keeps the button focusable, so guard here
+    setBusy(true);
+    setMsg({ ok: true, text: he.rules.pushTestSending });
+    try {
+      const r = await api.pushTest();
+      setMsg(r.ok ? { ok: true, text: he.rules.pushTestOk } : { ok: false, text: `${he.rules.pushTestFailed}: ${pushErrorText(r.error)}` });
+    } catch {
+      setMsg({ ok: false, text: `${he.rules.pushTestFailed}: ${pushErrorText("other")}` });
+    } finally {
+      setBusy(false);
+      void refresh();
+    }
+  }
+
+  return (
+    <SettingsCard
+      title={he.rules.push}
+      description={he.rules.pushHint}
+      settings={settings}
+      onSaved={onSaved}
+      onDirty={setDirty}
+      validate={(d) => (TOPIC_RE.test((d.ntfy_topic ?? "").trim()) ? null : { key: "ntfy_topic", text: he.rules.pushTopicInvalid })}
+      keys={[{ key: "ntfy_topic", label: he.rules.pushTopic, text: true, maxLength: 64, lower: true }]}
+    >
+      <div className="flex flex-wrap items-start gap-6">
+        <div className="flex min-w-60 flex-1 flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            {/* aria-disabled, not disabled: the button stays focusable, so its reason is read out. */}
+            <Button
+              type="button"
+              variant="outline"
+              aria-disabled={unavailable}
+              aria-describedby="push-test-reason push-test-status"
+              className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
+              onClick={() => void test()}
+            >
+              {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Send aria-hidden />}
+              {he.rules.pushTest}
+            </Button>
+            <StatusLine id="push-test-status" msg={msg} />
+          </div>
+          <p id="push-test-reason" className="text-sm text-muted-foreground">
+            {reason ?? he.rules.pushTestNotRecorded}
+          </p>
+        </div>
+        {valid && (
+          <figure className="flex flex-col items-center gap-2">
+            <TopicQr text={`https://ntfy.sh/${saved}`} stale={dirty} />
+            <figcaption className="max-w-44 text-center text-xs text-muted-foreground">{dirty ? he.rules.pushQrStale : he.rules.pushQr}</figcaption>
+          </figure>
+        )}
+      </div>
+    </SettingsCard>
   );
 }
 
@@ -422,6 +552,7 @@ export function RulesScreen() {
                 { key: "patrol_jitter_min", label: he.rules.patrolJitter, min: 0, max: (d) => Math.max(0, (Number(d.patrol_interval_min) || 10) - 1) },
               ]}
             />
+            <PushCard settings={s} onSaved={settings.setData} />
             <SettingsCard title={he.rules.sound} description={he.rules.soundHint} settings={s} onSaved={settings.setData} keys={[{ key: "sound_interval_min", label: he.rules.soundInterval, min: 1, max: 120 }]} />
             <SettingsCard
               title={he.rules.analysis}

@@ -8,36 +8,40 @@
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: block; }
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-Bold.ttf") format("truetype"); font-weight: 700; font-display: block; }
 
-/* Design tokens (ui-ux-pro-max: dark ops dashboard, semantic severity colours). */
+/* Design tokens (ui-ux-pro-max: dark ops dashboard built on #0d0a35 midnight indigo). Accent
+   is light sky #7dd3fc, alert red #dc2626 (white text 4.8:1), "handled" emerald #34d399.
+   Severity colours keep their meaning (threat red, urgency amber, keyword blue, distress
+   purple, style pink, injection orange): >= 7.8:1 on selected rows; body text >= 15:1,
+   muted >= 8.5:1, input border >= 4.1:1. */
 @theme {
   --font-sans: "Noto Sans Hebrew", "Noto Sans Arabic", "Noto Sans", sans-serif;
 
-  --color-background: #0f172a;
-  --color-foreground: #f8fafc;
-  --color-card: #1b2336;
-  --color-card-foreground: #f8fafc;
-  --color-muted: #272f42;
-  --color-muted-foreground: #a3b1c6;
-  --color-border: #334155;
-  --color-input: #475569;
-  --color-ring: #93c5fd;
-  --color-primary: #3b82f6;
-  --color-primary-foreground: #ffffff;
-  --color-secondary: #334155;
-  --color-secondary-foreground: #f8fafc;
-  --color-accent: #22c55e;
-  --color-accent-foreground: #0f172a;
+  --color-background: #0d0a35;
+  --color-foreground: #f4f3ff;
+  --color-card: #171447;
+  --color-card-foreground: #f4f3ff;
+  --color-muted: #1c1953;
+  --color-muted-foreground: #c3c0ec;
+  --color-border: #3f3a8f;
+  --color-input: #7a74c4;
+  --color-ring: #bae6fd;
+  --color-primary: #7dd3fc;
+  --color-primary-foreground: #0d0a35;
+  --color-secondary: #221e5e;
+  --color-secondary-foreground: #f4f3ff;
+  --color-accent: #34d399;
+  --color-accent-foreground: #0d0a35;
   --color-destructive: #dc2626;
   --color-destructive-foreground: #ffffff;
 
   /* Trigger / severity colours */
-  --color-threat: #f87171;
-  --color-urgency: #fbbf24;
-  --color-keyword: #60a5fa;
-  --color-distress: #c084fc;
+  --color-threat: #fca5a5;
+  --color-urgency: #fcd34d;
+  --color-keyword: #93c5fd;
+  --color-distress: #d8b4fe;
   --color-style: #f9a8d4;
-  --color-injection: #fb923c;
-  --color-ok: #4ade80;
+  --color-injection: #fdba74;
+  --color-ok: #86efac;
 }
 
 html, body, #root { height: 100%; }

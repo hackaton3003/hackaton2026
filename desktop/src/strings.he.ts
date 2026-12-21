@@ -167,6 +167,30 @@ export const he = {
     runsTotal: "ריצות שנקלטו",
     dataDir: "תיקיית נתונים",
     push: "התראה לטלפון",
+    pushHint: "כשמגיע מייל חשוב נשלחת לטלפון הודעה עם מספר המיילים בלבד, דרך ntfy.sh. הנושא (topic) משמש כסיסמה: אל תשתפו אותו.",
+    pushTopic: "נושא (topic) ב-ntfy",
+    pushTopicInvalid: "16–64 תווים: אותיות לטיניות קטנות, ספרות, מקף או קו תחתון.",
+    pushQr: "סרקו במצלמת הטלפון ופתחו באפליקציית ntfy כדי להירשם לנושא",
+    pushQrStale: "לא נשמר: הקוד מציג את הנושא השמור",
+    pushTestSending: "שולח הודעת בדיקה…",
+    pushTestNeedsSave: "שמרו את הנושא לפני בדיקה",
+    pushTestNeedsTopic: "הזינו נושא תקין ושמרו לפני בדיקה",
+    pushTestNotRecorded: "הודעת בדיקה אינה משנה את 'התראה אחרונה לטלפון' במצב הריצות.",
+    pushQrAlt: "קוד QR להרשמה לנושא ב-ntfy",
+    pushTest: "שליחת הודעת בדיקה",
+    pushTestOk: "הודעת הבדיקה נשלחה.",
+    pushTestFailed: "השליחה נכשלה",
+    lastPush: "התראה אחרונה לטלפון",
+    lastPushOk: "נשלחה",
+    lastPushFailed: "נכשלה",
+    lastPushNone: "עדיין לא נשלחה",
+    pushError: {
+      timeout: "ntfy.sh לא ענה בזמן",
+      no_connection: "אין חיבור ל-ntfy.sh",
+      no_topic: "לא הוגדר נושא",
+      invalid_topic: "הנושא אינו תקין",
+      other: "שגיאה לא צפויה",
+    } as Record<string, string>,
     patrol: "סיור (בדיקת מיילים)",
     patrolHint: "כל כמה דקות נבדקים מיילים חדשים. סטייה אקראית מזיזה כל ריצה מוקדם או מאוחר יותר; למשל מרווח 10 וסטייה 5 = ריצה כל 5 עד 15 דקות. השינוי חל מהריצה הבאה.",
     patrolInterval: "מרווח (דקות, 2–240)",
@@ -212,6 +236,14 @@ export const he = {
     invalidValue: "ערך לא תקין",
   },
 } as const;
+
+/** PUSH-4: Hebrew for push.rs's short error codes (http_<n> keeps the status number). */
+export function pushErrorText(code: string | null | undefined): string {
+  const c = code ?? "other";
+  const http = /^http_(\d{3})$/.exec(c);
+  if (http) return `ntfy.sh החזיר שגיאה ${http[1]}`;
+  return he.rules.pushError[c] ?? he.rules.pushError.other;
+}
 
 export function runErrorText(code: string | null | undefined): string {
   const c = code ?? "INTERNAL";
