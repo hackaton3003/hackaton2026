@@ -454,3 +454,36 @@ def test_punycode_encoded_word_in_a_header_is_fast():
     attribute(raw)
     body_texts(raw)
     assert time.monotonic() - t < 2
+
+
+@pytest.mark.parametrize("html", [
+    "<style>a" * 125_000,  # 1 MB of unclosed <style>: was ~470 s (issue #20 hang)
+    "<style " * 140_000,  # openings with no '>'
+    "<style>" + "a" * 999_000 + "</style><p>x",  # a block with no braces: _RULE tried 500 chars per position
+    "<style>" + "{a}" * 330_000 + "</style>",
+    ("<style>" + "x{" * 2000 + "</style>") * 60,
+])
+def test_hostile_style_blocks_are_linear(html):
+    """D119: the <style> scan and the rule split are one forward pass each (whole html_to_text, 1 MB)."""
+    import time
+
+    from forensics.htmltext import html_to_text
+
+    t = time.perf_counter()
+    html_to_text(html)
+    assert time.perf_counter() - t < 1.0
+
+
+def test_style_rules_match_as_before():
+    """D119 keeps the old regex semantics: innermost rules only, the last 500 selector chars, bodies up to 2000
+    chars, the first 50 closed blocks; an unclosed block hides nothing."""
+    from forensics.htmltext import _hidden_selectors
+
+    assert _hidden_selectors("<STYLE media=x>@media s { .a, p.b , #c {display:none} } .d{color:red}</Style >") \
+        == ({"a", "b"}, {"c"})
+    assert _hidden_selectors("<style>" + "z" * 600 + ", .a{display:none}</style>") == ({"a"}, set())
+    assert _hidden_selectors("<style>.a{display:none;" + " " * 2000 + "}</style>") == (set(), set())
+    assert _hidden_selectors("<style>.a{display:none}") == (set(), set())
+    many = "<style>.x{}</style>" * 50 + "<style>.late{display:none}</style>"
+    assert _hidden_selectors(many) == (set(), set())
+    assert _hidden_selectors("<style>}.a{opacity:0}{</style>") == ({"a"}, set())

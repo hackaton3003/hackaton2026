@@ -42,8 +42,13 @@ _WHITE = (
 _WHITE_COLOR = re.compile(rf"(?:^|;)\s*color\s*:\s*{_WHITE}", re.I)
 _BG = re.compile(r"background(?:-color)?\s*:\s*([^;]+)", re.I)
 _WHITE_ONLY = re.compile(rf"^\s*{_WHITE}\s*(?:!important)?\s*$", re.I)
-_STYLE_BLOCK = re.compile(r"<style[^>]*>(.*?)</style\s*>", re.I | re.S)
-_RULE = re.compile(r"([^{}]{1,500})\{([^{}]{0,2000})\}")
+_STYLE_OPEN = re.compile(r"<style", re.I)
+_STYLE_CLOSE = re.compile(r"</style\s*>", re.I)
+_BRACES = re.compile(r"([{}])")
+MAX_STYLE_BLOCKS = 50
+MAX_STYLE_BLOCK = 200_000
+MAX_SELECTOR = 500
+MAX_RULE_BODY = 2000
 _SIMPLE_SEL = re.compile(r"^[a-z0-9]*([.#])([\w-]+)$", re.I)
 
 # HTML5 implied end tags: a start tag closes these open elements (as a browser would), so an unclosed hidden
@@ -63,12 +68,42 @@ _CLOSES.update({
 _SCOPE = {"table", "ul", "ol", "dl", "select", "html", "body", "td", "th"}  # implied closing stops here
 
 
+def _style_blocks(html: str):
+    """The contents of the first MAX_STYLE_BLOCKS closed <style ...>...</style> blocks, each cut at
+    MAX_STYLE_BLOCK chars. One forward scan: every search starts where the last one ended, so an unclosed <style>
+    (or one with no '>') ends the scan instead of being rescanned to the end per opening (D119; the old lazy regex
+    took minutes on 1 MB of '<style>')."""
+    pos = 0
+    for _ in range(MAX_STYLE_BLOCKS):
+        m = _STYLE_OPEN.search(html, pos)
+        if m is None:
+            return
+        gt = html.find(">", m.end())
+        if gt < 0:
+            return
+        close = _STYLE_CLOSE.search(html, gt + 1)
+        if close is None:
+            return  # unclosed: a browser treats the rest as style, and no rule in it can be matched to a close
+        yield html[gt + 1:close.start()][:MAX_STYLE_BLOCK]
+        pos = close.end()
+
+
+def _rules(block: str):
+    """(selectors, body) of every innermost `selectors { body }` in a style block, as the old regex
+    ([^{}]{1,500})\\{([^{}]{0,2000})\\} found them (the last MAX_SELECTOR chars before '{', a body of at most
+    MAX_RULE_BODY chars), from one linear split at the braces instead of a 500-char try at every position (D119)."""
+    parts = _BRACES.split(block)  # text, brace, text, brace, ...: the texts hold no braces
+    for i in range(0, len(parts) - 3, 2):
+        if parts[i + 1] == "{" and parts[i + 3] == "}" and parts[i] and len(parts[i + 2]) <= MAX_RULE_BODY:
+            yield parts[i][-MAX_SELECTOR:], parts[i + 2]
+
+
 def _hidden_selectors(html: str) -> tuple[set[str], set[str]]:
-    """Classes and ids that a <style> block hides (simple .x / #x / tag.x selectors only)."""
+    """Classes and ids that a <style> block hides (simple .x / #x / tag.x selectors only). Linear time."""
     classes: set[str] = set()
     ids: set[str] = set()
-    for block in _STYLE_BLOCK.findall(html[:MAX_HTML])[:50]:
-        for selectors, body in _RULE.findall(block[:200_000]):
+    for block in _style_blocks(html[:MAX_HTML]):
+        for selectors, body in _rules(block):
             if not _HIDDEN_STYLE.search(body) and not _WHITE_COLOR.search(body):
                 continue
             for sel in selectors.split(","):

@@ -4,13 +4,11 @@
 PRs #12, #25 and #32 (Gate 1) are merged. The coordinator's to-do list is on issue #20 (comments starting `[A]`,
 the latest at 14:30Z). Gate 1's dev-PC part is verified on main; the demo-PC items run in Gate 2 with the PO.
 
-## Now: `track-a-gmail-auth` (PO: top priority, Gate 3 needs it)
-`host/gmail-auth.py` + the token owner/mode check in `run-once.sh` + the `token_uri` check in `build_gmail` (D117).
-Reviews: `/code-review high` (1 nit) + `mail-security-reviewer` (0 HIGH/MED, 4 LOW): nit, LOW 1, 2 and the note fixed
-(D118); LOW 3 (token check-then-mount race) and LOW 4 (old refresh token not revoked) noted in D118.
+## Now: `track-a-style-hang` (D119)
+`<style>` scan and rule split made linear (issue #20 item 1). PR #35 (gmail-auth, D117–D118) is merged.
 
 ## Next, in the coordinator's order (issue #20, 14:30Z)
-1. The hang: `_STYLE_BLOCK` in `htmltext.py` is quadratic (~470 s for 1 MB of `<style>`); same for `_RULE`.
+1. ~~The hang~~: D119, this branch.
 2. `_valid_addr` (`attribution.py`) must apply the app's `ok_email` rule (no Cc/Cf, ≤ 320 chars) or give UNKNOWN.
 3. Host: `ReloadPropagatedFrom=nftables.service` + `ExecReload=` on the firewall unit (MEDIUM); `nerdctl rm -f`
    leftover `^mailvm-` after the lock; flush google4 before setup-host exits.
@@ -22,7 +20,7 @@ Reviews: `/code-review high` (1 nit) + `mail-security-reviewer` (0 HIGH/MED, 4 L
 Live starts once gmail-auth and the hang fix are merged.
 
 ## Checks (system `/usr/bin/python3`)
-- `cd vm && /usr/bin/python3 -m pytest tests/unit -q`: 577 passed, 3 skipped, ~5.8 s. `ruff check vm` clean.
+- `cd vm && /usr/bin/python3 -m pytest tests/unit -q`: 583 passed, 3 skipped, ~5.9 s. `ruff check vm` clean.
 - `python3 -m pytest host/tests -q`: 157 passed, ~16 s. `ruff check host/` clean.
 
 ## Open for the PO (answers come on issue #20)
