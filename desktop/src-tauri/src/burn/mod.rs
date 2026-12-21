@@ -26,8 +26,10 @@ static BURNER: LazyLock<run::Burner> = LazyLock::new(run::Burner::new);
 /// `host/burn.sh` as shipped with the app (resource dir), or, running from a build tree, the repo's own.
 fn burn_script(app: &AppHandle) -> Result<PathBuf, String> {
     let bundled = app.path().resource_dir().ok().map(|d| d.join("host/burn.sh"));
-    let in_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../host/burn.sh");
-    [bundled, Some(in_repo)]
+    // Only a debug build (cargo tauri dev) may fall back to the repo's script: a release build runs the
+    // installed copy or nothing, never a file from a build tree the operator can write.
+    let in_repo = cfg!(debug_assertions).then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../host/burn.sh"));
+    [bundled, in_repo]
         .into_iter()
         .flatten()
         .find(|p| p.is_file())

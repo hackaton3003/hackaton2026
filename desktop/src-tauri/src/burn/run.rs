@@ -107,13 +107,16 @@ pub fn spawn(script: &Path, plan: &Path, data: &Path) -> std::io::Result<Child> 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .current_dir("/")
         .process_group(0)
         .spawn()
 }
 
 /// Reads the child's stdout to the end, relaying progress, and returns how it ended. Only a
 /// `RESULT ok <sha>` followed by exit status 0 is a success; a missing RESULT is `no_result`.
-pub fn pump(mut child: Child, mut on_progress: impl FnMut(&str, u8)) -> Outcome {
+/// `on_exit` runs right after the child is reaped, before the caller does anything slow: from then on
+/// its process group id may be reused, so nobody may signal it any more.
+pub fn pump(mut child: Child, mut on_progress: impl FnMut(&str, u8), on_exit: impl FnOnce()) -> Outcome {
     if let Some(err) = child.stderr.take() {
         // Tool output (xorriso, growisofs) goes to the log only; it can hold file names.
         std::thread::spawn(move || {
@@ -140,6 +143,7 @@ pub fn pump(mut child: Child, mut on_progress: impl FnMut(&str, u8)) -> Outcome 
         }
     }
     let status = child.wait();
+    on_exit();
     match (result, status) {
         (Some(Outcome::Ok(sha)), Ok(s)) if s.success() => Outcome::Ok(sha),
         (Some(Outcome::Bad(reason)), _) => Outcome::Bad(reason),
@@ -163,8 +167,22 @@ pub fn kill_group(pgid: u32) -> bool {
 /// Where the burn plans live: `$DATA/app/burn`, the operator's own (0700). `$DATA/app` is group-writable
 /// for the service user, so burn.sh and stage.py refuse a plan dir or plan that anyone else could write.
 pub fn burn_dir(data: &Path) -> std::io::Result<PathBuf> {
-    let dir = data.join("app").join("burn");
+    use std::os::unix::fs::MetadataExt;
+    let app = data.join("app");
+    let dir = app.join("burn");
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    // The service user can write $DATA/app: neither it nor the burn dir may be a symlink it planted,
+    // and both must be ours, before a plan (mail headers and bodies) is written there.
+    let me = std::fs::metadata("/proc/self")?.uid(); // owned by this process's user
+    for d in [&app, &dir] {
+        let m = std::fs::symlink_metadata(d)?;
+        if !m.is_dir() || m.uid() != me {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a directory of ours", d.display()),
+            ));
+        }
+    }
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?; // whatever the umask was
     Ok(dir)
 }
@@ -232,7 +250,8 @@ struct Pending {
 }
 
 struct Running {
-    pgid: u32,
+    /// `None` once burn.sh has been reaped: the id may be reused then, so cancel must not signal it.
+    pgid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -381,16 +400,24 @@ impl Burner {
                 return Err(format!("missing_tool: can't start burn.sh: {e}"));
             }
         };
-        inner.running = Some(Running { pgid: child.id() });
+        inner.running = Some(Running { pgid: Some(child.id()) });
 
         let (env, shared) = (env.clone(), Arc::clone(&self.inner));
         let (email, week_start, label) = (email.to_string(), week_start.to_string(), label.to_string());
         let started_for_pending = started.clone();
         std::thread::spawn(move || {
             let emit = Arc::clone(&env.emit);
-            let outcome = pump(child, |phase, pct| {
-                emit(Event::Progress(ProgressEvent { phase: phase.to_string(), percent: pct }));
-            });
+            let outcome = pump(
+                child,
+                |phase, pct| emit(Event::Progress(ProgressEvent { phase: phase.to_string(), percent: pct })),
+                // still "running" (a new start_burn gets busy) while the result is recorded, but no
+                // longer signalable
+                || {
+                    if let Some(r) = lock(&shared).running.as_mut() {
+                        r.pgid = None;
+                    }
+                },
+            );
             let reinsert = outcome == Outcome::Bad("reinsert_disc".into());
             // Record first (BRN-8), then free the burner, then tell the UI: a retry that the UI starts
             // from the done event must find the burner free.
@@ -443,8 +470,9 @@ impl Burner {
     /// SIGTERM to the running burn's process group; `burn.sh` answers `RESULT bad cancelled`. Nothing
     /// running is not an error.
     pub fn cancel(&self) -> Result<(), String> {
-        let pgid = lock(&self.inner).running.as_ref().map(|r| r.pgid);
-        if let Some(pgid) = pgid {
+        // Signal under the lock, so the group can't be reaped (and its id reused) in between.
+        let inner = lock(&self.inner);
+        if let Some(pgid) = inner.running.as_ref().and_then(|r| r.pgid) {
             if !kill_group(pgid) {
                 return Err("cancel_failed: could not signal burn.sh".into());
             }
@@ -491,7 +519,7 @@ mod tests {
         let s = script(tmp.path(), body);
         let child = spawn(&s, Path::new("/nonexistent/plan.json"), tmp.path()).unwrap();
         let mut seen = vec![];
-        let out = pump(child, |p, n| seen.push((p.to_string(), n)));
+        let out = pump(child, |p, n| seen.push((p.to_string(), n)), || {});
         (out, seen)
     }
 
@@ -521,7 +549,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("env.txt");
         let s = script(tmp.path(), &format!("env > '{}'\necho 'RESULT bad x'", out.display()));
-        pump(spawn(&s, Path::new("/p.json"), tmp.path()).unwrap(), |_, _| {});
+        pump(spawn(&s, Path::new("/p.json"), tmp.path()).unwrap(), |_, _| {}, || {});
         let env = std::fs::read_to_string(out).unwrap();
         let keys: HashSet<&str> = env.lines().filter_map(|l| l.split('=').next()).collect();
         // bash adds PWD, SHLVL and _ itself; nothing of the app's environment gets through
@@ -538,7 +566,7 @@ mod tests {
         let s = script(tmp.path(), "trap 'echo \"RESULT bad cancelled\"; exit 1' TERM\nsleep 30 &\nwait");
         let child = spawn(&s, Path::new("/p.json"), tmp.path()).unwrap();
         let pgid = child.id();
-        let t = std::thread::spawn(move || pump(child, |_, _| {}));
+        let t = std::thread::spawn(move || pump(child, |_, _| {}, || {}));
         std::thread::sleep(Duration::from_millis(300));
         let started = Instant::now();
         assert!(kill_group(pgid));
@@ -821,5 +849,32 @@ mod tests {
             std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["20261221T101500Z-1.json", "keepme.txt", "plan.json"]);
+    }
+
+    #[test]
+    fn a_planted_symlink_for_the_burn_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("app")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("app/burn")).unwrap();
+        let e = burn_dir(&data).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_ne!(std::fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, 0o700, "not chmod-ed");
+    }
+
+    #[test]
+    fn cancel_after_the_child_was_reaped_signals_nothing() {
+        let r = rig("echo 'RESULT bad x'; exit 1");
+        r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        done(&r);
+        assert!(r.burner.cancel().is_ok());
+        let b = Burner::new();
+        lock(&b.inner).running = Some(Running { pgid: None }); // reaped, result being recorded
+        assert!(b.cancel().is_ok(), "no signal is sent to a stale group id");
+        let e = b.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap_err();
+        assert!(e.starts_with("busy"), "still busy while recording");
     }
 }
