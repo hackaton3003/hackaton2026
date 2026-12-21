@@ -354,7 +354,8 @@ pub fn load_incidents(conn: &Connection) -> Result<Vec<Incident>, String> {
             ))
         })
         .map_err(|e| e.to_string())?;
-    let mut by_incident: HashMap<i64, Vec<(Option<DateTime<FixedOffset>>, IncidentMail)>> = HashMap::new();
+    type Timed = (Option<DateTime<FixedOffset>>, IncidentMail); // receive time, for the order
+    let mut by_incident: HashMap<i64, Vec<Timed>> = HashMap::new();
     for row in rows {
         let (id, at, mail) = row.map_err(|e| e.to_string())?;
         by_incident.entry(id).or_default().push((at, mail));
