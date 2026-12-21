@@ -225,6 +225,41 @@ def test_build_gmail_refresh_failure_is_reauth(monkeypatch, tmp_path):
         build_gmail(tmp_path / "missing-token.json")
 
 
+def test_build_gmail_uses_static_discovery(monkeypatch, tmp_path):
+    """www.googleapis.com isn't allowlisted: the bundled discovery doc must be used, never fetched."""
+    import types
+
+    built: list[dict] = []
+
+    class Creds:
+        valid = True
+
+        @classmethod
+        def from_authorized_user_file(cls, path, scopes):
+            assert scopes == ["https://www.googleapis.com/auth/gmail.modify"]
+            return cls()
+
+    def build(service, version, **kw):
+        built.append({"service": service, "version": version, **kw})
+        return "svc"
+
+    mods = {
+        "google": {}, "google.auth": {}, "google.auth.transport": {}, "google.oauth2": {}, "googleapiclient": {},
+        "google.auth.exceptions": {"RefreshError": type("RefreshError", (Exception,), {})},
+        "google.auth.transport.requests": {"Request": object},
+        "google.oauth2.credentials": {"Credentials": Creds},
+        "googleapiclient.discovery": {"build": build},
+    }
+    for name, attrs in mods.items():
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**attrs))
+    from fetch.gmail import build_gmail
+
+    assert build_gmail(tmp_path / "token.json") == "svc"
+    assert built == [{"service": "gmail", "version": "v1", "credentials": built[0]["credentials"],
+                      "cache_discovery": False, "static_discovery": True}]
+    assert "discoveryServiceUrl" not in built[0]
+
+
 def test_retry_429_and_5xx_then_succeed():
     svc = FakeGmail({"a": 1}, history_pages=[added("a")])
     svc.get_errors["a"] = [HttpError(429), HttpError(503)]

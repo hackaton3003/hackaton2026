@@ -39,7 +39,9 @@ def build_gmail(token_path: Path) -> Any:
         raise GmailReauthError("refresh failed (invalid_grant)") from e
     except (OSError, ValueError) as e:
         raise GmailReauthError(f"token unusable: {type(e).__name__}") from e
-    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+    # static_discovery: use the discovery doc bundled with google-api-python-client. The VM allowlist has no
+    # www.googleapis.com, so fetching the doc at run time would fail (kata-nerdctl allowlist).
+    return build("gmail", "v1", credentials=creds, cache_discovery=False, static_discovery=True)
 
 
 def http_status(e: BaseException) -> int | None:
