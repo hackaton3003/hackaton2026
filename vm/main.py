@@ -37,10 +37,10 @@ from fetch.source import (
 from forensics.attribution import (
     UNKNOWN,
     attribute,
+    body_texts,
     headers_text,
     parse_address,
     parse_date,
-    scan_texts,
     week_start_of,
 )
 from forensics.model import Attribution, MailForAnalysis
@@ -210,14 +210,16 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
             atts = collect(fm.raw, deadline=time.monotonic() + EXTRACT_DEADLINE_S - (clock() - t0),
                            defer=fm.gmail_id not in carried)
             att_text = "\n".join(a.text for a in atts if a.text)
-            text = "\n".join([attribution.subject, attribution.body_text, att_text])
+            # AN-8: rules, INJ and the model see the whole visible text, not only the innermost body
+            bt = body_texts(fm.raw)
+            visible = bt.visible or attribution.body_text
+            text = "\n".join([attribution.subject, visible, att_text])
             kw_hits = match_keywords(text, keywords)
             area_hits = match_areas(text, areas)
-            raw_body, hidden_html = scan_texts(fm.raw)
             inj_hits = detect_injection(attribution.subject, attribution.display_name_hint or "",
-                                        attribution.body_text, hidden_html, raw_body, att_text)  # INJ-1, code only
+                                        visible, bt.hidden, bt.raw, att_text)  # INJ-1, code only
             mail = MailForAnalysis(gmail_id=fm.gmail_id, attribution=attribution, attachments=atts,
-                                   internal_date=fm.internal_date)
+                                   internal_date=fm.internal_date, visible_text=visible)
 
             analysis, state, analyzed_at, style = None, "pending_analysis", None, None
             if not (out.ollama_down or out.budget_out) and clock() - t0 + slowest < ANALYZE_DEADLINE_S:

@@ -185,8 +185,17 @@ def hidden_text(html: str) -> str:
     return " ".join(" ".join(_parse(html).hidden).split())
 
 
-def html_to_text(html: str) -> str:
+def html_texts(html: str) -> tuple[str, str]:
+    """(html_to_text(html), hidden_text(html)) from one parse."""
     p = _parse(html)
+    return _visible(p), " ".join(" ".join(p.hidden).split())
+
+
+def html_to_text(html: str) -> str:
+    return _visible(_parse(html))
+
+
+def _visible(p: _Text) -> str:
     text = "".join(p.out).replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
     text = "\n".join(lines)

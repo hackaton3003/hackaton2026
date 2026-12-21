@@ -12,8 +12,9 @@ from email import message_from_bytes, policy
 from email.message import EmailMessage, Message
 from email.parser import BytesHeaderParser
 from email.utils import parseaddr, parsedate_to_datetime
+from typing import NamedTuple
 
-from forensics.htmltext import MAX_HIDDEN, hidden_text, html_to_text
+from forensics.htmltext import MAX_HIDDEN, html_texts, html_to_text
 from forensics.model import Attribution, AttributionMethod, DateSource
 
 UNKNOWN = "unknown@invalid"
@@ -239,36 +240,112 @@ def body_of(msg: Message) -> str:
 
 
 MAX_SCAN = 200_000  # chars of raw text-part content kept for the INJ-1 scan (rules/injection.MAX_FIELD)
+MAX_VISIBLE = MAX_BODY  # chars of text-part content read for the whole visible text (AN-8)
+MAX_ALT_DEDUPE = 10  # alternatives compared pairwise; a larger group is kept whole
+_URL = re.compile(r"(?:https?://|mailto:|www\.)\S{0,2000}", re.I)
+_WORD = re.compile(r"\w+")
 
 
-def scan_texts(raw: bytes) -> tuple[str, str]:
-    """(raw_body, hidden_html_text) for the INJ-1 scan (CONTRACT §5.2), never raises on hostile input.
+class BodyTexts(NamedTuple):
+    visible: str  # AN-8: every text part's visible text, both alternatives when they differ, forwards whole
+    raw: str  # INJ-1: every text part decoded but not converted (HTML source included), at most MAX_SCAN chars
+    hidden: str  # INJ-1: the text the HTML parts hide from a reader, at most MAX_HIDDEN chars
 
-    raw_body: every non-attachment text part (plain and HTML source, forwarded messages included), decoded but not
-    converted, at most MAX_SCAN chars. hidden_html_text: the text that the HTML parts hide from a reader."""
+
+def _body_part(part: Message) -> bool:
+    """A text/plain or text/html part that is mail text, not a file: the complement of extract's _is_attachment,
+    so no text is read twice (once here, once as an attachment) and none is missed."""
+    try:
+        if part.is_multipart() or part.get_content_type() not in ("text/plain", "text/html"):
+            return False
+        return not part.get_filename() and (part.get_content_disposition() or "").lower() != "attachment"
+    except Exception:  # noqa: BLE001 - malformed parameters: extract treats it as a file
+        return False
+
+
+def _text_parts(msg: Message) -> list[tuple[Message, int | None]]:
+    """Body text parts in MIME order with their alternative group: the index of the nearest multipart/alternative
+    ancestor inside the same message (None if there is none). Bounded like iter_parts()."""
+    out: list[tuple[Message, int | None]] = []
+    todo: list[tuple[Message, int, int | None]] = [(msg, 0, None)]
+    seen = 0
+    while todo and seen < MAX_PARTS:
+        part, depth, group = todo.pop()
+        seen += 1
+        if not part.is_multipart():
+            if _body_part(part):
+                out.append((part, group))
+            continue
+        if depth >= MAX_PART_DEPTH:
+            continue
+        ctype = part.get_content_type()
+        if ctype == "multipart/alternative":
+            group = seen
+        elif ctype == "message/rfc822":
+            group = None  # a forwarded message is never an alternative of the text around it
+        payload = part.get_payload()
+        if isinstance(payload, list):
+            todo.extend((p, depth + 1, group) for p in reversed(payload[:MAX_PARTS]) if isinstance(p, Message))
+    return out
+
+
+def _words(text: str) -> str:
+    """Word sequence for comparing alternatives: links dropped, case folded, one space between words."""
+    return " " + " ".join(_WORD.findall(_URL.sub(" ", text).casefold())) + " "
+
+
+def _dedupe_alternatives(texts: list[tuple[str, int | None]]) -> list[str]:
+    """Drop an alternative whose word sequence is a contiguous run of another alternative's in the same group
+    (Gmail's plain and HTML copies of one text). Different texts are both kept: a phrase can't be hidden in one
+    alternative, and word order is kept, so a keyword phrase split across alternatives is never lost."""
+    groups: dict[int, list[int]] = {}
+    for i, (_, g) in enumerate(texts):
+        if g is not None:
+            groups.setdefault(g, []).append(i)
+    drop: set[int] = set()
+    for members in groups.values():
+        if len(members) < 2 or len(members) > MAX_ALT_DEDUPE:
+            continue
+        keys = {i: _words(texts[i][0]) for i in members}
+        for i in members:
+            for j in members:
+                if i != j and j not in drop and keys[i] in keys[j] and (keys[i] != keys[j] or j < i):
+                    drop.add(i)
+                    break
+    return [t for i, (t, _) in enumerate(texts) if i not in drop and t]
+
+
+def body_texts(raw: bytes) -> BodyTexts:
+    """The mail's whole visible text (AN-8) and the INJ-1 scan inputs, from one walk. Never raises on hostile
+    input: whatever was read before an error is kept.
+
+    visible: every text/plain and text/html part that isn't an attachment (forwarded messages included), HTML
+    converted with html_to_text, plain and HTML alternatives both kept unless one only repeats the other, and the
+    whole part, so a forwarder's note above a (real or fake) forward line is kept. Read up to MAX_VISIBLE chars.
+    Attribution and the disc text still use the innermost body (Attribution.body_text)."""
+    visible: list[tuple[str, int | None]] = []
     raw_parts: list[str] = []
     hidden: list[str] = []
-    n_raw = n_hidden = 0
+    n_in = n_raw = n_hidden = 0
     try:
         msg, _ = parse_message(raw)
-        for part in iter_parts(msg):
-            if n_raw >= MAX_SCAN:
+        for part, group in _text_parts(msg):
+            if n_in >= MAX_VISIBLE:
                 break
-            if part.is_multipart() or part.get_content_maintype() != "text":
-                continue
-            if part.get_content_disposition() == "attachment" or part.get_filename():
-                continue
-            text = _part_text(part)[: MAX_SCAN - n_raw]
-            raw_parts.append(text)
-            n_raw += len(text)
-            if part.get_content_subtype() == "html" and n_hidden < MAX_HIDDEN:
-                h = hidden_text(text)[: MAX_HIDDEN - n_hidden]
-                if h:
-                    hidden.append(h)
-                    n_hidden += len(h)
-    except Exception:  # noqa: BLE001,S110 - hostile MIME: scan what was read so far
+            text = _part_text(part)[: MAX_VISIBLE - n_in]
+            n_in += len(text)
+            if n_raw < MAX_SCAN:
+                raw_parts.append(text[: MAX_SCAN - n_raw])
+                n_raw += len(raw_parts[-1])
+            if part.get_content_subtype() == "html":
+                text, h = html_texts(text)
+                if h and n_hidden < MAX_HIDDEN:
+                    hidden.append(h[: MAX_HIDDEN - n_hidden])
+                    n_hidden += len(hidden[-1])
+            visible.append((text.replace("\r\n", "\n").replace("\r", "\n").strip(), group))
+    except Exception:  # noqa: BLE001,S110 - hostile MIME: keep what was read so far
         pass
-    return "\n".join(raw_parts), " ".join(hidden)
+    return BodyTexts("\n\n".join(_dedupe_alternatives(visible)), "\n".join(raw_parts), " ".join(hidden))
 
 
 def _part_text(part: Message) -> str:

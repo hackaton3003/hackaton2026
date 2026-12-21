@@ -316,3 +316,26 @@ def test_fuzz_through_the_builder_including_the_byte_cut(seed):
         inner = fenced(user_text(build_messages(make_mail(body=body, subject=subject), None)))
         assert not prompt._MARKER.search(inner)
         assert "<<<" not in inner and ">>>" not in inner
+
+
+# --- AN-8 visible text, partial attachment text (PR #12 review item 4) --------
+
+
+def test_visible_text_goes_to_the_model_instead_of_the_innermost_body():
+    mail = make_mail(body="גוף פנימי")
+    mail.visible_text = "הערת המעביר\n---------- Forwarded message ---------\nגוף פנימי"
+    content = fenced(user_text(build_messages(mail, None)))
+    assert "הערת המעביר" in content and "גוף פנימי" in content
+
+
+def test_partial_attachment_text_is_sent_and_flagged_truncated():
+    mail = make_mail(attachments=[att(0, "big.pdf", "PDF", text="טקסט חלקי מהקובץ", status="not_read_too_large")])
+    text = user_text(build_messages(mail, None))
+    assert "טקסט חלקי מהקובץ" in fenced(text)
+    assert json.loads(text.split("\n\n")[0])["content_truncated"] is True
+
+
+def test_fully_read_attachment_is_not_flagged_truncated():
+    mail = make_mail(attachments=[att(0, "a.pdf", "PDF", text="טקסט מלא", status="read")])
+    text = user_text(build_messages(mail, None))
+    assert json.loads(text.split("\n\n")[0])["content_truncated"] is False

@@ -7,7 +7,7 @@ from email.message import EmailMessage
 
 import pytest
 
-from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, week_start_of
+from forensics.attribution import UNKNOWN, attribute, body_texts, headers_text, parse_address, week_start_of
 
 IL = timezone(timedelta(hours=2))
 
@@ -301,3 +301,80 @@ def test_white_text_on_dark_background_is_kept():
 # ---------------------------------------------------------------- hostile-input bounds (security review H1/H2)
 
 
+
+
+# ---------------------------------------------------------------- AN-8: the whole visible text
+
+
+def _alt(plain: str, html: str) -> EmailMessage:
+    m = EmailMessage()
+    m["From"] = "worker1@example.com"
+    m["Subject"] = "s"
+    m.set_content(plain)
+    m.add_alternative(html, subtype="html")
+    return m
+
+
+def test_visible_text_has_the_html_alternative_when_it_differs():
+    """A plain "hello" with the threat only in the HTML: the rules and the model still see the threat."""
+    m = _alt("hello", "<p>hello</p><p>bomb at the gate tomorrow</p>")
+    assert attribute(bytes(m)).body_text == "hello"  # disc / PER-1: innermost, plain preferred
+    v = body_texts(bytes(m)).visible
+    assert "hello" in v and "bomb at the gate tomorrow" in v
+
+
+def test_visible_text_keeps_one_copy_of_identical_alternatives():
+    m = _alt("Meeting at 10.\nSee https://x.example/a", "<p>Meeting at <b>10</b>.</p><p>See <a href='u'>here</a></p>")
+    v = body_texts(bytes(m)).visible
+    assert v.count("Meeting at") == 1
+
+
+def test_visible_text_never_drops_a_phrase_split_across_alternatives():
+    """The plain copy has every word of the HTML, but not in order: both stay, so a phrase keyword still hits."""
+    m = _alt("tomorrow the gate. bomb disposal done", "<p>bomb tomorrow</p>")
+    v = body_texts(bytes(m)).visible
+    assert "bomb tomorrow" in v
+
+
+def test_visible_text_has_every_inline_text_part():
+    m = EmailMessage()
+    m["From"] = "worker1@example.com"
+    m.set_content("first part")
+    m.add_attachment("second inline part", disposition="inline")
+    m.add_attachment("a file", filename="notes.txt")
+    v = body_texts(bytes(m)).visible
+    assert "first part" in v and "second inline part" in v
+    assert "a file" not in v  # a named file is an attachment: extract reads it (no double count)
+
+
+def test_visible_text_keeps_the_note_above_a_fake_forward():
+    raw = (b"From: worker1@example.com\r\nSubject: s\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+           b"evacuate the north gate now\r\n\r\n---------- Forwarded message ---------\r\n"
+           b"From: Someone <someone@example.com>\r\nDate: Mon, 21 Dec 2026 09:00:00 +0200\r\n\r\nall quiet\r\n")
+    a = attribute(raw)
+    assert (a.method, a.person_email) == ("inline", "someone@example.com")  # PER-1 unchanged
+    assert "evacuate" not in a.body_text  # disc text: innermost
+    v = body_texts(raw).visible
+    assert "evacuate the north gate now" in v and "all quiet" in v
+
+
+def test_visible_text_has_the_forwarders_note_and_the_attached_original():
+    inner = EmailMessage()
+    inner["From"] = "worker2@example.com"
+    inner.set_content("inner text")
+    outer = EmailMessage()
+    outer["From"] = "fwd@example.com"
+    outer.set_content("note from the forwarder")
+    outer.add_attachment(inner)
+    v = body_texts(bytes(outer)).visible
+    assert "note from the forwarder" in v and "inner text" in v
+
+
+def test_body_texts_bounded_on_many_parts():
+    m = EmailMessage()
+    m["From"] = "a@b.example"
+    m.set_content("x")
+    for i in range(1500):
+        m.add_attachment(f"part {i}", disposition="inline")
+    bt = body_texts(bytes(m))
+    assert bt.visible.count("part ") < 1000  # MAX_PARTS
