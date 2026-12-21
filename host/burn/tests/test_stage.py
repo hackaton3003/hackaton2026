@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 STAGE = HERE.parent / "stage.py"
@@ -114,6 +115,10 @@ class PlanTest(unittest.TestCase):
             for i, m in enumerate(mails):
                 for j, a in enumerate(m["attachments"]):
                     a["src"] = self.src(f"{i}-{j}")
+        for m in mails:
+            for a in m.get("attachments") or []:
+                if "size" not in a and Path(a.get("src") or "").is_file():
+                    a["size"] = Path(a["src"]).stat().st_size
         p = {"version": 1, "plan_id": "p1", "label": "NOA_W51", "device": "/dev/sr0", "person_name": NAME,
              "mails": mails}
         p.update(kw)
@@ -168,7 +173,8 @@ class PlanTest(unittest.TestCase):
         p = self.plan(person_name="Dan", mails=[dict(MAILS[1], attachments=[
             {"type_group": "File", "name": "File1FromDan.txt", "src": self.src("a")}])])
         stage.validate(p, self.data)
-        p["mails"][0]["attachments"].append({"type_group": "File", "name": "File2FromDan.txt", "src": self.src("b")})
+        p["mails"][0]["attachments"].append({"type_group": "File", "name": "File2FromDan.txt", "src": self.src("b"),
+                                            "size": 10})
         stage.validate(p, self.data)
 
     def test_joliet_length_limit(self):
@@ -189,6 +195,31 @@ class PlanTest(unittest.TestCase):
             f.truncate(stage.PAYLOAD_LIMIT + 1)  # sparse
         mails = [dict(MAILS[1], attachments=[{"type_group": "Video", "name": f"Video1From{NAME}.mp4", "src": str(big)}])]
         self.bad(self.plan(mails=mails), "4.5 GB")
+
+    def test_payload_limit_counts_the_text_file(self):
+        p = self.plan()
+        text_len = len(stage.render_text(NAME, p["mails"]))
+        att_total = sum(a["size"] for m in p["mails"] for a in m["attachments"])
+        stage.validate(p, self.data)
+        with mock.patch.object(stage, "PAYLOAD_LIMIT", att_total + text_len - 1):
+            self.bad(p, "4.5 GB")
+        with mock.patch.object(stage, "PAYLOAD_LIMIT", att_total + text_len):
+            stage.validate(p, self.data)
+
+    def test_attachment_size_is_required(self):
+        for size in (None, "10", True, -1):
+            p = self.plan()
+            a = p["mails"][0]["attachments"][0]
+            if size is None:
+                del a["size"]
+            else:
+                a["size"] = size
+            self.bad(p, "integer size")
+
+    def test_attachment_size_changed(self):
+        p = self.plan()
+        p["mails"][0]["attachments"][0]["size"] = 11
+        self.bad(p, "size changed")
 
     def test_device(self):
         self.bad(self.plan(device="/tmp/x"), "device")

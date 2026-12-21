@@ -166,6 +166,61 @@ class ScoreTest(unittest.TestCase):
         self.assertIn("| m2 |", p.stdout)
         self.assertEqual(set(json.loads(out_json.read_text(encoding="utf-8"))), {"m1", "m2"})
 
+    def test_attribution_is_checked_where_asserted(self):
+        d = make_run(self.root / "r1", GOOD)  # every mail stored as direct, via_account NULL
+        exp = json.loads(json.dumps(EXPECTED))
+        exp[0].update(attribution_method="direct", via_account=None)
+        exp[1].update(attribution_method="autoforward", via_account="hackaton3003@example.com")
+        r = score.score(exp, score.load_runs([d]))
+        self.assertEqual(r["mismatches"]["attribution"],
+                         [("001-threat-he", ("autoforward", "hackaton3003@example.com"), ("direct", None))])
+        self.assertFalse(r["deterministic_ok"])
+        # null attribution_method = not asserted
+        self.assertTrue(score.score(EXPECTED, score.load_runs([d]))["deterministic_ok"])
+
+    def test_null_expected_areas_is_not_asserted(self):
+        d = make_run(self.root / "r1", GOOD, overrides={"000-routine-he": {"areas": ["a1"]}})
+        exp = json.loads(json.dumps(EXPECTED))
+        self.assertEqual([m[0] for m in score.score(exp, score.load_runs([d]))["mismatches"]["areas"]],
+                         ["000-routine-he"])
+        exp[0]["expected_areas"] = None
+        self.assertEqual(score.score(exp, score.load_runs([d]))["mismatches"]["areas"], [])
+
+    def test_startup_is_not_a_per_mail_time(self):
+        d = make_run(self.root / "r1", GOOD)
+        # run started 10:00:00; 45 s of VM boot and warm-up, then mails 5 s apart with one 10 s outlier
+        at = ["10:00:45", "10:00:50", "10:00:55", "10:01:05", "10:01:10", "10:01:15"]
+        con = sqlite3.connect(d / "run.sqlite")
+        for e, t in zip(EXPECTED, at):
+            con.execute("UPDATE analysis SET analyzed_at=? WHERE mail_gmail_id=?", (f"2026-12-21T{t}+02:00", e["id"]))
+        con.commit()
+        con.close()
+        r = score.score(EXPECTED, score.load_runs([d]))
+        self.assertEqual(r["startup_s_max"], 45.0)
+        self.assertEqual(r["sec_per_mail_max"], 10.0)  # the real outlier, not the startup
+        self.assertEqual(r["sec_per_mail_avg"], 6.0)
+        self.assertIn("| 45 |", score.report({"m1": r}))
+
+    def test_time_without_offset_is_a_contract_error(self):
+        d = make_run(self.root / "r1", GOOD)
+        con = sqlite3.connect(d / "run.sqlite")
+        con.execute("UPDATE analysis SET analyzed_at='2026-12-21T10:00:10' WHERE mail_gmail_id='000-routine-he'")
+        con.commit()
+        con.close()
+        with self.assertRaises(SystemExit) as cm:
+            score.score(EXPECTED, score.load_runs([d]))
+        self.assertIn("offset", str(cm.exception))
+
+    def test_run_without_run_info_is_rejected(self):
+        d = make_run(self.root / "r1", GOOD)
+        con = sqlite3.connect(d / "run.sqlite")
+        con.execute("DELETE FROM run_info")
+        con.commit()
+        con.close()
+        with self.assertRaises(SystemExit) as cm:
+            score.load_runs([d])
+        self.assertIn(str(d), str(cm.exception))
+
     def test_unfinished_run_is_rejected(self):
         d = make_run(self.root / "r1", GOOD)
         (d / "DONE").unlink()

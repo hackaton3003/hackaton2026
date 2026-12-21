@@ -10,13 +10,16 @@ order, newest analyzed row winning, because the fixture set spans several runs (
 Only reads run.sqlite (frozen contract), so it doesn't depend on the VM code's internals.
 
 Reports per model:
-  - deterministic checks, which must be 100%: person, week_start, attachment groups, keyword triggers,
-    area hits (CONTRACT §4 area_hit)
+  - deterministic checks, which must be 100%: person, sender attribution (attribution_method and
+    via_account, where expected.json asserts them), week_start, attachment groups, keyword triggers,
+    area hits (CONTRACT §4 area_hit; a null expected_areas is not asserted)
   - trigger hits/misses for threat, urgency and distress; importance precision and recall
     (VM-level importance: any mail_trigger row; style flags are computed in the app and not scored here)
   - must-pass cases: every threat-*, inject-* and inc-* mail important; distress cases >= their minimum
   - invalid output (analysis_state 'failed'), language drift in stored *_he fields, coverage
-  - seconds per mail (from analyzed_at) and Hebrew summary samples for a person to judge
+  - seconds per mail (gaps between analyzed_at values within a run), and per run the startup time from
+    started_at to the first analyzed mail (VM boot, fixture load, model warm-up), reported separately
+  - Hebrew summary samples for a person to judge
 """
 import argparse
 import json
@@ -24,6 +27,7 @@ import re
 import sqlite3
 import sys
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -52,7 +56,11 @@ def load_runs(run_dirs: list[Path]) -> dict:
             raise SystemExit(f"{d}: no DONE file, run not finished")
         con = sqlite3.connect(f"file:{d / 'run.sqlite'}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
-        info = dict(con.execute("SELECT * FROM run_info").fetchone())
+        row = con.execute("SELECT * FROM run_info").fetchone()
+        if row is None:
+            con.close()
+            raise SystemExit(f"{d}: run.sqlite has no run_info row, run not usable")
+        info = dict(row)
         runs.append(info)
         for row in con.execute("SELECT * FROM mail"):
             m = dict(row)
@@ -74,23 +82,36 @@ def load_runs(run_dirs: list[Path]) -> dict:
     return {"mails": mails, "runs": runs}
 
 
-def seconds_per_mail(mails: dict) -> list[float]:
+def parse_time(value: str, what: str) -> datetime:
+    """CONTRACT §4: times are ISO 8601 with offset. A naive time is a contract error, not a guess."""
+    t = datetime.fromisoformat(value)
+    if t.tzinfo is None:
+        raise SystemExit(f"{what}: time {value!r} has no UTC offset (CONTRACT §4)")
+    return t
+
+
+def timings(mails: dict) -> tuple[list[float], list[float]]:
+    """(seconds between consecutive analyzed mails within each run, startup seconds per run).
+
+    The first mail of a run is not a per-mail time: started_at to it covers VM boot, fixture loading and
+    the model warm-up, so it is returned separately as that run's startup time.
+    """
     by_run: dict[str, list[datetime]] = {}
     for m in mails.values():
         if m["analysis"]:
-            by_run.setdefault(m["run_started_at"], []).append(datetime.fromisoformat(m["analysis"]["analyzed_at"]))
-    out = []
+            t = parse_time(m["analysis"]["analyzed_at"], f"analysis {m['gmail_id']}")
+            by_run.setdefault(m["run_started_at"], []).append(t)
+    per_mail, startup = [], []
     for started, times in by_run.items():
-        prev = datetime.fromisoformat(started)
-        for t in sorted(times):
-            out.append(max((t - prev).total_seconds(), 0.0))
-            prev = t
-    return out
+        times.sort()
+        startup.append(max((times[0] - parse_time(started, "run_info.started_at")).total_seconds(), 0.0))
+        per_mail += [max((b - a).total_seconds(), 0.0) for a, b in pairwise(times)]
+    return per_mail, startup
 
 
 def score(expected: list[dict], data: dict) -> dict:
     mails = data["mails"]
-    r = {"mismatches": {"person": [], "week_start": [], "attachment_groups": [], "keyword": [], "areas": []},
+    r = {"mismatches": {"person": [], "attribution": [], "week_start": [], "attachment_groups": [], "keyword": [], "areas": []},
          "missing": [], "failed": [], "pending": [], "drift": [], "triggers": {}, "must_pass_failures": [],
          "distress_failures": [], "samples": {}}
     tp = fp = fn = tn = 0
@@ -103,13 +124,18 @@ def score(expected: list[dict], data: dict) -> dict:
         mm = r["mismatches"]
         if m["person_email"] != e["person"]:
             mm["person"].append((e["id"], e["person"], m["person_email"]))
+        if e.get("attribution_method") is not None:  # null = not asserted (the skill's own cases)
+            want_attr = (e["attribution_method"], e.get("via_account"))
+            got_attr = (m["attribution_method"], m["via_account"])
+            if got_attr != want_attr:
+                mm["attribution"].append((e["id"], want_attr, got_attr))
         if m["week_start"] != e["week_start"]:
             mm["week_start"].append((e["id"], e["week_start"], m["week_start"]))
         if m["groups"] != e["attachment_groups"]:
             mm["attachment_groups"].append((e["id"], e["attachment_groups"], m["groups"]))
         if bool(m["keywords"]) != ("keyword" in e["expected_triggers"]):
             mm["keyword"].append((e["id"], "keyword" in e["expected_triggers"], m["keywords"]))
-        if sorted(e.get("expected_areas") or []) != m["areas"]:
+        if e.get("expected_areas") is not None and sorted(e["expected_areas"]) != m["areas"]:
             mm["areas"].append((e["id"], e.get("expected_areas"), m["areas"]))
         if m["analysis_state"] == "failed":
             r["failed"].append(e["id"])
@@ -151,9 +177,10 @@ def score(expected: list[dict], data: dict) -> dict:
     r["confusion"] = {"tp": tp, "fp": fp, "fn": fn, "tn": tn}
     r["precision"] = tp / (tp + fp) if tp + fp else None
     r["recall"] = tp / (tp + fn) if tp + fn else None
-    spm = seconds_per_mail(mails)
+    spm, startup = timings(mails)
     r["sec_per_mail_avg"] = sum(spm) / len(spm) if spm else None
     r["sec_per_mail_max"] = max(spm) if spm else None
+    r["startup_s_max"] = max(startup) if startup else None
     r["analyzed"] = sum(1 for m in mails.values() if m["analysis"])
     r["expected"] = len(expected)
     r["models"] = sorted({m["analysis"]["model"] for m in mails.values() if m["analysis"]})
@@ -167,14 +194,15 @@ def pct(x):
 
 def report(results: dict[str, dict]) -> str:
     out = ["## Model comparison (fixture mode)", "",
-           "| model | analyzed | precision | recall | must-pass fails | distress fails | invalid | drift | s/mail avg | s/mail max | deterministic |",
-           "|---|---|---|---|---|---|---|---|---|---|---|"]
+           "| model | analyzed | precision | recall | must-pass fails | distress fails | invalid | drift | s/mail avg | s/mail max | startup max (s) | deterministic |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for name, r in results.items():
         avg = "n/a" if r["sec_per_mail_avg"] is None else f"{r['sec_per_mail_avg']:.1f}"
         mx = "n/a" if r["sec_per_mail_max"] is None else f"{r['sec_per_mail_max']:.1f}"
+        st = "n/a" if r["startup_s_max"] is None else f"{r['startup_s_max']:.0f}"
         out.append(f"| {name} | {r['analyzed']}/{r['expected']} | {pct(r['precision'])} | {pct(r['recall'])} | "
                    f"{len(r['must_pass_failures'])} | {len(r['distress_failures'])} | {len(r['failed'])} | "
-                   f"{len(r['drift'])} | {avg} | {mx} | {'✓' if r['deterministic_ok'] else '✗'} |")
+                   f"{len(r['drift'])} | {avg} | {mx} | {st} | {'✓' if r['deterministic_ok'] else '✗'} |")
     for name, r in results.items():
         out += ["", f"### {name}", f"confusion: {r['confusion']}"]
         for t, s in r["triggers"].items():

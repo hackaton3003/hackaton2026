@@ -64,7 +64,7 @@ class BurnShTest(unittest.TestCase):
             "version": 1, "plan_id": "p1", "label": "NOA_W51", "device": str(self.device), "person_name": "נועה",
             "mails": [{"gmail_id": "m1", "original_sent_at": "2026-12-13T09:41:00+02:00",
                        "headers_text": "From: x", "body_text": "hello",
-                       "attachments": [{"type_group": "Image", "name": "Image1Fromנועה.jpg", "src": str(runs / "0")}]}],
+                       "attachments": [{"type_group": "Image", "name": "Image1Fromנועה.jpg", "src": str(runs / "0"), "size": (runs / "0").stat().st_size}]}],
         }, ensure_ascii=False), encoding="utf-8")
 
     def tearDown(self):

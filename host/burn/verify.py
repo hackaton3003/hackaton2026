@@ -5,7 +5,7 @@
 
 Reads exactly size(ISO) bytes from DEVICE and compares sha256 values. Prints `PROGRESS verify <percent>`
 lines while reading, then the ISO's sha256 on the last line. Exit status: 0 = match, 1 = mismatch or read
-error (reason on stderr). Waits up to 90 s for the drive to report the medium again after growisofs
+error (reason on stderr). Waits up to 90 s for the drive to open and return its first bytes after growisofs
 reloads the tray.
 """
 import hashlib
@@ -25,30 +25,49 @@ def sha256_file(path: str) -> tuple[str, int]:
     return h.hexdigest(), n
 
 
-def open_device(device: str, wait_s: float):
+def open_device(device: str, n: int, wait_s: float):
+    """Open DEVICE and read its first n bytes, retrying both until wait_s has passed.
+
+    After growisofs reloads the tray the drive can open while the medium is still spinning up, and the
+    first read then fails (EIO, ENOMEDIUM) or returns nothing. Neither means the disc is bad (BRN-7/8).
+    Returns the open file and the first chunk.
+    """
     deadline = time.monotonic() + wait_s
     while True:
+        f = None
         try:
-            return open(device, "rb", buffering=0)
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(2)
+            f = open(device, "rb", buffering=0)  # noqa: SIM115 - returned open to read_back
+            chunk = f.read(n)
+            if chunk:
+                return f, chunk
+            err: OSError = OSError("medium not ready: empty first read")
+        except OSError as e:
+            err = e
+        if f is not None:
+            f.close()
+        if time.monotonic() >= deadline:
+            raise err
+        time.sleep(2)
 
 
 def read_back(device: str, size: int, wait_s: float = WAIT_S) -> str:
     h, done, last = hashlib.sha256(), 0, -1
-    with open_device(device, wait_s) as f:
-        while done < size:
-            chunk = f.read(min(CHUNK, size - done))
-            if not chunk:
-                raise OSError(f"short read: {done} of {size} bytes")
+    if size == 0:
+        return h.hexdigest()
+    f, chunk = open_device(device, min(CHUNK, size), wait_s)
+    with f:
+        while True:
             h.update(chunk)
             done += len(chunk)
             pct = done * 100 // size
             if pct != last:
                 print(f"PROGRESS verify {pct}", flush=True)
                 last = pct
+            if done >= size:
+                break
+            chunk = f.read(min(CHUNK, size - done))
+            if not chunk:
+                raise OSError(f"short read: {done} of {size} bytes")
     return h.hexdigest()
 
 

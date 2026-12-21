@@ -17,7 +17,10 @@ Writes, in addition to the skill's files:
   OUT/config/areas.json, OUT/config/people-context.json, OUT/config/settings.json  (CONTRACT §3)
   OUT/expected.json  extended per mail with: via_account, attribution_method, expected_style_flag,
                      expected_distress_min, expected_areas, expected_effective_area, expected_incident
-  (null in an extended field means "not asserted": the skill's cases have no seeded history.)
+  (null in an extended field means "not asserted": the skill's cases have no seeded history, so their
+  STY, distress, attribution and incident fields are null. expected_areas is asserted for every case,
+  the skill's included: [] means the mail names no area in config/areas.json, which the generator's
+  tests check against the written aliases.)
 
 Addresses are fictional (example.com). Dates are relative to now, so every mail is in the past and the
 special cases are each worker's newest mails. Standard library only.
@@ -225,7 +228,7 @@ def main() -> None:
         old.unlink()
 
     expected = run_skill(out, a.seed)
-    for e in expected:  # the skill's cases have no seeded history: STY/area fields not asserted
+    for e in expected:  # no seeded history: STY fields not asserted; areas asserted as [] (see docstring)
         e.setdefault("via_account", None)
         e.setdefault("attribution_method", None)
         e.update(expected_style_flag=None, expected_distress_min=None, expected_areas=[],

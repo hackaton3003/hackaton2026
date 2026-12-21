@@ -80,6 +80,7 @@ growisofs -dvd-compat -Z "$DEVICE=$ISO" 2>&1 | progress burn || finish bad burn_
 echo "PROGRESS burn 100"
 
 # 4. verify: read the disc back and compare sha256 with the ISO
+echo "PROGRESS verify 0"   # before verify.py, which may wait up to 90 s for the drive
 python3 "$HERE/burn/verify.py" "$DEVICE" "$ISO" | tee "$WORK/verify.out" | grep --line-buffered '^PROGRESS '
 [[ ${PIPESTATUS[0]} == 0 ]] || finish bad verify_failed
 sha=$(tail -n 1 -- "$WORK/verify.out")

@@ -154,13 +154,17 @@ def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> None
             src = Path(a.get("src") or "").resolve()
             if not src.is_relative_to(runs) or not src.is_file():
                 raise PlanError(f"attachment source must be a file under {runs}: {a.get('src')!r}")
+            want = a.get("size")
+            if not isinstance(want, int) or isinstance(want, bool) or want < 0:
+                raise PlanError(f"attachment {name!r} needs an integer size from the planner")
             size = src.stat().st_size
-            if size != a.get("size", size):
+            if size != want:
                 raise PlanError(f"attachment size changed: {a.get('src')!r}")
             total += size
     for n in originals:
         if utf16_len(n) > JOLIET_MAX:
             raise PlanError(f"name longer than {JOLIET_MAX} UTF-16 units (Joliet): {n!r}")
+    total += len(render_text(person, mails))   # MailsFrom<name>.txt is on the disc too (BRN-1)
     if total > PAYLOAD_LIMIT:
         raise PlanError("payload over 4.5 GB: the planner must split the week (BRN-6)")
 
