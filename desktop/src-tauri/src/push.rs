@@ -26,6 +26,8 @@ static TOPIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_-]{16,64}
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PushResult {
     pub ok: bool,
+    /// A short code for the UI's Hebrew text: timeout, no_connection, http_<n>, no_topic,
+    /// invalid_topic or other. Details go to the log only.
     pub error: Option<String>,
     pub at: String,
 }
@@ -42,7 +44,7 @@ pub fn push_url(topic: &str) -> Result<String, String> {
     if TOPIC.is_match(topic) {
         Ok(format!("{NTFY_BASE}{topic}"))
     } else {
-        Err("invalid ntfy topic".into())
+        Err("invalid_topic".into())
     }
 }
 
@@ -66,7 +68,10 @@ fn send(topic: &str, msg: &PushMessage) -> Result<(), String> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
-        .map_err(|e| format!("push client: {}", e.without_url()))?;
+        .map_err(|e| {
+            log::warn!("push client: {}", e.without_url());
+            "other".to_string()
+        })?;
     let mut req = client.post(url).body(msg.body.clone());
     for (k, v) in msg.headers {
         req = req.header(k, v);
@@ -76,21 +81,22 @@ fn send(topic: &str, msg: &PushMessage) -> Result<(), String> {
         if e.is_timeout() {
             "timeout".to_string()
         } else if e.is_connect() {
-            "no connection to ntfy.sh".to_string()
+            "no_connection".to_string()
         } else {
-            format!("{e}")
+            log::warn!("push send: {e}");
+            "other".to_string()
         }
     })?;
     if resp.status().is_success() {
         Ok(())
     } else {
-        Err(format!("ntfy.sh answered HTTP {}", resp.status().as_u16()))
+        Err(format!("http_{}", resp.status().as_u16()))
     }
 }
 
 fn topic_of(db: &Mutex<Connection>) -> Result<String, String> {
-    let conn = db.lock().map_err(|e| e.to_string())?;
-    crate::db::get_setting(&conn, "ntfy_topic").map_err(|e| e.to_string())?.ok_or_else(|| "no ntfy topic".into())
+    let conn = db.lock().map_err(|_| "other".to_string())?;
+    crate::db::get_setting(&conn, "ntfy_topic").map_err(|_| "other".to_string())?.ok_or_else(|| "no_topic".into())
 }
 
 /// Sends and emits `push://result`. With `record`, the result is kept for run status (PUSH-4).
@@ -164,6 +170,6 @@ mod tests {
     fn invalid_topic_never_reaches_the_network() {
         // The URL is checked before any client is built, and the error does not echo the topic.
         let err = send("BAD TOPIC", &message("x".into())).unwrap_err();
-        assert_eq!(err, "invalid ntfy topic");
+        assert_eq!(err, "invalid_topic");
     }
 }
