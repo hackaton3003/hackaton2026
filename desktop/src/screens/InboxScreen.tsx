@@ -1,8 +1,9 @@
-import { ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { Bell, ChevronLeft, ChevronRight, Inbox, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Segmented } from "@/components/ui/segmented";
 import { EmptyState, ErrorState, LoadingState } from "@/components/ui/states";
 import { MailDetailView } from "@/components/MailDetailView";
 import { useAsync } from "@/hooks/useAsync";
@@ -47,10 +48,15 @@ export function InboxScreen() {
             />
           </div>
           <div className="flex items-center justify-between text-sm">
-            <label className="flex cursor-pointer items-center gap-2">
-              <input type="checkbox" checked={importantOnly} onChange={(e) => setImportantOnly(e.target.checked)} className="size-4 accent-primary" />
-              {he.inbox.importantOnly}
-            </label>
+            <Segmented
+              label={he.inbox.filterLabel}
+              value={importantOnly ? "important" : "all"}
+              onChange={(v) => setImportantOnly(v === "important")}
+              options={[
+                { value: "all", label: he.inbox.filterAll, icon: <Inbox aria-hidden /> },
+                { value: "important", label: he.inbox.filterImportant, icon: <Bell aria-hidden /> },
+              ]}
+            />
             {data && <span className="text-muted-foreground">{he.inbox.total(data.total)}</span>}
           </div>
         </div>
