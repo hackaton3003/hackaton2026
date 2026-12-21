@@ -219,8 +219,33 @@ fn write_plan(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)
 }
 
+/// Is a `burn.sh` still running on this plan? An app that crashed leaves its burn.sh running (it has its
+/// own process group), and that burn.sh is still writing a disc from this plan and work dir. burn.sh is
+/// started as `bash burn.sh <plan>`, so any process with the plan's path as an argument is it.
+pub fn plan_in_use(plan: &Path) -> bool {
+    let want = plan.as_os_str().as_encoded_bytes();
+    let Ok(procs) = std::fs::read_dir("/proc") else { return false };
+    procs.flatten().any(|p| {
+        p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
+            && std::fs::read(p.path().join("cmdline"))
+                .is_ok_and(|c| c.split(|b| *b == 0).skip(1).any(|arg| arg == want))
+    })
+}
+
+/// A plan of this folder that some burn.sh is still running.
+pub fn running_plan(dir: &Path) -> Option<PathBuf> {
+    let re = Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}\.json$").expect("static pattern");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| re.is_match(&e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .find(|p| plan_in_use(p))
+}
+
 /// Removes plan files and work dirs a past run left behind (an app restart, a cancelled retry), except
-/// the pair named by `keep`. Only names of the plan-id form, never anything else in the folder.
+/// the pair named by `keep` and any pair a burn.sh is still running on. Only names of the plan-id
+/// form, never anything else in the folder.
 pub fn clean_stale(dir: &Path, keep: Option<&Path>) {
     let re = Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}\.(json|d)$").expect("static pattern");
     let keep_stem = keep.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned());
@@ -228,6 +253,10 @@ pub fn clean_stale(dir: &Path, keep: Option<&Path>) {
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if !re.is_match(&name) || keep_stem.as_deref().is_some_and(|k| name.starts_with(&format!("{k}."))) {
+            continue;
+        }
+        let stem = name.split('.').next().unwrap_or_default();
+        if plan_in_use(&dir.join(format!("{stem}.json"))) {
             continue;
         }
         let p = e.path();
@@ -348,6 +377,10 @@ impl Burner {
             return Err("busy: another burn is running".into());
         }
         let dir = burn_dir(&env.data).map_err(|e| format!("workdir: {e}"))?;
+        if running_plan(&dir).is_some() {
+            // a burn.sh of an earlier app instance still owns the burner
+            return Err("busy: another burn.sh is still running".into());
+        }
 
         // After reinsert_disc: the same request runs the same plan again, which only verifies.
         if let Some(p) = inner.pending.take() {
@@ -971,5 +1004,45 @@ mod tests {
         lock(&b.inner).running = None;
         b.clean_at_start(tmp.path());
         assert!(!old.exists() && !dir.join("20261221T101500Z-1.d").exists());
+    }
+
+    #[test]
+    fn a_plan_a_burn_sh_still_runs_on_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = burn_dir(tmp.path()).unwrap();
+        let plan = dir.join("20261221T101500Z-1.json");
+        std::fs::write(&plan, "{}").unwrap();
+        std::fs::create_dir(dir.join("20261221T101500Z-1.d")).unwrap();
+        let old = dir.join("20261221T090000Z-1.json"); // an earlier one nobody runs
+        std::fs::write(&old, "{}").unwrap();
+        let s = script(tmp.path(), "sleep 30");
+        let mut child = spawn(&s, &plan, tmp.path()).unwrap(); // bash <script> <plan>, as burn.sh is
+        assert!(plan_in_use(&plan) && !plan_in_use(&old));
+        assert_eq!(running_plan(&dir), Some(plan.clone()));
+        clean_stale(&dir, None);
+        assert!(plan.exists() && dir.join("20261221T101500Z-1.d").exists(), "a running burn keeps its files");
+        assert!(!old.exists(), "the stale one goes");
+        let b = Burner::new();
+        b.clean_at_start(tmp.path());
+        assert!(plan.exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!plan_in_use(&plan) && running_plan(&dir).is_none());
+        clean_stale(&dir, None);
+        assert!(!plan.exists());
+    }
+
+    #[test]
+    fn start_is_busy_while_an_earlier_instances_burn_sh_runs() {
+        let r = rig(&ok_script());
+        let dir = burn_dir(&r.env.data).unwrap();
+        let plan = dir.join("20261221T101500Z-1.json");
+        std::fs::write(&plan, "{}").unwrap();
+        let s = script(r.tmp.path(), "sleep 30");
+        let mut child = spawn(&s, &plan, r.tmp.path()).unwrap();
+        let e = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap_err();
+        assert!(e.starts_with("busy"), "{e}");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }
