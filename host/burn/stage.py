@@ -45,7 +45,8 @@ it belongs to (CONTRACT §2), a regular file, with no symlink below runs/ and no
 size and sha256 must match the plan, i.e. what the VM recorded in run.sqlite.
 Disc text: a header or body line that is exactly ========== or starts with "mail FROM:" gets one
 leading space (BRN-10), so mail content can't fake a block. Lookalikes count too (PRD BRN-10): every
-Default_Ignorable_Code_Point and U+2800 are ignored, and so is leading or trailing Unicode whitespace;
+Default_Ignorable_Code_Point and U+2800 are ignored, so is every other Cf and Cc character (except
+whitespace such as a tab), and so is leading or trailing Unicode whitespace;
 "mail" and "FROM" may be separated by any whitespace, FROM may be followed by whitespace, the colon may
 be ":" or the fullwidth "：". U+2028, U+2029 and U+0085 are line breaks (written as CRLF), and each line
 is checked on its own. The line itself is otherwise unchanged.
@@ -86,6 +87,7 @@ DEFAULT_IGNORABLE = (
 IGNORABLE_RE = re.compile("[" + "".join(f"\\U{a:08x}-\\U{b:08x}" for a, b in DEFAULT_IGNORABLE) + "]")
 # Unicode White_Space (not Python's \s, which also takes \x1c-\x1f)
 WS = "[\t\n\v\f\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"
+WS_RE = re.compile(WS)
 EDGE_WS_RE = re.compile(f"^{WS}+|{WS}+$")
 BLOCK_START_RE = re.compile(f"mail{WS}+FROM{WS}*[:\uff1a]")   # BRN-10: "mail FROM:", "mail  FROM :", "mail FROM："
 LINE_BREAK_RE = re.compile("\r\n|\r|\n|\u2028|\u2029|\u0085")
@@ -105,7 +107,11 @@ class PlanError(ValueError):
 
 
 def sanitize(name: str) -> str:
-    kept = "".join(c for c in name if c not in FORBIDDEN and not unicodedata.category(c).startswith("C"))
+    # control, format, private-use and unassigned (C*), and the line and paragraph separators (Zl, Zp)
+    kept = "".join(
+        c for c in name
+        if c not in FORBIDDEN and not unicodedata.category(c).startswith("C") and unicodedata.category(c) not in ("Zl", "Zp")
+    )
     return kept.strip(" .")
 
 
@@ -125,7 +131,11 @@ def crlf(s: str) -> list[str]:
 def fakes_a_block(line: str) -> bool:
     """BRN-10: would this line pass for a block boundary? Default-ignorable characters and U+2800 don't
     count, nor does whitespace at either end; see BLOCK_START_RE for the "mail FROM:" forms."""
-    key = EDGE_WS_RE.sub("", IGNORABLE_RE.sub("", line))
+    key = IGNORABLE_RE.sub("", line)
+    # every other format (Cf) and control (Cc) character is ignored too (U+FFF9..FFFB, \x1c, \x00, ...),
+    # except those that are Unicode whitespace (\t, \v, \f): "mail\tFROM:" is still the block start
+    key = "".join(c for c in key if unicodedata.category(c) not in ("Cf", "Cc") or WS_RE.match(c))
+    key = EDGE_WS_RE.sub("", key)
     return key == SEPARATOR or BLOCK_START_RE.match(key) is not None
 
 
