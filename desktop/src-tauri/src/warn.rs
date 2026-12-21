@@ -92,7 +92,10 @@ impl Warnings {
                 s.next = Some(Instant::now() + s.interval);
                 s.plays += 1;
                 drop(s);
-                play();
+                // A failing audio backend must never kill the alarm loop.
+                if std::panic::catch_unwind(play).is_err() {
+                    log::error!("alarm: sound playback panicked");
+                }
                 continue;
             }
             let wait = match (s.active, s.next) {
@@ -129,7 +132,8 @@ pub fn play_alert() {
         for f in [988.0_f32, 740.0] {
             sink.append(SineWave::new(f).take_duration(Duration::from_millis(220)).amplify(0.35));
         }
-        sink.append(SineWave::new(0.0).take_duration(Duration::from_millis(180)));
+        // Silence between bursts (a 0 Hz SineWave panics in rodio).
+        sink.append(SineWave::new(440.0).take_duration(Duration::from_millis(180)).amplify(0.0));
     }
     sink.sleep_until_end();
 }
