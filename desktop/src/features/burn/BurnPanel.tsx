@@ -429,9 +429,15 @@ function BurnProgress({ burn, onNext, onClose }: { burn: BurnState; onNext: () =
 
   // Close on the "disc not verified yet" notice: the backend lets the waiting disc go, so a later burn of
   // the same week starts a new disc and never silently verifies the old one.
-  const onCloseWaiting = () => {
-    void burnApi.cancelBurn().catch(() => undefined);
-    onClose();
+  const onCloseWaiting = async () => {
+    setCancelError(null);
+    try {
+      await burnApi.cancelBurn();
+      onClose();
+    } catch (e) {
+      // not released: the notice stays, so the operator isn't told the disc is gone when it is not
+      setCancelError(errorText(String(e)));
+    }
   };
 
   const retry = (verifyOnly = false) => {
@@ -546,8 +552,9 @@ function BurnProgress({ burn, onNext, onClose }: { burn: BurnState; onNext: () =
               <RotateCcw aria-hidden />
               {burnHe.verifyAgain}
             </Button>
-            <Button size="sm" variant="outline" onClick={onCloseWaiting}>{burnHe.close}</Button>
+            <Button size="sm" variant="outline" onClick={() => void onCloseWaiting()}>{burnHe.close}</Button>
           </div>
+          {cancelError && <ErrorState message={cancelError} />}
         </div>
       )}
 
