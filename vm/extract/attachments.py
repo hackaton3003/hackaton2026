@@ -351,6 +351,8 @@ def run_worker(kind: str, data: bytes, charset: str | None = None,
         res = json.loads(stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return "error", ""
+    if not isinstance(res, dict):  # a compromised worker may print any JSON (D116)
+        return "error", ""
     if res.get("status") == "too_large":
         return "not_read_too_large", ""
     if res.get("status") == "truncated" and isinstance(res.get("text"), str):

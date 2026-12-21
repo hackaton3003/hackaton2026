@@ -54,17 +54,17 @@ if [[ ${MAIL_SOURCE+set} == set ]]; then
 fi
 # --- 3b. reachability check (SCHED-7), still before any VM ----------------------------------------------------
 # All curls run in parallel (Google 4 s each, Ollama 3 s): the whole check takes at most ~4 s. Any HTTP answer
-# from Google counts as reachable; curl exit 6 = DNS, anything else = unreachable.
+# from Google counts as reachable; curl exit 6 = DNS, anything else = unreachable. curl -q (first argument) skips
+# the service user's ~/.curlrc ($DATA), --proto pins the scheme, and the run lock (fd 9) is closed for the check (D110).
 as_svc() { if [[ $EUID -eq 0 ]]; then runuser -u "$SVC_USER" -- "$@"; else "$@"; fi; }
-reach_check() {   # prints the failure code, or nothing
-  local tmp h rc code=""
-  tmp=$(mktemp -d)
+reach_check() {   # $1: an empty root-only temp dir. Prints the failure code, or nothing
+  local tmp=$1 h rc code=""
   if [[ $source_mode == gmail ]]; then
     for h in oauth2.googleapis.com gmail.googleapis.com; do
-      ( rc=0; as_svc curl -sS -o /dev/null --max-time 4 "https://$h/" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/$h" ) &
+      ( rc=0; as_svc curl -q -sS --proto =https -o /dev/null --max-time 4 "https://$h/" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/$h" ) &
     done
   fi
-  ( rc=0; as_svc curl -sS --max-time 3 --max-filesize 4194304 "http://$OLLAMA_IP:$OLLAMA_PORT/api/tags" \
+  ( rc=0; as_svc curl -q -sS --proto =http --max-time 3 --max-filesize 4194304 "http://$OLLAMA_IP:$OLLAMA_PORT/api/tags" \
       >"$tmp/tags" 2>/dev/null || rc=$?; echo "$rc" >"$tmp/ollama" ) &
   wait
   if [[ $source_mode == gmail ]]; then
@@ -78,10 +78,11 @@ reach_check() {   # prints the failure code, or nothing
     if [[ $(<"$tmp/ollama") != 0 ]]; then code=OLLAMA_DOWN
     elif ! patrol model-ok <"$tmp/tags"; then code=MODEL_MISSING; fi
   fi
-  rm -rf "$tmp"
   printf '%s' "$code"
 }
-check=$(reach_check)
+check_tmp=$(mktemp -d) && [[ -d $check_tmp ]] || die "could not create a temp dir for the reachability check"
+check=$(reach_check "$check_tmp" 9>&-)
+rm -rf -- "$check_tmp"
 if [[ -n $check ]]; then
   patrol check-failed --code "$check" <<<"$plan" || die "could not write scheduler.json"
   log "no run: reachability check failed ($check); no VM started (SCHED-7)"
@@ -96,8 +97,8 @@ if [[ $source_mode == fixtures ]]; then
   mounts+=(-v "$DATA/fixtures:/fixtures:ro")
 fi
 if [[ $source_mode != gmail ]]; then
-  # No Gmail: the VM needs no egress but Ollama, so the Google and DNS sets of an earlier Gmail run are emptied.
-  nft_flush_sets google4 dns4 || die "could not empty the egress sets (fail closed)"
+  # No Gmail: the VM needs no egress but Ollama, so the Google set of an earlier Gmail run is emptied.
+  nft_flush_sets google4 || die "could not empty the egress sets (fail closed)"
 else
   nft_flush_sets || die "could not empty pull4 (fail closed)"
   # The token is mounted read-only, only in Gmail mode, and only if it's a regular file. Without it the VM
@@ -108,11 +109,11 @@ else
   else
     log "warning: no Gmail token (run host/gmail-auth.py); the run will record the error"
   fi
-  # Refresh the Google + DNS allowlist sets and pin each Google name to an address that is in the set.
+  # Refresh the Google allowlist set and pin each Google name to an address that is in the set (no DNS, D111).
   if pin_lines=$(nft_refresh_sets); then
     while read -r line; do [[ -n $line ]] && pins+=("$line"); done <<<"$pin_lines"
   else
-    nft_flush_sets google4 dns4 || die "could not empty the egress sets (fail closed)"
+    nft_flush_sets google4 || die "could not empty the egress sets (fail closed)"
     log "warning: allowlist refresh failed (offline?); the run will record the error"
   fi
 fi
@@ -133,8 +134,8 @@ end_run() {
   local rc=$?
   trap - EXIT
   nerdctl rm -f "$name" >/dev/null 2>&1 || true
-  # Between runs mailnet needs nothing but Ollama: no Google, no DNS (else Ollama's IP would have them too).
-  nft_flush_sets google4 dns4 || log "warning: could not empty the egress sets after the run"
+  # Between runs mailnet needs nothing but Ollama: no Google, no pull.
+  nft_flush_sets google4 || log "warning: could not empty the egress sets after the run"
   patrol finish || log "warning: could not write running: false to scheduler.json"
   exit "$rc"
 }
@@ -151,7 +152,7 @@ cap_output() { { head -c 65536; cat >/dev/null; } >&2; }
 set +e
 timeout -k 20 540 nerdctl run --rm --pull never --name "$name" \
   --runtime io.containerd.kata.v2 \
-  --network "$NET" --add-host "ollama:$OLLAMA_IP" "${pins[@]}" \
+  --network "$NET" --dns 127.0.0.1 --add-host "ollama:$OLLAMA_IP" "${pins[@]}" \
   --memory 2g --cpus 2 \
   --read-only --tmpfs /tmp:size=512m \
   --user "$svc_uid:$svc_gid" --cap-drop ALL --security-opt no-new-privileges \

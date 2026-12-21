@@ -1,10 +1,11 @@
 # Track A status (one session does all of track A since 2026-12-21 ~14:30)
 
-**As of 2026-12-21 ~15:40.** Replace this file at the end of each session; don't append.
-Worktrees: `~/Desktop/hackathon/hackaton2026` (`track-a-inj-sched8` → pushed as `track-a-runout`, PR #12),
-`~/Desktop/hackathon/hackaton2026-flow2` (`track-a-host-run`, not pushed).
+**As of 2026-12-21 ~16:30.** Replace this file at the end of each session; don't append.
+PR #12 (`track-a-runout`) and PR #25 (`track-a-host-run` up to e81bc7e) were merged to main on 2026-12-21 15:49.
+Everything after that is on **`track-a-gate1`** (from main; `track-a-host-run` 10a4122..dca2cf3 = D110–D114 and
+`track-a-inj-sched8` fe6b168..01cfb88 = D115–D116 merged in, no rebase), the Gate 1 PR.
 
-## PR #12 (`track-a-runout` → main): the whole VM pipeline
+## PR #12 (merged): the whole VM pipeline
 Held by the coordinator (PR #12 comment, 12:20Z) for 2 HIGH (AN-8), 1 MEDIUM (worker token access), 5 /code-review
 items, 4 lows, plus INJ and SCHED-7/8. All done on `track-a-inj-sched8`, origin/main merged in (8fc9e14, not rebased:
 the stack has merge commits; PR #12 is the only open track A PR).
@@ -31,15 +32,15 @@ fixed in 9f87388 (D75–D79); the security re-check of 9f87388 (2 M, 5 L) fixed 
 (fcntl signal to the parent, INJ missing a field's tail) are closed.
 
 ## Checks (system `/usr/bin/python3`, from `vm/`)
-- `tests/unit`: 561 passed, 3 skipped, ~8 s on the old 24-mail box and ~9 s on the 92-mail box
-  (`DEMO_DIR=<dir from fixtures/generate_demo.py>`); `tests/eval`: 30 passed, ~6 s. ruff clean. IN-2 grep clean.
-- `host/tests` (flow2 worktree, from the repo root): 103 passed, ~8 s; `bash -n host/run-once.sh` ok.
-- Note: the local `fixtures/demo` is the old 24-mail box. Regenerate it with
-  `python3 fixtures/generate_demo.py fixtures/demo` to get track C's INJ cases.
+- `tests/unit`: 570 passed, 3 skipped, ~5.8 s (D115; it had crept to 9.2 s). ruff clean. IN-2 grep clean.
+- `fixtures/demo` regenerated (92 mails, identical files). `test_gate1_all_fixtures`: every `inject-*` mail (12) gets
+  an `injection` trigger and no other mail does (INJ-3).
+- `host/tests` (flow2 worktree, from the repo root): 126 passed, ~11 s; ruff + `bash -n` clean.
 
 ## Open
-- `track-a-host-setup` / `track-a-host-run` (setup-host, firewall, run-once, SCHED, SCHED-7) are not pushed and
-  have no PR yet. Their open review items are in `vm/docs/STATUS-flow2.md` on that branch.
+- Host side: `vm/docs/STATUS-flow2.md` (D110–D114 come with `track-a-gate1`).
+- Final `mail-security-reviewer` (D116): clean at MEDIUM+ on vm/ and host/. LOW 2 (token owner/mode check before
+  the mount) waits for `host/gmail-auth.py`. Track C: ingest must refuse symlinks under `runs/`.
 - Sandbox is a deny list (D77); an allow list needs each parser's syscalls measured on the demo PC.
 - Sniff: one 5 s worker run per mail; a libmagic-slow
   attachment makes its siblings use the signature table.

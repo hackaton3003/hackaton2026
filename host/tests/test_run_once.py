@@ -37,7 +37,11 @@ STUBS = {
         if [[ $1 == list ]]; then
           [[ -z ${STUB_NO_TABLE:-} ]] || exit 1
           printf 'table inet mailsentinel {\n\tchain x {\n'
-          printf '\t\tip saddr 10.89.0.0/24 counter packets 0 bytes 0 drop\n\t}\n}\n'
+          for r in 'iifname "nerdctl1" meta nfproto ipv6' 'iifname "nerdctl1" ip saddr != 10.89.0.0/24' \
+                   'iifname "nerdctl1"' 'ip saddr 10.89.0.0/24' 'oifname "nerdctl1"'; do
+            printf '\t\t%s counter packets 0 bytes 0 drop\n' "$r"
+          done
+          printf '\t}\n}\n'
         fi
         exit 0
     """,
@@ -57,6 +61,9 @@ STUBS = {
     "curl": r"""
         url="${@: -1}"
         echo "$url" >> "$STUB_LOG/curl"
+        echo "first=$1 proto=$(for i in "$@"; do [[ $prev == --proto ]] && echo "$i"; prev=$i; done)" \
+          >> "$STUB_LOG/curl-args"
+        [[ -e /proc/$$/fd/9 ]] && echo "$url" >> "$STUB_LOG/curl-fd9"
         case "$url" in
           https://*) exit "${STUB_GOOGLE_RC:-0}" ;;
           */api/tags)
@@ -69,6 +76,12 @@ STUBS = {
         exit 7
     """,
 }
+
+
+CONFLIST = json.dumps({"cniVersion": "1.0.0", "name": "mailnet", "plugins": [
+    {"type": "bridge", "bridge": "nerdctl1", "isGateway": True, "ipMasq": True,
+     "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.89.0.0/24", "gateway": "10.89.0.1"}]]}},
+    {"type": "portmap"}, {"type": "firewall"}, {"type": "tuning"}]})
 
 
 @pytest.fixture
@@ -84,9 +97,12 @@ def env(tmp_path):
         (data / d).mkdir(parents=True)
     log = tmp_path / "log"
     log.mkdir()
+    cni = tmp_path / "cni"
+    cni.mkdir()
+    (cni / "nerdctl-mailnet.conflist").write_text(CONFLIST, encoding="utf-8")
     e = {k: v for k, v in os.environ.items() if k not in ("MAIL_SOURCE", "TZ")}
     e.update(PATH=f"{bin_dir}:{os.environ['PATH']}", DATA=str(data), LOCK_FILE=str(tmp_path / "run.lock"),
-             STUB_LOG=str(log))
+             STUB_LOG=str(log), CNI_NETCONF=str(cni))
     return {"env": e, "data": data, "log": log, "tmp": tmp_path}
 
 
@@ -274,13 +290,37 @@ def test_setup_host_takes_the_lock_through_open_lock():
     assert "umask 077" in common and "/run/lock" not in common.replace("in the world-writable /run/lock", "")
 
 
-def test_gmail_run_empties_google_and_dns_at_the_end(env):
+def test_gmail_run_empties_google_dns_and_pull_at_the_end(env):
     stub = env["tmp"] / "bin" / "nft"
     stub.write_text(stub.read_text().replace(
         'echo "$*" >> "$STUB_LOG/nft"', 'echo "$*" >> "$STUB_LOG/nft"; [[ $1 == -f ]] && cat >> "$STUB_LOG/nft-tx"'))
     assert run_once(env).returncode == 0
-    tx = (env["log"] / "nft-tx").read_text()
-    assert tx.rstrip().endswith("flush set inet mailsentinel dns4")  # the last transaction, after the VM
+    last = (env["log"] / "nft-tx").read_text().rstrip().split("\n")[-3:]  # the last transaction, after the VM
+    assert sorted(last) == [f"flush set inet mailsentinel {s}" for s in ("dns4", "google4", "pull4")]
+
+
+def test_vm_gets_no_dns_and_pinned_names(env):
+    """D111: the VM's resolver is a dead 127.0.0.1; ollama and both Google names come from --add-host."""
+    assert run_once(env).returncode == 0
+    run = nerdctl_runs(env)[0]
+    assert " --dns 127.0.0.1 " in run and "--add-host ollama:10.89.0.2" in run
+    assert "--add-host=oauth2.googleapis.com:" in run and "--add-host=gmail.googleapis.com:" in run
+    tx = (env["log"] / "nft").read_text()
+    assert "dns4 {" not in tx  # a run never fills the DNS set
+
+
+def test_no_vm_when_the_table_is_for_another_bridge(env):
+    """mailnet re-created with a new bridge: the loaded rules don't filter it, so no VM (fail closed, D111)."""
+    conf = env["tmp"] / "cni" / "nerdctl-mailnet.conflist"
+    conf.write_text(CONFLIST.replace("nerdctl1", "nerdctl2"), encoding="utf-8")
+    r = run_once(env, MAIL_SOURCE="fixtures")
+    assert r.returncode == 1 and "allowlist" in r.stderr and nerdctl_runs(env) == []
+
+
+def test_no_vm_without_the_cni_config(env):
+    (env["tmp"] / "cni" / "nerdctl-mailnet.conflist").unlink()
+    r = run_once(env, MAIL_SOURCE="fixtures")
+    assert r.returncode == 1 and nerdctl_runs(env) == []
 
 
 # --- SCHED-7: reachability check before any VM (CONTRACT §3.1 step 4b) ---------------------------------------
@@ -318,6 +358,25 @@ def test_failed_check_uses_up_the_waiting_request(env):
     assert "OLLAMA_DOWN" in r.stderr and nerdctl_runs(env) == []
     r = run_once(env)  # Ollama back: the old request doesn't start a run, "run now" can be pressed again
     assert r.returncode == 0 and "not due" in r.stderr and nerdctl_runs(env) == []
+
+
+def test_failed_check_uses_up_a_request_from_the_near_future(env):
+    """A requested_at up to FUTURE_SKEW ahead stays used up after a failed check (D110, security review LOW 3)."""
+    write_scheduler(env)
+    (env["data"] / "config" / "run-request.json").write_text(json.dumps(
+        {"requested_at": (datetime.now().astimezone() + timedelta(minutes=2)).isoformat()}), encoding="utf-8")
+    r = run_once(env, STUB_OLLAMA_RC="7")
+    assert "OLLAMA_DOWN" in r.stderr and nerdctl_runs(env) == []
+    r = run_once(env, STUB_OLLAMA_RC="7")  # next tick: no second check, no scheduler.json churn
+    assert r.returncode == 0 and "not due" in r.stderr and "reachability" not in r.stderr
+
+
+def test_check_curls_skip_curlrc_pin_the_scheme_and_lack_the_lock_fd(env):
+    """curl -q first (no ~/.curlrc of the service user), --proto pinned, run lock fd 9 closed (D110)."""
+    run_once(env)
+    args = (env["log"] / "curl-args").read_text().splitlines()
+    assert sorted(args) == ["first=-q proto==http", "first=-q proto==https", "first=-q proto==https"]
+    assert not (env["log"] / "curl-fd9").exists()
 
 
 def test_fixture_mode_checks_only_ollama_and_a_good_check_is_recorded(env):

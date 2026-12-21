@@ -1,52 +1,45 @@
-# Track A flow 2 status (rules, analyze, host/)
+# Track A host status (PR #25 merged; rest in `track-a-gate1`)
 
-**As of 2026-12-21 14:05.** Flow 2's own file: replace it each session, don't append. Flow 1 keeps `STATUS.md`.
-Worktree: `~/Desktop/hackathon/hackaton2026-flow2`. Decisions: `DECISIONS.md` D34–D50, plus D100+ for new ones.
+**As of 2026-12-21 ~16:20.** Replace this file each session, don't append. One session does all of track A;
+`STATUS.md` (main tree) covers PR #12. Worktree: `~/Desktop/hackathon/hackaton2026-flow2`.
 
-## Branches (stacked on origin/main 90a0849; nothing pushed yet)
-| Branch | Tip | Contains |
-|---|---|---|
-| `track-a-rules` | 18b9a4c | normalize, keyword/area match, config loaders + review fixes |
-| `track-a-analyze` | 300f718 | prompt, Ollama call, validation + review fixes; **PR #5 fix 7** (OperatorContext caps, clamp before validation) |
-| `track-a-host-setup` | 9b3d15a | `setup-host.sh`, `lib/common.sh`, track A docs (flow 1's docs commit is included), D100 |
-| `track-a-host-run` | this commit | **2d SCHED:** `lib/patrol.py`, `run-once.sh`, `run-now.sh`, `firewall-up.sh`, systemd units, containerd drop-in, setup-host install step, `host/tests/`, D101–D106 |
+## Branch
+PR #25 (`track-a-host-run`) was merged to main at e81bc7e. Its later commits (D110–D114: SCHED-7 hardening, the
+bridge-keyed allowlist, the D113/D114 fallback table) reach main through `track-a-gate1`, the Gate 1 PR.
 
-All four were rebased onto origin/main today (`git rebase --update-refs --onto origin/main e4faa56`). PR order: rules → analyze → host-setup → host-run.
-
-## Checks (system `/usr/bin/python3`; the `python3` on PATH is a venv without httpx)
+## Checks (from the repo root, system `/usr/bin/python3`)
 | What | Result |
 |---|---|
-| `vm/`: pytest, ruff | 209 passed in 0.5 s, clean |
-| `host/tests` (from the repo root) | 90 passed in 4.8 s; `ruff check host/` clean |
-| `bash -n host/*.sh`, `systemd-analyze verify` on the units | ok (no shellcheck on this PC) |
-| IN-2 grep (`vm/`) | one hit: `sys.path.insert(` in track D's `tests/unit/test_sty_features.py`. It's a list insert, not Gmail, but the gate says "finds nothing". Narrow the pattern or ask D to change the line. |
+| `python3 -m pytest host/tests -q` | 126 passed, ~11 s (`test_firewall.py` loads the real ruleset in `unshare -rn`) |
+| `ruff check host/`, `bash -n host/run-once.sh` | clean |
 
-## Reviews of this session
+## Reviews
 | What | Review | State |
 |---|---|---|
-| PR #5 fix 7 (300f718) | security: verified OK | done |
-| SCHED 2d (0e69539..0da1e45) | `/code-review high`: 5 findings | 4 fixed in 0da1e45; 1 by design, see D103 |
-| SCHED 2d | `mail-security-reviewer`: 0 HIGH, 1 MED, 11 LOW | MED + L1–L10 fixed in 0da1e45; L11 (path-unit trigger limit) documented in the unit |
+| SCHED 2d (patrol, run-once, units) | `/code-review high` + `mail-security-reviewer`, then a re-review | fixed (0da1e45, 75c001d) |
+| SCHED-7, 25b761f | `mail-security-reviewer`: 0 HIGH/MED, 3 LOW + 1 note | all fixed in D110 |
+| SCHED-7 + hardening + D111/D112 (25b761f^..f9d0768) | `/code-review high`: 1 important (outage retried every tick) | fixed, D113 |
+| 10a4122 + 37d19aa | `mail-security-reviewer`: 0 HIGH/MED, 4 LOW; agrees with D112 | LOW 1–3 fixed (D113, D102 note); LOW 4 noted in D111 |
+| D113, 5e07a2e | `/code-review high`: 1 nit (fallback left IPv6 open) | fixed, D114 |
 
-The lock-file MED, the `DATA` mismatch and the timeout/promote race were each found by both reviews. A re-review of 0da1e45 hasn't been run yet.
+## Open (needed for Gate 1: "mail-security-reviewer clean on host/")
+1. ~~MED: IPv6 and spoofed sources~~: fixed by D111 (rules keyed on the bridge from the CNI config), reviewed.
+2. ~~MED: DNS to upstream resolvers~~: fixed by D111 (the VM gets no DNS; dns4 is for a pulling Ollama only), reviewed.
+3. ~~MED: a VM can take 10.89.0.2~~: closed by the D112 mitigation (SCHED-7 check + no extra rights on .2), no
+   `--ip-range` (it would most likely block Ollama's static IP). Decided by the user on 2026-12-21.
 
-## Open items
-**For the coordinator / PO:**
-1. **D103:** while a run is active, `run-now.sh` queues one request, as the GATES item expects ("5 calls during a run → exactly one extra run"), but the app refuses with "busy". PRD SCHED-4 can be read either way. Confirm, or the app and host should agree.
-2. The app compares `requested_at > last_started_at`. The host also requires `> last_request_at` and ignores times more than 5 min in the future. B should use the same rule for `request_pending`, or a future timestamp shows "pending" forever.
-3. Timestamps in `scheduler.json` carry microseconds (`2026-12-21T14:00:00.123456+02:00`). They're valid ISO-8601; B's parser must accept fractions.
-4. B should write the config files 0640 (setgid `config/` gives the group, but not the read bit). Without that, the VM (service uid) can't read them.
+**Not built:** `host/gmail-auth.py`, which Gate 3 needs. It's on hold until the coordinator says "Gate 1 passed: go".
+For now `run-once.sh` only warns when the token is missing.
 
-**Still open from earlier reviews (not part of this task):**
-- analyze 75b6584: **HIGH** quadratic `clean_mail_text` (until-stable loop + NFKC expansion after the cap); MED: the whole prompt isn't budgeted against `num_ctx`; LOW: the `[...]` cut token, some marker variants survive.
-- host-setup: MED IPv6/spoofed sources not filtered, DNS to upstream resolvers (exfiltration tunnel), a VM can take `10.89.0.2` (use `--ip-range`). The PO items (shared Google IPs/SNI, the VM can reach all of Ollama's API) and the nits are unchanged.
-- Done in this session: the 2c HIGH (no table after a reboot; run-once now fails closed, plus the boot firewall unit), "setup-host doesn't take run-once's flock", and "grep -q under pipefail" (nft_table_ok uses here-strings).
+**For the coordinator / PO:** D103 (run-now during a run queues one request, but the app says "busy"); B's
+`request_pending` should use the host rule; `scheduler.json` timestamps carry microseconds; B writes config files 0640.
+PO: shared Google IPs/SNI; the VM can reach all of Ollama's API.
 
-**Not yet built:** `host/gmail-auth.py` (part of 2d in the plan). `run-once.sh` only warns when the token is missing.
-
-## Demo PC checklist (Gate 1 items that need the real host)
-1. `sudo host/setup-host.sh --fixtures fixtures/demo` twice, with no errors. Check `systemctl status mailsentinel-firewall` and `nft list table inet mailsentinel`.
-2. `echo MAIL_SOURCE=fixtures | sudo tee /etc/default/mail-sentinel`, then `sudo systemctl start mailvm.service`. Expect a run dir with `DONE`, and `scheduler.json` with `running: false`.
-3. Inside the VM, `curl https://example.com` fails (fixture mode empties google4/dns4).
-4. `sudo host/setup-host.sh --enable`. During a run, call `host/run-now.sh` 5 times. Expect exactly one extra run, ≥ 60 s after the first ends (`journalctl -u mailvm.service`).
-5. Reboot. The table is back before containerd, and Ollama is up.
+## Demo PC checklist (Gate 1)
+1. `sudo host/setup-host.sh --fixtures fixtures/demo` twice, with no errors. `nft list table inet mailsentinel` names the
+   same bridge as `ip -br link` shows for 10.89.0.1 (D111).
+2. `MAIL_SOURCE=fixtures`, then `systemctl start mailvm.service` → a run dir with `DONE`, and `running: false`.
+3. Inside the VM, `curl https://example.com` fails.
+4. During a run, 5× `host/run-now.sh` → exactly one extra run.
+5. Gmail hosts blocked in nft → "run now" gives `GMAIL_UNREACHABLE` in ≤ 10 s with no VM. Stop Ollama → `OLLAMA_DOWN`.
+6. Reboot: the table is back before containerd.

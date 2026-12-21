@@ -75,7 +75,7 @@ fi
 # Wait for an active run (run-once.sh holds the lock), so the reload never empties the sets under a running VM.
 open_lock
 flock -w 600 9 || die "a run still holds $LOCK_FILE after 10 min"
-nft_apply_rules
+nft_apply_rules || die "could not load the nft allowlist for $NET"
 nft_refresh_sets >/dev/null || log "warning: Google allowlist empty (offline?); run-once.sh refreshes it every run"
 log "nftables allowlist loaded (table $NFT_TABLE)"
 
@@ -84,9 +84,16 @@ ollama_ok() {
   [[ $(nerdctl inspect -f '{{.State.Running}}' ollama 2>/dev/null) == true ]] &&
   [[ $(nerdctl inspect -f "{{index .Config.Labels \"${OLLAMA_LABEL%%=*}\"}}" ollama 2>/dev/null) == "${OLLAMA_LABEL#*=}" ]]
 }
+# A pull resolves through the --dns servers fixed when the container was made, and dns4 opens only the host's
+# current ones: after a network change (another venue's DHCP) they differ, so recreate Ollama first (D113).
+ollama_dns_ok() {
+  [[ -z $PULL ]] && return 0
+  [[ $(nerdctl exec ollama awk '$1 == "nameserver" {print $2}' /etc/resolv.conf 2>/dev/null | sort -u) \
+     == "$(upstream_dns)" ]]
+}
 dns_args=()
 while read -r ip; do [[ -n $ip ]] && dns_args+=(--dns "$ip"); done < <(upstream_dns)
-if ollama_ok; then
+if ollama_ok && ollama_dns_ok; then
   log "ollama already on $NET"
 else
   nerdctl rm -f ollama >/dev/null 2>&1 || true
@@ -102,10 +109,10 @@ for _ in $(seq 30); do nerdctl exec ollama ollama list >/dev/null 2>&1 && break;
 nerdctl exec ollama ollama list >/dev/null 2>&1 || die "ollama not answering: nerdctl logs ollama"
 
 if [[ -n $PULL ]]; then
-  # Ollama has no egress. Open HTTPS for its IP only while pulling, and close it again whatever happens.
-  close_pull() { nft "flush set $NFT_TABLE pull4" || true; }
+  # Ollama has no egress. Open HTTPS and DNS for its IP only while pulling, and close them again whatever happens.
+  close_pull() { nft_flush_sets || true; }
   trap close_pull EXIT
-  nft "add element $NFT_TABLE pull4 { $OLLAMA_IP }"
+  nft_open_pull || die "could not open the pull sets"
   nerdctl exec ollama ollama pull "$PULL"
   close_pull
   trap - EXIT
