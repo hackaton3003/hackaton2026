@@ -19,11 +19,13 @@ VM = Path(__file__).resolve().parents[2]
 
 
 class HttpError(Exception):
-    """Shape of googleapiclient.errors.HttpError: e.resp.status."""
+    """Shape of googleapiclient.errors.HttpError: e.resp.status, e.content (JSON bytes), e.error_details."""
 
-    def __init__(self, status: int) -> None:
+    def __init__(self, status: int, reason: str = "") -> None:
         super().__init__(f"HTTP {status}")
         self.resp = type("Resp", (), {"status": status})()
+        self.content = json.dumps({"error": {"code": status, "errors": [{"reason": reason}]}}).encode()
+        self.error_details = [{"reason": reason}] if reason else ""
 
 
 class Req:
@@ -258,6 +260,41 @@ def test_build_gmail_uses_static_discovery(monkeypatch, tmp_path):
     assert built == [{"service": "gmail", "version": "v1", "credentials": built[0]["credentials"],
                       "cache_discovery": False, "static_discovery": True}]
     assert "discoveryServiceUrl" not in built[0]
+
+
+@pytest.mark.parametrize("err", [HttpError(403, "userRateLimitExceeded"), HttpError(403, "rateLimitExceeded"),
+                                 TimeoutError("timed out"), ConnectionResetError()])
+def test_retry_403_rate_limit_and_connection_errors(err):
+    svc = FakeGmail({"a": 1}, history_pages=[added("a")])
+    svc.get_errors["a"] = [err, err]
+    assert [m.gmail_id for m in gmail(svc, STATE).fetch()] == ["a"]
+    assert svc.get_errors["a"] == []  # both failures were retried
+
+
+def test_403_permission_error_is_not_retried():
+    svc = FakeGmail({"a": 1}, history_pages=[added("a")])
+    svc.get_errors["a"] = [HttpError(403, "insufficientPermissions")]
+    svc.get_errors["a"].append(HttpError(403, "insufficientPermissions"))
+    with pytest.raises(HttpError):  # systemic, not carried over: the run fails
+        gmail(svc, STATE).fetch()
+    assert len(svc.get_errors["a"]) == 1  # not retried
+
+
+def test_one_id_failing_persistently_is_carried_over(capsys):
+    svc = FakeGmail({"a": 2, "b": 1}, history_pages=[added("b", "a")])
+    svc.get_errors["a"] = [HttpError(500)] * 10
+    s = gmail(svc, STATE)
+    assert [m.gmail_id for m in s.fetch()] == ["b"]
+    st = s.next_state(["b"], [])
+    assert st["pending_ids"] == ["a"] and "a" not in st["seen_ids"]
+    assert "messages.get failed, carried over id=a (HTTP 500)" in capsys.readouterr().err
+
+
+def test_network_down_after_retries_fails_the_run():
+    svc = FakeGmail({"a": 1}, history_pages=[added("a")])
+    svc.get_errors["a"] = [ConnectionResetError()] * 10
+    with pytest.raises(ConnectionResetError):
+        gmail(svc, STATE).fetch()
 
 
 def test_retry_429_and_5xx_then_succeed():

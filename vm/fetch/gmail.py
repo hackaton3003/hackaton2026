@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import random
+import sys
 import time
 from collections import deque
 from collections.abc import Callable
@@ -22,6 +23,7 @@ FETCH_BUDGET_S = 180.0  # leave the rest of the 8-minute budget for analysis
 UNITS_PER_MIN = 5000  # Gmail allows 6000 per user per minute
 COST = {"getProfile": 1, "history.list": 2, "messages.list": 5, "messages.get": 60, "messages.modify": 5}
 RETRIES = 4
+RATE_LIMIT_REASONS = ("rateLimitExceeded", "userRateLimitExceeded")  # Gmail also rate-limits with HTTP 403
 
 
 def build_gmail(token_path: Path) -> Any:
@@ -53,6 +55,23 @@ def http_status(e: BaseException) -> int | None:
         return None
 
 
+def _rate_limited_403(e: BaseException) -> bool:
+    """HttpError 403 whose reason is a rate limit (error_details or the JSON body), not a permission error."""
+    if http_status(e) != 403:
+        return False
+    content = getattr(e, "content", b"")
+    blob = repr(getattr(e, "error_details", "")) + (content.decode("utf-8", "replace")[:2000]
+                                                    if isinstance(content, bytes) else str(content)[:2000])
+    return any(r in blob for r in RATE_LIMIT_REASONS)
+
+
+def _connection_error(e: BaseException) -> bool:
+    """No HTTP status: socket errors and timeouts (OSError) or httplib2's own errors (ServerNotFoundError)."""
+    if http_status(e) is not None:
+        return False
+    return isinstance(e, OSError) or any(c.__module__.startswith("httplib2") for c in type(e).__mro__)
+
+
 def _is_reauth(e: BaseException) -> bool:
     if http_status(e) == 401:
         return True
@@ -82,7 +101,8 @@ class GmailSource:
     # ------------------------------------------------------------ API plumbing
 
     def _call(self, op: str, request: Any) -> Any:
-        """execute() with the per-minute unit limiter, retry on 429/5xx, GMAIL_REAUTH on 401/invalid_grant."""
+        """execute() with the per-minute unit limiter, GMAIL_REAUTH on 401/invalid_grant, and backoff retries on
+        429, 403 rate limits, 5xx and connection errors (socket, timeout, DNS)."""
         cost = COST.get(op, 5)
         for attempt in range(RETRIES + 1):
             self._throttle(cost)
@@ -92,7 +112,8 @@ class GmailSource:
                 if _is_reauth(e):
                     raise GmailReauthError(str(e)[:200]) from e
                 status = http_status(e)
-                if status in (429, 500, 502, 503, 504) and attempt < RETRIES:
+                retry = status in (429, 500, 502, 503, 504) or _rate_limited_403(e) or _connection_error(e)
+                if retry and attempt < RETRIES:
                     self.sleep(min(30.0, 2**attempt) + random.uniform(0, 1))  # noqa: S311 - jitter
                     continue
                 raise
@@ -183,16 +204,22 @@ class GmailSource:
         start = self.clock()
         for n, mid in enumerate(ids):
             if n >= self.max_fetch or self.clock() - start > self.fetch_budget_s:
-                self.unfetched = ids[n:]
+                self.unfetched.extend(ids[n:])
                 break
             try:
                 msg = self._call("messages.get", self._users().messages().get(userId="me", id=mid, format="raw"))
             except GmailReauthError:
                 raise
             except Exception as e:
-                if http_status(e) == 404:  # deleted since it arrived: nothing to keep
+                status = http_status(e)
+                if status == 404:  # deleted since it arrived: nothing to keep
                     continue
-                raise
+                if status is None or not (status >= 500 or status == 400):
+                    raise  # network down, 403, 429 after the retries: systemic, fail the run
+                # one id keeps failing (persistent 5xx, or 400): carry it over, don't block every later run
+                print(f"mailvm: messages.get failed, carried over id={mid} (HTTP {status})", file=sys.stderr)
+                self.unfetched.append(mid)
+                continue
             raw = base64.urlsafe_b64decode(msg["raw"] + "=" * (-len(msg["raw"]) % 4))
             internal = int(msg.get("internalDate", 0)) or None
             out.append(FetchedMail(gmail_id=mid, raw=raw, internal_date=internal))
