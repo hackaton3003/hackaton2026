@@ -18,7 +18,9 @@ FAKE_XORRISO = textwrap.dedent("""\
     #!/usr/bin/env bash
     # stand-in: "-as mkisofs ... -path-list L -o ISO" writes the listed files into ISO; "-outdev D -toc" reports media
     if [[ $1 == -outdev ]]; then
-      [[ ${FAKE_NOT_BLANK:-0} == 1 ]] && echo "Media status : is written , is closed" || echo "Media status : is blank"
+      if [[ -n ${FAKE_TOC:-} ]]; then printf '%s\\n' "$FAKE_TOC"
+      elif [[ ${FAKE_NOT_BLANK:-0} == 1 ]]; then echo "Media status : is written , is closed"
+      else echo "Media status : is blank"; fi
       exit 0
     fi
     [[ ${FAKE_ISO_FAIL:-0} == 1 ]] && { echo "xorriso : FAILURE : boom" >&2; exit 5; }
@@ -57,12 +59,13 @@ class BurnShTest(unittest.TestCase):
         runs = self.data / "runs" / "20261221T100000Z" / "attachments" / "m1"
         runs.mkdir(parents=True)
         (runs / "0").write_bytes(b"\xff\xd8 jpeg bytes")
-        self.device = t / "drive.bin"
         burn = self.data / "app" / "burn"
         burn.mkdir(parents=True)
+        self.device = burn / "drive.bin"  # the test seam allows a plain file here only
         self.plan_path = burn / "p1.json"
         self.plan_path.write_text(json.dumps({
-            "version": 1, "plan_id": "p1", "label": "NOA_W51", "device": str(self.device), "person_name": "נועה",
+            "version": 1, "plan_id": "p1", "label": "NOA_W51", "device": str(self.device), "week_start": "2026-12-13",
+            "person_name": "נועה",
             "mails": [{"gmail_id": "m1", "original_sent_at": "2026-12-13T09:41:00+02:00",
                        "headers_text": "From: x", "body_text": "hello",
                        "attachments": [{"type_group": "Image", "name": "Image1Fromנועה.jpg", "src": str(runs / "0"), "size": (runs / "0").stat().st_size}]}],
@@ -73,7 +76,8 @@ class BurnShTest(unittest.TestCase):
 
     def run_burn(self, **env):
         e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", MAIL_SENTINEL_DATA=str(self.data),
-                 MS_BURN_TEST="1", **env)
+                 MS_BURN_TEST="1")
+        e.update(env)
         r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path)], env=e, capture_output=True, text=True,
                            timeout=60, check=False)
         return r, r.stdout.splitlines()
@@ -98,8 +102,47 @@ class BurnShTest(unittest.TestCase):
         r, _ = self.run_burn(BURN_ISO_ONLY="1", FAKE_ARGS=str(args))
         self.assertEqual(r.returncode, 0, r.stderr)
         got = args.read_text().split("\n")
-        for flag in ("-R", "-J", "-joliet-long", "-joliet-utf16", "-iso-level"):
+        for flag in ("-r", "-J", "-joliet-long", "-joliet-utf16", "-iso-level"):
             self.assertIn(flag, got)
+        self.assertNotIn("-R", got, "-R would copy owner and mode bits from VM-written files")
+
+    def test_volume_id_saying_blank_is_not_a_blank_disc(self):
+        toc = ("Drive current: -outdev '/dev/sr0'\nMedia current: DVD+RW\n"
+               "Media status : is written , is appendable\nVolume id    : 'is blank'\n")
+        _r, lines = self.run_burn(FAKE_TOC=toc)
+        self.assertEqual(lines[-1], "RESULT bad no_blank_disc")
+        self.assertFalse(self.device.exists(), "must not write to a written disc")
+
+    def test_blank_status_line_with_more_after_it(self):
+        r, lines = self.run_burn(FAKE_TOC="Media status : is blank\nMedia blocks : 0 readable")
+        self.assertEqual(lines[-1].split()[:2], ["RESULT", "ok"], r.stderr)
+
+    def test_device_outside_the_seam_is_refused(self):
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        plan["device"] = str(Path(self.tmp.name) / "elsewhere.bin")
+        self.plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        _r, lines = self.run_burn()
+        self.assertEqual(lines[-1], "RESULT bad plan_invalid")
+
+    def test_real_device_required_without_the_seam(self):
+        e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", MAIL_SENTINEL_DATA=str(self.data))
+        e.pop("MS_BURN_TEST", None)
+        r = subprocess.run(["bash", str(BURN_SH), str(self.plan_path)], env=e, capture_output=True, text=True,
+                           timeout=60, check=False)
+        self.assertEqual(r.stdout.splitlines()[-1], "RESULT bad plan_invalid")
+        self.assertIn("/dev/sr", r.stderr)
+
+    def test_relative_data_dir_is_refused(self):
+        _r, lines = self.run_burn(MAIL_SENTINEL_DATA="relative")
+        self.assertEqual(lines[-1], "RESULT bad plan_invalid")
+
+    def test_iso_files_are_private(self):
+        r, lines = self.run_burn(BURN_ISO_ONLY="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        iso = Path(lines[-1][4:])
+        self.assertEqual(iso.stat().st_mode & 0o077, 0, oct(iso.stat().st_mode))
+        txt = next(iso.parent.glob("root/MailsFrom*.txt"))
+        self.assertEqual(txt.stat().st_mode & 0o077, 0, oct(txt.stat().st_mode))
 
     def test_failed_verify_is_a_bad_disc(self):
         r, lines = self.run_burn(FAKE_CORRUPT="1")

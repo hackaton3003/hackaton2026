@@ -18,7 +18,8 @@ Plan file, version 1 (one plan = one disc; a split week is one plan per disc, BR
   "version": 1,
   "plan_id": "20261221T101500Z-1",
   "label": "NOA_W51",                      // BRN-3, exactly as the operator typed it
-  "device": "/dev/sr0",
+  "device": "/dev/sr0",                    // /dev/sr<n> only
+  "week_start": "2026-12-13",              // the Sunday; every mail must be in this week (BRN-2)
   "person_name": "נועה",                   // the name used in file names: sanitized, shortened if needed
   "mails": [                               // the mails on this disc, ascending original send time
     {"gmail_id": "18c...", "original_sent_at": "2026-12-13T09:41:00+02:00",   // operator local time
@@ -32,7 +33,7 @@ Name rules (the app's planner makes them, this script re-checks them):
   - sanitize = drop / \\ : * ? " < > | ; and every Unicode "C*" (control, format, surrogate, private,
     unassigned) character, then trim spaces and dots at both ends;
   - attachment names are <Type><n>From<name>.<ext> (or without .<ext>), n counting each type from 1
-    in mail order across the disc;
+    in mail order across the disc; <ext> is [a-z0-9]{1,10} and never eml (no .eml files, §8.1);
   - every name is at most 103 UTF-16 units (Joliet with -joliet-long) and unique ignoring case
     (Windows and Joliet are case-insensitive).
 Attachment sources: src must be exactly $DATA/runs/<run_id>/attachments/<gmail_id>/<idx> for the mail
@@ -48,13 +49,14 @@ import re
 import stat
 import sys
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 PAYLOAD_LIMIT = 4_500_000_000          # BRN-1: about 4.5 GB of usable payload per DVD±R
 JOLIET_MAX = 103                       # UTF-16 units per name with -joliet-long
 LABEL_RE = re.compile(r"[A-Za-z0-9_]{1,32}")
-DEVICE_RE = re.compile(r"/dev/[A-Za-z0-9_]+")
+DEVICE_RE = re.compile(r"/dev/sr[0-9]{1,2}")              # optical drives only: never a disk (BRN-9)
+EXT_RE = re.compile(r"[a-z0-9]{1,10}")                     # §8.1: the original extension, lower-cased
 TYPES = ("Image", "Video", "PDF", "File")
 COUNT_WORDS = {"Image": "pictures", "Video": "videos", "PDF": "PDFs", "File": "other files"}
 FORBIDDEN = set('/\\:*?"<>|;')         # Windows-forbidden, plus ';' which Joliet forbids
@@ -170,15 +172,44 @@ def attachment_source(raw: object, gmail_id: str, runs: Path) -> tuple[Path, tup
     return real, ident
 
 
-def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> list[tuple[str, Path, tuple]]:
+def check_device(device: object, test_device_dir: Path | None) -> None:
+    """/dev/sr<n> only. Under the test seam, a plain file in test_device_dir instead, never a device."""
+    if not isinstance(device, str):
+        raise PlanError("device must be /dev/sr<n>")
+    if test_device_dir is None:
+        if not DEVICE_RE.fullmatch(device):
+            raise PlanError("device must be /dev/sr<n>")
+        return
+    d = Path(device)
+    if has_control(device) or not d.is_absolute() or d.parent.resolve() != test_device_dir.resolve():
+        raise PlanError(f"test device must be a file in {test_device_dir}")
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise PlanError("test device must be a regular file")
+
+
+def week_of(sent: datetime) -> date:
+    """The Sunday that starts the week of this local send time (BRN-2)."""
+    day = sent.date()
+    return day - timedelta(days=(day.weekday() + 1) % 7)
+
+
+def validate(plan: dict, data_dir: Path, test_device_dir: Path | None = None) -> list[tuple[str, Path, tuple]]:
     """Check the plan; return the disc's attachments as (name on disc, path, (dev, ino, size))."""
     if plan.get("version") != 1:
         raise PlanError("unsupported plan version")
     if not LABEL_RE.fullmatch(plan.get("label") or ""):
         raise PlanError("label must match ^[A-Za-z0-9_]{1,32}$ (BRN-3)")
-    device = plan.get("device") or ""
-    if not allow_any_device and not DEVICE_RE.fullmatch(device):
-        raise PlanError("device must be a /dev/ node")
+    check_device(plan.get("device"), test_device_dir)
+    try:
+        week = date.fromisoformat(plan.get("week_start") or "")
+    except (TypeError, ValueError) as e:
+        raise PlanError("week_start must be YYYY-MM-DD") from e
+    if week.weekday() != 6:
+        raise PlanError("week_start must be a Sunday (BRN-2)")
     person = plan.get("person_name") or ""
     if not person or not isinstance(person, str) or sanitize(person) != person:
         raise PlanError("person_name is empty or not sanitized (PER-3: unnamed people can't be burned)")
@@ -193,11 +224,16 @@ def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> list
     total = 0
     files: list[tuple[str, Path, tuple]] = []
     runs = (data_dir / "runs").resolve()
+    seen: set[str] = set()
     for m in mails:
-        datetime.fromisoformat(m["original_sent_at"])
+        if week_of(datetime.fromisoformat(m["original_sent_at"])) != week:
+            raise PlanError(f"mail {m.get('gmail_id')!r} is not in the week of {week} (BRN-2)")
         gid = m.get("gmail_id")
         if not isinstance(gid, str) or not GMAIL_ID_RE.fullmatch(gid) or gid in (".", ".."):
             raise PlanError(f"bad gmail_id {gid!r}")
+        if gid in seen:
+            raise PlanError(f"mail {gid!r} is twice in the plan")
+        seen.add(gid)
         if not isinstance(m.get("headers_text"), str) or not isinstance(m.get("body_text"), str):
             raise PlanError(f"mail {m.get('gmail_id')}: headers_text and body_text are required")
         for a in m.get("attachments") or []:
@@ -206,8 +242,10 @@ def validate(plan: dict, data_dir: Path, allow_any_device: bool = False) -> list
                 raise PlanError(f"bad type_group {t!r}")
             counters[t] += 1
             stem = f"{t}{counters[t]}From{person}"
-            if not (name == stem or (name.startswith(stem + ".") and len(name) > len(stem) + 1)):
-                raise PlanError(f"attachment name {name!r} should be {stem}[.ext] (numbered across the disc)")
+            ext = name[len(stem) + 1:] if name.startswith(stem + ".") else None
+            if not (name == stem or (ext is not None and EXT_RE.fullmatch(ext) and ext != "eml")):
+                raise PlanError(f"attachment name {name!r} should be {stem}[.ext] (numbered across the disc; "
+                                f"ext [a-z0-9]{{1,10}}, not eml)")
             if sanitize(name) != name or has_control(name):
                 raise PlanError(f"attachment name {name!r} is not sanitized")
             if name.casefold() in names:
@@ -244,8 +282,8 @@ def unchanged(path: Path, ident: tuple) -> bool:
     return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino, st.st_size) == ident
 
 
-def stage(plan: dict, work: Path, data_dir: Path, allow_any_device: bool = False) -> int:
-    files = validate(plan, data_dir, allow_any_device)
+def stage(plan: dict, work: Path, data_dir: Path, test_device_dir: Path | None = None) -> int:
+    files = validate(plan, data_dir, test_device_dir)
     person = plan["person_name"]
     root = work / "root"
     root.mkdir(parents=True, exist_ok=True)
@@ -269,11 +307,15 @@ def main(argv: list[str]) -> int:
     if len(argv) != 3:
         print("usage: stage.py PLAN.json WORKDIR", file=sys.stderr)
         return 2
-    data_dir = Path(os.environ.get("MAIL_SENTINEL_DATA", "/var/lib/mail-sentinel"))
-    allow_any_device = os.environ.get("MS_BURN_TEST") == "1"   # test seam for host/burn/tests only
+    data_dir = Path(os.environ.get("MAIL_SENTINEL_DATA") or "/var/lib/mail-sentinel")
+    if not data_dir.is_absolute():
+        print("invalid plan: MAIL_SENTINEL_DATA must be an absolute path", file=sys.stderr)
+        return 2
+    # Test seam for host/burn/tests: the "drive" may be a plain file in $DATA/app/burn, never a device.
+    test_device_dir = data_dir / "app" / "burn" if os.environ.get("MS_BURN_TEST") == "1" else None
     try:
         plan = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        print(stage(plan, Path(argv[2]), data_dir, allow_any_device))
+        print(stage(plan, Path(argv[2]), data_dir, test_device_dir))
     except (PlanError, KeyError, TypeError, ValueError, OSError) as e:
         print(f"invalid plan: {e}", file=sys.stderr)
         return 2

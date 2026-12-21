@@ -158,7 +158,8 @@ class PlanTest(unittest.TestCase):
             for a in m.get("attachments") or []:
                 if "size" not in a and Path(a.get("src") or "").is_file():
                     a["size"] = Path(a["src"]).stat().st_size
-        p = {"version": 1, "plan_id": "p1", "label": "NOA_W51", "device": "/dev/sr0", "person_name": NAME,
+        p = {"version": 1, "plan_id": "p1", "label": "NOA_W51", "device": "/dev/sr0", "week_start": "2026-12-13",
+             "person_name": NAME,
              "mails": mails}
         p.update(kw)
         return p
@@ -366,8 +367,54 @@ class PlanTest(unittest.TestCase):
         self.bad(p, "size changed")
 
     def test_device(self):
-        self.bad(self.plan(device="/tmp/x"), "device")
-        self.bad(self.plan(device="/dev/sr0; rm -rf /"), "device")
+        for dev in ("/tmp/x", "/dev/sr0; rm -rf /", "/dev/sda", "/dev/nvme0n1", "/dev/null", "/dev/sr", "/dev/sr123",
+                    "/dev/sr0\n", None, 0):
+            self.bad(self.plan(device=dev), "device")
+        for dev in ("/dev/sr0", "/dev/sr1", "/dev/sr10"):
+            stage.validate(self.plan(device=dev), self.data)
+
+    def test_test_seam_only_allows_a_plain_file_in_app_burn(self):
+        burn_dir = self.data / "app" / "burn"
+        burn_dir.mkdir(parents=True)
+        seam = {"test_device_dir": burn_dir}
+        stage.validate(self.plan(device=str(burn_dir / "drive.bin")), self.data, **seam)  # absent is fine
+        (burn_dir / "drive.bin").write_bytes(b"")
+        stage.validate(self.plan(device=str(burn_dir / "drive.bin")), self.data, **seam)
+        (burn_dir / "link").symlink_to("/dev/null")
+        for dev in ("/dev/sda", "/dev/null", str(burn_dir / "link"), str(self.data / "drive.bin"),
+                    str(burn_dir / ".." / "drive.bin"), "drive.bin"):
+            with self.assertRaises(stage.PlanError, msg=dev):
+                stage.validate(self.plan(device=dev), self.data, **seam)
+
+    def test_week_start(self):
+        for ws in (None, "", "13/12/2026", "2026-12-14"):  # missing, malformed, a Monday
+            self.bad(self.plan(week_start=ws), "week_start")
+        # every mail must be in the week: Sat 23:59 local is in, Sun 00:00 local is the next week
+        self.bad(self.plan(week_start="2026-12-06"), "not in the week")
+        late = [dict(MAILS[1], original_sent_at="2026-12-20T00:00:00+02:00")]
+        self.bad(self.plan(mails=late), "not in the week")
+        sat = [dict(MAILS[1], original_sent_at="2026-12-19T23:59:59+02:00")]
+        stage.validate(self.plan(mails=sat), self.data)
+
+    def test_duplicate_mail(self):
+        self.bad(self.plan(mails=[MAILS[1], MAILS[1]]), "twice")
+
+    def test_extension_rule(self):
+        for ext in ("eml", "JPG", "a" * 11, "jp g", "פדף", "tar.gz"):
+            a = {"type_group": "File", "name": f"File1From{NAME}.{ext}", "src": self.src("b2"), "size": 10}
+            self.bad(self.plan(mails=[dict(MAILS[1], attachments=[a])]), "should be")
+        for name in (f"File1From{NAME}", f"File1From{NAME}.abcdefghij", f"File1From{NAME}.7z"):
+            a = {"type_group": "File", "name": name, "src": self.src("b2"), "size": 10}
+            stage.validate(self.plan(mails=[dict(MAILS[1], attachments=[a])]), self.data)
+
+    def test_data_dir_must_be_absolute(self):
+        plan_path = Path(self.tmp.name) / "plan.json"
+        plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        env = dict(os.environ, MAIL_SENTINEL_DATA="relative/data")
+        r = subprocess.run([sys.executable, str(STAGE), str(plan_path), str(self.work)], env=env,
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("absolute", r.stderr)
 
     def test_cli_exit_codes(self):
         plan_path = Path(self.tmp.name) / "plan.json"

@@ -90,6 +90,8 @@ pub struct PlanFile<'a> {
     pub plan_id: &'a str,
     pub label: &'a str,
     pub device: &'a str,
+    /// The Sunday, `YYYY-MM-DD`: stage.py checks every mail is in this week (BRN-2).
+    pub week_start: &'a str,
     pub person_name: &'a str,
     pub mails: &'a [DiscMail],
 }
@@ -503,10 +505,11 @@ mod tests {
         let p = plan_week(Some("Dan"), vec![mail("a", "2026-12-14T10:00:00+02:00", vec![att(0, "x.jpg", "Image", 7)])],
                           PAYLOAD_LIMIT).unwrap();
         let f = PlanFile { version: 1, plan_id: "20261221T101500Z-1", label: "DAN_W51", device: DEVICE,
-                           person_name: &p.person_name, mails: &p.discs[0].mails };
+                           week_start: "2026-12-13", person_name: &p.person_name, mails: &p.discs[0].mails };
         let v: serde_json::Value = serde_json::to_value(&f).unwrap();
         assert_eq!(v["version"], 1);
         assert_eq!(v["device"], "/dev/sr0");
+        assert_eq!(v["week_start"], "2026-12-13");
         assert_eq!(v["mails"][0]["attachments"][0],
                    serde_json::json!({"src": "/data/runs/20261221T100000Z/attachments/g/0", "type_group": "Image",
                                       "name": "Image1FromDan.jpg", "size": 7}));

@@ -132,7 +132,7 @@ mod stage_py_tests {
         assert_eq!(p.discs.len(), 1);
         let disc = &p.discs[0];
         let file = PlanFile { version: 1, plan_id: "20261221T101500Z-1", label: "NOA_W51", device: DEVICE,
-                              person_name: &p.person_name, mails: &disc.mails };
+                              week_start: "2026-12-13", person_name: &p.person_name, mails: &disc.mails };
         let plan_path = tmp.path().join("plan.json");
         std::fs::write(&plan_path, serde_json::to_vec(&file).unwrap()).unwrap();
         let work = tmp.path().join("work");

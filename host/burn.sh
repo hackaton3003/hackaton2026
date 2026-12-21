@@ -17,6 +17,7 @@
 # BURN_ISO_ONLY=1 stops after the ISO and keeps it, printing "ISO <path>" instead of a RESULT line.
 # It's for the Gate 1 check on the demo PC (inspect the ISO with osirrox or a loop mount, no disc).
 set -uo pipefail
+umask 077   # the work dir, the .txt and the ISO hold mail: readable by the operator only
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PLAN=${1:-}
@@ -45,6 +46,7 @@ progress() {
 }
 
 if [[ $(id -u) -eq 0 ]]; then echo "RESULT bad root"; exit 1; fi
+[[ -z ${MAIL_SENTINEL_DATA:-} || $MAIL_SENTINEL_DATA == /* ]] || finish bad plan_invalid
 [[ $PLAN == *.json && -f $PLAN ]] || finish bad plan_missing
 need=(python3 xorriso)
 [[ ${BURN_ISO_ONLY:-0} == 1 ]] || need+=(growisofs)
@@ -60,14 +62,18 @@ echo "PROGRESS staging 0"
 python3 "$HERE/burn/stage.py" "$PLAN" "$WORK" >"$WORK/payload_bytes" || finish bad plan_invalid
 LABEL=$(<"$WORK/label")
 DEVICE=$(<"$WORK/device")
+# stage.py checked it; again here, as growisofs -Z must never be aimed at a disk (BRN-9).
+# MS_BURN_TEST=1 (host/burn/tests only): stage.py allows a plain file in $DATA/app/burn instead.
+[[ $DEVICE =~ ^/dev/sr[0-9]{1,2}$ || ${MS_BURN_TEST:-0} == 1 ]] || finish bad plan_invalid
 ISO="$WORK/disc.iso"
 echo "PROGRESS staging 100"
 
-# 2. iso: Rock Ridge + Joliet long names (Hebrew file names on Windows), ISO level 3 for files > 4 GiB.
+# 2. iso: Rock Ridge (-r: owner and mode bits reset, so nothing from the VM-written files reaches the
+#    disc) + Joliet long names (Hebrew file names on Windows), ISO level 3 for files > 4 GiB.
 #    -joliet-utf16 keeps characters outside the BMP (emoji) instead of turning them into "_", so the
 #    names listed in the .txt match the files Windows shows.
 echo "PROGRESS iso 0"
-xorriso -as mkisofs -iso-level 3 -R -J -joliet-long -joliet-utf16 -input-charset utf-8 -V "$LABEL" \
+xorriso -as mkisofs -iso-level 3 -r -J -joliet-long -joliet-utf16 -input-charset utf-8 -V "$LABEL" \
   -graft-points -path-list "$WORK/graft.list" -o "$ISO" 2>&1 | progress iso || finish bad iso_failed
 [[ -s $ISO ]] || finish bad iso_failed
 (( $(stat -c %s -- "$ISO") <= DVD_BYTES )) || finish bad too_large
@@ -77,7 +83,8 @@ if [[ ${BURN_ISO_ONLY:-0} == 1 ]]; then trap - TERM INT; echo "ISO $ISO"; exit 0
 # 3. burn: only onto a blank disc
 echo "PROGRESS burn 0"
 toc=$(xorriso -outdev "$DEVICE" -toc 2>&1)
-[[ $toc == *"is blank"* ]] || { printf '%s\n' "$toc" >&2; finish bad no_blank_disc; }
+# Only xorriso's own status line counts: the rest of -toc includes the inserted disc's volume id.
+grep -Eq '^Media status : is blank( |$)' <<<"$toc" || { printf '%s\n' "$toc" >&2; finish bad no_blank_disc; }
 growisofs -dvd-compat -Z "$DEVICE=$ISO" 2>&1 | progress burn || finish bad burn_failed
 echo "PROGRESS burn 100"
 
