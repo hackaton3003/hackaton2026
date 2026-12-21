@@ -448,3 +448,8 @@ def test_promote_refuses_a_bad_shape(data):
     (out / "state.json").write_text('{"seen_ids": ["x/../y"]}', encoding="utf-8")
     (out / "DONE").touch()
     assert sched.cmd_promote(p, out) == 1 and not p.state.exists()
+
+
+def test_valid_state_has_no_count_cap_on_pending_ids():
+    # Re-review L-b: a mail flood must not stop promotion forever (the 8 MiB size cap bounds it).
+    assert sched.valid_state({**GOOD_STATE, "pending_ids": [f"id{i}" for i in range(60_000)]})

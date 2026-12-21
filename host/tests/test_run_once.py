@@ -248,3 +248,20 @@ def test_vm_output_is_capped_in_the_journal(env):
     assert r.returncode == 0, r.stderr[-500:]
     assert r.stderr.count("x") <= 65536 + 200
     assert scheduler(env)["running"] is False
+
+
+def test_setup_host_takes_the_lock_through_open_lock():
+    # Re-review M1: setup-host must create the lock root-only like run-once, never with a bare exec 9>.
+    src = (HOST / "setup-host.sh").read_text()
+    assert "open_lock" in src and "exec 9>" not in src
+    common = (HOST / "lib" / "common.sh").read_text()
+    assert "umask 077" in common and "/run/lock" not in common.replace("in the world-writable /run/lock", "")
+
+
+def test_gmail_run_empties_google_and_dns_at_the_end(env):
+    stub = env["tmp"] / "bin" / "nft"
+    stub.write_text(stub.read_text().replace(
+        'echo "$*" >> "$STUB_LOG/nft"', 'echo "$*" >> "$STUB_LOG/nft"; [[ $1 == -f ]] && cat >> "$STUB_LOG/nft-tx"'))
+    assert run_once(env).returncode == 0
+    tx = (env["log"] / "nft-tx").read_text()
+    assert tx.rstrip().endswith("flush set inet mailsentinel dns4")  # the last transaction, after the VM

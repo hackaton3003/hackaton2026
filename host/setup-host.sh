@@ -73,8 +73,7 @@ else
   log "created network $NET ($SUBNET)"
 fi
 # Wait for an active run (run-once.sh holds the lock), so the reload never empties the sets under a running VM.
-mkdir -p "$(dirname "$LOCK_FILE")"
-exec 9>"$LOCK_FILE"
+open_lock
 flock -w 600 9 || die "a run still holds $LOCK_FILE after 10 min"
 nft_apply_rules
 nft_refresh_sets >/dev/null || log "warning: Google allowlist empty (offline?); run-once.sh refreshes it every run"
@@ -129,7 +128,7 @@ if [[ -n $FIXTURES ]]; then
   # root-only file between the listing and the copy yields nothing the operator couldn't read anyway.
   while IFS= read -r -d '' f; do
     base=${f##*/}
-    [[ $base =~ ^[A-Za-z0-9._-]{1,120}\.eml$ ]] || { log "skipped fixture with an odd name"; continue; }
+    [[ $base =~ ^[A-Za-z0-9_-]{1,64}\.eml$ ]] || { log "skipped a fixture whose stem isn't a mail id (D54)"; continue; }
     dest="$DATA/fixtures/eml/$base"
     runuser -u "$OPERATOR" -- head -c 26214400 -- "$f" > "$dest.tmp"   # 25 MB cap per mail
     chown "$SVC_USER:$SVC_USER" "$dest.tmp"; chmod 0640 "$dest.tmp"; mv -f "$dest.tmp" "$dest"

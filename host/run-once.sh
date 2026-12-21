@@ -73,6 +73,7 @@ else
   if pin_lines=$(nft_refresh_sets); then
     while read -r line; do [[ -n $line ]] && pins+=("$line"); done <<<"$pin_lines"
   else
+    nft_flush_sets google4 dns4 || die "could not empty the egress sets (fail closed)"
     log "warning: allowlist refresh failed (offline?); the run will record the error"
   fi
 fi
@@ -93,6 +94,8 @@ end_run() {
   local rc=$?
   trap - EXIT
   nerdctl rm -f "$name" >/dev/null 2>&1 || true
+  # Between runs mailnet needs nothing but Ollama: no Google, no DNS (else Ollama's IP would have them too).
+  nft_flush_sets google4 dns4 || log "warning: could not empty the egress sets after the run"
   patrol finish || log "warning: could not write running: false to scheduler.json"
   exit "$rc"
 }

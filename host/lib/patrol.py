@@ -39,7 +39,6 @@ EXIT_SKIP = 10
 YEARS = (2000, 2100)  # outside this a timestamp is broken (and year 1 overflows on astimezone())
 MAIL_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")  # CONTRACT §4 / D54
 MAX_SEEN_IDS = 5000  # D19
-MAX_PENDING_IDS = 50000
 
 RandSeconds = Callable[[int, int], int]  # uniform integer in [lo, hi], both inclusive
 
@@ -296,9 +295,10 @@ def valid_state(state: dict) -> bool:
     d = state.get("last_internal_date", 0)
     if _int(d) is None or d < 0:
         return False
-    for key, cap in (("seen_ids", MAX_SEEN_IDS), ("pending_ids", MAX_PENDING_IDS)):
+    # pending_ids has no count cap: the VM keeps every unfetched id, and MAX_STATE_BYTES bounds the file.
+    for key, cap in (("seen_ids", MAX_SEEN_IDS), ("pending_ids", None)):
         ids = state.get(key, [])
-        if not isinstance(ids, list) or len(ids) > cap:
+        if not isinstance(ids, list) or (cap is not None and len(ids) > cap):
             return False
         if not all(isinstance(i, str) and MAIL_ID.fullmatch(i) for i in ids):
             return False

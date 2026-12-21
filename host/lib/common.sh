@@ -27,11 +27,18 @@ open_lock() {
   if [[ $LOCK_FILE == "$LOCK_DIR/run.lock" ]]; then
     [[ ! -L $LOCK_DIR ]] || die "$LOCK_DIR is a symlink"
     install -d -o root -g root -m 0700 "$LOCK_DIR"
-    [[ -O $LOCK_DIR && ! -L $LOCK_DIR ]] || die "$LOCK_DIR is not root's"
+    [[ -O $LOCK_DIR && ! -L $LOCK_DIR && $(stat -c '%a' "$LOCK_DIR") == 700 ]] || die "$LOCK_DIR is not root's 0700"
+    # A lock file not created here (wrong owner or mode, e.g. by an older version with umask 022) may be held open
+    # by another user: replace it. Ours (root, 0600) is never removed, so a running run keeps its lock.
+    if [[ -e $LOCK_FILE || -L $LOCK_FILE ]] && ! [[ -f $LOCK_FILE && ! -L $LOCK_FILE && -O $LOCK_FILE &&
+                                                   $(stat -c '%a' "$LOCK_FILE") == 600 ]]; then
+      rm -f -- "$LOCK_FILE"
+    fi
+    (umask 077; : >>"$LOCK_FILE")
   else
     mkdir -p "$(dirname "$LOCK_FILE")"
   fi
-  exec 9>"$LOCK_FILE"
+  exec 9>>"$LOCK_FILE"
 }
 
 log() { printf '%s %s\n' "$(date -Is)" "$*" >&2; }
