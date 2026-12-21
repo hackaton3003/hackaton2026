@@ -51,6 +51,11 @@ function PersonBurnPanel({ email }: { email: string }) {
   const showProgress = mine && (burn.status === "running" || burn.status === "done");
   const busyElsewhere = !mine && (active || burn.status === "confirm");
 
+  function closeResult() {
+    burnStore.dismiss(); // the Close button unmounts: hand focus back to the label, not to <body>
+    window.setTimeout(() => document.getElementById(labelId)?.focus(), 0);
+  }
+
   function nextDisc() {
     burnStore.dismiss();
     setLabel(""); // every disc gets its own label (BRN-3)
@@ -110,7 +115,7 @@ function PersonBurnPanel({ email }: { email: string }) {
             }}
             detail={(w) =>
               showProgress ? (
-                <BurnProgress burn={burn} onNext={nextDisc} />
+                <BurnProgress burn={burn} onNext={nextDisc} onClose={closeResult} />
               ) : (
                 <BurnForm
                   email={email}
@@ -139,7 +144,12 @@ function WeekList({ weeks, selected, locked, onSelect, detail }: {
   detail: (w: WeekSummary) => ReactNode;
 }) {
   const base = useId();
+  const panelId = `${base}-panel`;
   const open = weeks.find((w) => w.week_start === selected);
+  // The form sits below the scrolling list: bring it into view when a week is picked.
+  useEffect(() => {
+    if (selected) document.getElementById(panelId)?.scrollIntoView({ block: "nearest" });
+  }, [selected, panelId]);
   return (
     <div className="flex flex-col gap-3">
     <fieldset className="flex max-h-[32rem] flex-col gap-2 overflow-y-auto">
@@ -164,6 +174,7 @@ function WeekList({ weeks, selected, locked, onSelect, detail }: {
                 disabled={locked && !on}
                 onChange={() => onSelect(w.week_start)}
                 aria-describedby={w.plan_error ? errId : undefined}
+                aria-controls={on ? panelId : undefined}
               />
               <bdi className="font-semibold tabular-nums">{weekRange(w.week_start)}</bdi>
               <span className="text-sm text-muted-foreground">{burnHe.mails(w.mail_count)}</span>
@@ -191,7 +202,12 @@ function WeekList({ weeks, selected, locked, onSelect, detail }: {
       })}
     </fieldset>
     {/* outside the scrolling list, so the form and the progress never scroll away with the weeks */}
-    {open && <div className="rounded-md border border-primary bg-primary/5 p-3">{detail(open)}</div>}
+    {open && (
+      // keyed: the form's own state (label check, "include burned") never carries over to another week
+      <div key={open.week_start} id={panelId} className="rounded-md border border-primary bg-primary/5 p-3">
+        {detail(open)}
+      </div>
+    )}
     </div>
   );
 }
@@ -361,7 +377,7 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
   );
 }
 
-function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void }) {
+function BurnProgress({ burn, onNext, onClose }: { burn: BurnState; onNext: () => void; onClose: () => void }) {
   const [cancelling, setCancelling] = useState(false);
   const [askCancel, setAskCancel] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
@@ -485,7 +501,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
                 {burnHe.nextDiscButton(burn.started.disc_no + 1, burn.started.discs_total)}
               </Button>
             )}
-            <Button size="sm" variant="outline" onClick={() => burnStore.dismiss()}>{burnHe.close}</Button>
+            <Button size="sm" variant="outline" onClick={onClose}>{burnHe.close}</Button>
           </div>
         </div>
       )}
@@ -502,7 +518,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
               <RotateCcw aria-hidden />
               {burnHe.verifyAgain}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => burnStore.dismiss()}>{burnHe.close}</Button>
+            <Button size="sm" variant="outline" onClick={onClose}>{burnHe.close}</Button>
           </div>
         </div>
       )}
@@ -513,7 +529,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
             <Info className="size-4" aria-hidden />
             {burnHe.cancelled}
           </p>
-          <Button size="sm" variant="outline" className="self-start" onClick={() => burnStore.dismiss()}>{burnHe.close}</Button>
+          <Button size="sm" variant="outline" className="self-start" onClick={onClose}>{burnHe.close}</Button>
         </div>
       )}
 
@@ -530,7 +546,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
               <RotateCcw aria-hidden />
               {wrote ? burnHe.retry : burnHe.retrySameDisc}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => burnStore.dismiss()}>{burnHe.close}</Button>
+            <Button size="sm" variant="outline" onClick={onClose}>{burnHe.close}</Button>
           </div>
         </div>
       )}
