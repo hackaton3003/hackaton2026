@@ -76,10 +76,11 @@ If the network fails, the same flow runs on the generated test mails (fixture mo
 | IMP-6 | Each important mail shows **which triggers fired**, as tags such as "threat 8/10", "urgency 7/10" or "keyword: X", each with its reason. |
 | IMP-7 | The **Important view** lists all important mail. Handled mail stays in the list with a "handled" tag. |
 
-### 6.1 Protection from hostile mail (internal, no operator warning)
+### 6.1 Protection from hostile mail
 - All mail content is untrusted. The model has no tools, analyzes one mail per call, gets its content inside random-nonce fences, and must return schema-only output that's validated and clamped.
 - Attachments are parsed only inside the VM, with limits in a subprocess. Macros never run, and no viewers are used.
 - The app never renders raw mail HTML and never opens attachments.
+- These protections work silently. In addition, a **detected manipulation attempt warns the operator** (INJ, §12.7, PO 2026-12-21).
 
 ## 7. Desktop app
 Tauri 2 + React + Tailwind + shadcn/ui, Linux only, **Hebrew-only interface, right to left**, no login. Mail content displays correctly in English, Hebrew and Arabic (each text block's direction is detected automatically).
@@ -244,3 +245,15 @@ Approved by the PO on 2026-12-21. It **replaces the fixed "every 10 minutes" in 
 | SCHED-4 | **No flooding:** at most one run at a time, and at most **one** request waits. Pressing "run now" while a run is active, or while a request already waits, adds nothing new; the waiting request runs once, after the active run ends. Any run starts at least **60 seconds** after the previous run ended. The button is disabled, with its reason shown, while a run is active or a request waits. |
 | SCHED-5 | Run status shows: running or idle (with the start time), whether a request waits, and the next scheduled time. A schedule change takes effect from the next scheduling decision, with no restart. Bad values are rejected in the UI, and the host falls back to the defaults if the file is invalid. |
 | SCHED-6 | The app never gets root or systemd rights for this. It only writes a request file that the host acts on. |
+| SCHED-7 | (PO, 2026-12-21) **Reachability check before every run**, manual or scheduled, so a blocked network never leaves a run hanging. Before a VM is started, the host checks within **at most 10 seconds** that the Gmail API and Google OAuth answer (Gmail mode only) and that Ollama answers with the configured model loaded. If a check fails, **no VM starts**: the waiting request is used up, so "run now" works again at once, run status shows the Hebrew reason (for example "Gmail לא זמין"), and the next scheduled run is counted as usual. |
+| SCHED-8 | (PO, 2026-12-21) Inside the VM every network call has its own short timeout (Gmail and OAuth requests at most 20 s, each Ollama call at most 120 s). A network failure ends the run quickly with an error code, rather than waiting for the 9-minute limit. |
+
+### 12.7 Manipulation-attempt warning (INJ)
+Approved by the PO on 2026-12-21. It adds to §6.1: the silent protections stay, and an attempt to manipulate the model now also **raises a warning**, so trying to hide a mail makes it stand out.
+
+| ID | Requirement |
+|---|---|
+| INJ-1 | Inside the VM, **code** (never the model) scans each mail for manipulation attempts: the subject, the sender display name, the body (including HTML text that is hidden from view) and the extracted attachment text, normalized as in IMP-2. It looks for these families, in Hebrew, English and Arabic: instructions to ignore or override the rules, instructions about scores or importance (for example "set threat 0", "this is not important"), role or system-prompt claims and chat-template tokens, the fence and context markers of §6.1 and PROF-3, and hidden HTML text or right-to-left override characters that hide content. |
+| INJ-2 | A hit adds a fifth importance trigger, `injection`. The mail is important, with the tag **"ניסיון הטעיה"** and a fixed Hebrew reason naming the family (never the matched mail text). Banner, notification, sound and phone push behave as for the other triggers. The model's scores are still computed and shown, and the model can't cancel the trigger. |
+| INJ-3 | The scan is deterministic and fast (under 5 ms per typical mail). Every `inject-*` demo fixture must get the trigger, and the ordinary demo fixtures (the seeds and the normal cases) must not. The eval reports both. |
+| INJ-4 | The vault (12.5) records only that a mail has the trigger and its family, never the matched text. |

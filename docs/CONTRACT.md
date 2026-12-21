@@ -86,22 +86,29 @@ Rules:
 **Each start of `run-once.sh` decides first, before any VM exists:**
 1. Take the lock with `flock -n`. If it's held, exit 0: the active run's own end-of-run check picks up any request.
 2. Read `settings.json`; invalid or missing values mean the defaults 10 and 0. Read `scheduler.json`, and read `run-request.json` if it exists.
-3. A request is **pending** if `requested_at` is after `last_started_at` of `scheduler.json`. A run is **due** if a request is pending, or if now ≥ `next_run_at`. Otherwise, exit 0 without starting a VM.
+3. A request is **pending** if `requested_at` is after both `last_started_at` and `last_attempt_at` of `scheduler.json`. A run is **due** if a request is pending, or if now ≥ `next_run_at`. Otherwise, exit 0 without starting a VM.
 4. **Cooldown:** if now < `last_finished_at` + 60 s, exit 0. The next minutely tick retries.
+4b. **Reachability check (SCHED-7)**, at most 10 s in total, from the host as the service user, with no token and no mail data:
+   - Gmail mode only: `curl -sS -o /dev/null --max-time 4` to `https://oauth2.googleapis.com/` and to `https://gmail.googleapis.com/`. Any HTTP status counts as reachable. A DNS failure gives `NET_DNS`; a connect error or timeout gives `GMAIL_UNREACHABLE`.
+   - Both modes: `GET http://<ollama>/api/tags` with `--max-time 3`. No answer gives `OLLAMA_DOWN`; an answer without the `settings.json` model gives `MODEL_MISSING`.
+   - On a failure: start **no VM**. Write `scheduler.json` with `running: false`, `last_attempt_at = now`, `last_check = {"ok": false, "code": "<CODE>", "at": now}` and `next_run_at = now + U[interval − jitter, interval + jitter]`, then exit 0. The request is now used up (step 3).
+   - On success: keep `last_check = {"ok": true, "code": null, "at": now}` and continue with step 5.
+   - The check proves the services answer; it doesn't prove the VM's allowlist. The VM keeps its own timeouts (SCHED-8: Gmail and OAuth requests ≤ 20 s with a 5 s connect timeout, each Ollama call ≤ 120 s) and ends the run with `GMAIL_UNREACHABLE` or `OLLAMA_DOWN` on a network failure.
 5. Otherwise, write `scheduler.json` with `running: true` and `last_started_at = now`, then set `next_run_at = last_started_at + U[interval − jitter, interval + jitter]` minutes. Use a uniform random number with second resolution, from `/dev/urandom` or `$SRANDOM`. Then run the VM as before, under `timeout 540`.
 6. After the VM, write `running: false` and `last_finished_at`. A request that arrived during the run (`requested_at > last_started_at`) runs on the next tick after the cooldown.
 
 **`$DATA/state/scheduler.json`** is written by `run-once.sh` atomically (temp file + rename), readable by the app:
 ```json
 {"running": false, "last_started_at": "…+02:00", "last_finished_at": "…+02:00", "next_run_at": "…+02:00",
- "last_request_at": "…+02:00", "interval_min": 10, "jitter_min": 5}
+ "last_request_at": "…+02:00", "last_attempt_at": "…+02:00", "interval_min": 10, "jitter_min": 5,
+ "last_check": {"ok": false, "code": "GMAIL_UNREACHABLE", "at": "…+02:00"}}
 ```
 - The first start after boot or install, when there is no `scheduler.json`, runs at once, and IN-4 still applies.
 - If the host crashes during a run, `running: true` stays set. The next start that gets the lock treats it as stale and continues.
 
 **App side (B):**
 - `request_run()` writes `run-request.json` atomically. It returns `Err("busy")` if `scheduler.json` says `running`, or if a request is already pending; the UI then shows the reason.
-- `run_status()` gains `scheduler: {running, last_started_at, next_run_at, request_pending}`. The app reads `scheduler.json`, and the file's mtime changes wake the UI.
+- `run_status()` gains `scheduler: {running, last_started_at, next_run_at, request_pending, last_check}`. A failed `last_check` that is newer than the last run is shown in run status and next to "run now" in Hebrew: `NET_DNS` "אין DNS", `GMAIL_UNREACHABLE` "Gmail לא זמין", `OLLAMA_DOWN` "שרת המודל לא זמין", `MODEL_MISSING` "המודל לא מותקן" (SCHED-7). The app reads `scheduler.json`, and the file's mtime changes wake the UI.
 - Settings has the interval and jitter fields, validated as above, plus the "run now" button.
 
 ---
@@ -118,7 +125,7 @@ CREATE TABLE run_info (
   started_at TEXT NOT NULL,
   finished_at TEXT NOT NULL,
   result TEXT NOT NULL CHECK (result IN ('ok','error')),
-  error_code TEXT,            -- e.g. GMAIL_REAUTH, OLLAMA_DOWN, TIMEOUT, INTERNAL
+  error_code TEXT,            -- e.g. GMAIL_REAUTH, GMAIL_UNREACHABLE, OLLAMA_DOWN, TIMEOUT, INTERNAL
   error_message TEXT,
   model TEXT,
   first_run INTEGER NOT NULL DEFAULT 0,  -- 1 = IN-4 first run, nothing fetched
@@ -182,9 +189,9 @@ CREATE TABLE area_hit (       -- only places named in the mail; profile fallback
 );
 CREATE TABLE mail_trigger (        -- per-mail importance triggers computed in the VM
   mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
-  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress')),
+  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','injection')),
   score INTEGER,              -- for threat/urgency/distress
-  keyword TEXT,               -- for keyword
+  keyword TEXT,               -- for keyword; for injection, the family id (INJ-2)
   reason_he TEXT
 );
 ```
@@ -192,6 +199,7 @@ CREATE TABLE mail_trigger (        -- per-mail importance triggers computed in t
 **Trigger rules, computed in the VM:**
 - `threat` when threat ≥ 5, `urgency` when urgency ≥ 7, and one `keyword` row per hit (IMP-1).
 - `distress` when distress ≥ `settings.json.distress_threshold` (default 6; IMP-1b).
+- One `injection` row per family hit (INJ-1/2): `keyword` = the family id (`override`, `score`, `role`, `fence`, `hidden`), `reason_he` = the fixed Hebrew text for that family from code, never mail text.
 - The `style` trigger is added later by the app (§6, D).
 
 **Pending mail (IN-7):** a mail left `pending_analysis` in run N is fetched again in a later run and written with all its rows. The app upserts by `gmail_id`, and the newer analyzed row wins.
@@ -226,6 +234,15 @@ def match_keywords(text: str, keywords: list[str]) -> list[str]: ...
 def match_areas(text: str, areas: list[dict]) -> list[tuple[str, str]]: ...   # [(area_id, alias)], one per area
 ```
 `text` = subject + "\n" + body_text + "\n" + attachment text.
+```python
+# vm/rules/injection.py (INJ-1, A)
+FAMILIES = ("override", "score", "role", "fence", "hidden")
+def detect_injection(subject: str, display_name: str, body_text: str, hidden_html_text: str,
+                     raw_body: str, attachment_text: str) -> list[str]: ...   # sorted family ids, no duplicates
+```
+- Runs on the **raw** content, before the §6.1 stripping, so `fence` sees the markers that will be removed and `hidden` sees text that HTML conversion drops.
+- `hidden` = hidden HTML text with at least 20 letters, or U+202D/U+202E in any field. Plain RLM/LRM and zero-width joiners are normal in Hebrew and Arabic mail and are not a hit.
+- Patterns are normalized with `normalize()`, kept in one table in the module, and covered by unit tests in all three languages plus negative cases (an ordinary mail that says "ignore my last mail" is not a hit).
 
 ### 5.3 Analysis (A)
 ```python
@@ -285,7 +302,7 @@ CREATE TABLE keyword_hit (mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
 CREATE TABLE important (mail_gmail_id TEXT PRIMARY KEY REFERENCES mail(gmail_id), first_triggered_at TEXT NOT NULL,
   handled_at TEXT);
 CREATE TABLE important_trigger (mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
-  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','style')),
+  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','style','injection')),
   score INTEGER, keyword TEXT, reason_he TEXT, signals_json TEXT);   -- signals_json only for 'style'
 CREATE TABLE disc (id INTEGER PRIMARY KEY, label TEXT NOT NULL, person_email TEXT NOT NULL REFERENCES person(email),
   week_start TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('ok','bad')), burned_at TEXT NOT NULL,

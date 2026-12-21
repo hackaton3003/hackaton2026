@@ -23,7 +23,7 @@ Tauri desktop app (host, Hebrew RTL)          $DATA = /var/lib/mail-sentinel
 ```
 
 ## Key decisions (summary; details in the PRD)
-- **Important** if any of these is true: threat ≥ 5, urgency ≥ 7, a keyword match, distress ≥ 6, or a writing-pattern flag (IMP-1b). **Threat** means danger described in the content, not phishing. Gmail labels are ignored. There's **no classification and no schedules**.
+- **Important** if any of these is true: threat ≥ 5, urgency ≥ 7, a keyword match, distress ≥ 6, a writing-pattern flag (IMP-1b), or a detected manipulation attempt (INJ, computed in code). **Threat** means danger described in the content, not phishing. Gmail labels are ignored. There's **no classification and no schedules**.
 - Output is Hebrew; mail can be in English, Hebrew or Arabic. The model is a 7–8B Q4 on the RTX 4060 (8 GB), chosen by evaluation.
 - The operator names every person. Unnamed people can't be burned.
 - The disc holds **no .eml files**, only `MailsFrom<name>.txt` (UTF-8 with BOM, CRLF) plus the attachments named `Image|Video|PDF|File<n>From<name>`.
