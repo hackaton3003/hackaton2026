@@ -1,27 +1,38 @@
 # Track A status (flow 1 pipeline + flow 2 rules/analyze/host)
 
-**As of 2026-12-21 ~12:00.** Update this file at the end of each session; replace it, don't append.
+**As of 2026-12-21 ~14:15.** Update this file at the end of each session; replace it, don't append.
 Worktrees: flow 1 = `~/Desktop/hackathon/hackaton2026` (`track-a-runout`), flow 2 = `~/Desktop/hackathon/hackaton2026-flow2` (`track-a-host-setup`).
 
-## Branches (all stacked on e4faa56 = PR #5, **merged** as origin/main f3356f8; only PR #5 pushed)
+## Coordinator request (2026-12-21 ~13:30, blocks A's Gate 1)
+PR #5 review fixes 1–7 + the SCHED host side (PRD §12.6, CONTRACT §3.1). **Split:** flow 1 does fixes 1–6 (done, below); flow 2 does fix 7 (`llm.py` caps + clamp before validation) and SCHED (part 2d `track-a-host-run`).
+| Fix | Commit on `track-a-runout` | Decision |
+|---|---|---|
+| 1 run_info + DONE on every path; leftover run.sqlite | 2739f39 (earlier), f5231ea | D53 |
+| 2 strict `MAIL_SOURCE` | f5231ea | D52 |
+| 3 tzdata + TZ check at build | 540b7ac | D55 |
+| 4 pypdf ≥ 6.21.4 (locked 7.4.2), defusedxml, hash lock | 540b7ac | D55 |
+| 5 base pinned by digest, `.containerignore` | 540b7ac | D55 |
+| 6 `foreign_keys=ON`, id rule `^[A-Za-z0-9_-]{1,64}$` | f5231ea | D54 |
+| 7 operator-context caps, clamp before validation | flow 2 | – |
+
+## Branches (old stack on e4faa56 = PR #5, **merged** as origin/main f3356f8; only PR #5 pushed)
 | Flow | Branch | Tip | Base | Contains |
 |---|---|---|---|---|
 | 1 | `track-a-forensics` | 83dd4f0 | e4faa56 | attribution, htmltext + review fixes |
 | 1 | `track-a-extract` | 2fe077a | forensics | attachments, worker + review fixes |
 | 1 | `track-a-fetch` | c0608f8 | extract | Gmail + fixture sources |
-| 1 | `track-a-runout` | 57f5803 + docs | fetch | **local merge f656a98 of flow 2 @ c18ff67**, writer, `main.run()`, review fixes + tests |
+| 1 | `track-a-runout` | 540b7ac | **origin/main f70c9da** (rebased 14:10, `--rebase-merges`; backup `backup/track-a-runout-pre-rebase`) | forensics → extract → fetch → runout + flow 2 rules/analyze (same code as their rebased `track-a-analyze` 75b6584), PR #5 fixes 1–6 |
 | 2 | `track-a-rules` | 7df660b | e4faa56 | normalize, match, config loaders + review fixes |
 | 2 | `track-a-analyze` | 670c44d | rules | prompt, Ollama call, validation + review fixes (`deadline`, `BudgetExhausted`) |
 | 2 | `track-a-host-setup` | 9e0f7b5 | analyze | `host/setup-host.sh`, `host/lib/common.sh` |
 | 2 | `track-a-host-run` | – | – | **not started:** run-once, systemd, run-now, gmail-auth |
 
-- Local `main` is behind: rebase onto `origin/main`. origin/main also has the real `vm/sty/features.py` (track D).
-- **runout lacks 670c44d and 9e0f7b5.** Catch up either now (`git merge track-a-analyze`) or later (`git rebase --rebase-merges origin/main` once the rules and analyze PRs land, dropping f656a98). Either way `main.py` needs the changes in item 1 below.
+- `track-a-runout` is on origin/main and has the real `vm/sty/features.py` (track D). The forensics/extract/fetch branches are still on e4faa56; runout contains them. Flow 2 rebased its own branches at 13:43 (rules 18b9a4c, analyze 75b6584, host-setup c7d2ba7). When their PRs land, rebase again and git drops the duplicate patches.
 
 ## Checks (2026-12-21, system `python3` from `vm/`)
 | Branch | pytest | ruff | Other |
 |---|---|---|---|
-| `track-a-runout` @ 57f5803 | 257 passed, 1 skipped (no `google.oauth2`), 6.3 s | clean | IN-2 grep: nothing |
+| `track-a-runout` @ 540b7ac | 359 passed (incl. track D's 54 STY tests), 1 skipped (no `google.oauth2`), 8.0 s | clean | IN-2 grep: **one false positive**, `tests/unit/test_sty_features.py:11` `sys.path.insert(` (track D's file, on main): tell the coordinator, the grep should exclude it |
 | `track-a-host-setup` @ 9e0f7b5 | 152 passed, 0.47 s (flow 2's own: 149) | clean | `bash -n` ok on host scripts; nft ruleset `nft -c` in a netns (flow 2's run) |
 
 `vm/.venv` has no `httpx`, so the suite can't run from it. Nothing has run on the demo PC yet.
@@ -38,11 +49,11 @@ Worktrees: flow 1 = `~/Desktop/hackathon/hackaton2026` (`track-a-runout`), flow 
 
 ## Open items
 **Integration (flow 1 `main.py` vs analyze @ 670c44d):**
-1. Pass `deadline` (e.g. `t0 + 480`) and catch `BudgetExhausted` → `pending_analysis`. Today `main.py` imports only `AnalysisFailed` and `OllamaUnavailable`. An uncaught `BudgetExhausted` would fall into the poison-mail handler and store the mail as `failed`.
+1. ~~Pass `deadline`, catch `BudgetExhausted`~~ done (2739f39).
 2. **Transient failures (MED):** read timeout or 5xx → `AnalysisFailed` → `failed` → `seen_ids`, never fetched again. A model-load failure would fail every mail for good. Decide between a transient pending state with an attempt count, or `OLLAMA_DOWN` after 2 such failures in a row. Needs both flows and the PO.
-3. `run()` calls `create_db(OUT)` before its `try`: if that fails, there's no run_info and no DONE (from the 2a review).
+3. ~~`create_db` before the `try`~~ done (2739f39, D53).
 4. Re-analysis after an error run: state.json isn't promoted, so mails analyzed before e.g. `OLLAMA_DOWN` are analyzed again next run, with a possible second warning or a STY baseline counted twice. Check with B/D.
-5. Gmail discovery: `build()` passes no discovery URL, so the library should use its bundled static discovery (www.googleapis.com isn't allowlisted). Make it explicit with `static_discovery=True`, and confirm on the demo PC.
+5. Gmail discovery: `static_discovery=True` done (80e9521); confirm on the demo PC.
 
 **Flow 2, analyze 670c44d re-review:**
 - **HIGH:** cleaning is still quadratic: the until-stable loop removes one nesting level per pass, and NFKC expands U+FDFA 18× after the char cap (25 s at depth 900). Fix: one pass that replaces each match with a placeholder like `[x]`; NFKC + translate per part, then cap, then strip markers.
@@ -65,9 +76,8 @@ Worktrees: flow 1 = `~/Desktop/hackathon/hackaton2026` (`track-a-runout`), flow 
 ## Next steps
 | When | Flow 1 | Flow 2 |
 |---|---|---|
-| now–13:00 (commit, no push) | `/code-review high` on fetch + runout, then security; integration items 1, 3, 5 | fix the 2b HIGH + LOWs; rebase host-setup; fix the 2c HIGH + non-PO MEDs; start 2d `track-a-host-run` |
-| 13:00 | human review | human review |
-| 13:00–15:00 | rebase on `origin/main`, push forensics → extract → fetch → runout | push rules → analyze → host-setup → host-run, each after `/code-review` + security |
+| ✓ by 14:15 | integration items 1, 3, 5; PR #5 fixes 1–6; rebase on origin/main | – |
+| 14:15–15:00 | `/code-review high` + `mail-security-reviewer` on runout (fixes included), then push forensics → extract → fetch → runout | fix 7 + SCHED (`track-a-host-run`); push rules → analyze → host-setup → host-run, each after `/code-review` + security |
 | **15:00** | Gate 1 report (GATES.md track A) | |
 | 16:00–17:00 | integration on the demo PC | |
 
