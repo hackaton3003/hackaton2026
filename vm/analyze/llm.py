@@ -5,9 +5,11 @@ The reply is validated and clamped; invalid output (bad JSON, missing fields, He
 
 Caller contract (main.py):
 - returns an Analysis -> analysis_state 'analyzed';
-- raises AnalysisFailed -> the model answered twice but never validly: analysis_state 'failed';
-- raises OllamaUnavailable -> Ollama unreachable or erroring twice (error_code OLLAMA_DOWN): leave the mail
-  'pending_analysis' so the next run retries it.
+- raises AnalysisFailed -> no valid answer after the retry (invalid output, Hebrew drift, read timeout or HTTP 5xx
+  on this mail): analysis_state 'failed', so one bad mail can't stay pending forever;
+- raises OllamaUnavailable -> Ollama can't be reached or rejects the request (connect error, HTTP 4xx such as a
+  missing model) on the last attempt: error_code OLLAMA_DOWN, leave the mail 'pending_analysis';
+- raises BudgetExhausted -> the caller's deadline left no time for an attempt: leave it 'pending_analysis' (IN-7).
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,8 +32,10 @@ if TYPE_CHECKING:
     from forensics.model import MailForAnalysis
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
-TIMEOUT_S = 120.0
+TIMEOUT_S = 90.0
+MIN_ATTEMPT_S = 5.0  # don't start an attempt with less time than this left before the deadline
 NUM_CTX = 8192
+NUM_PREDICT = 1200  # the reply is at most ~2000 Hebrew chars; a runaway reply ends as invalid JSON
 ATTEMPTS = 2  # one retry
 HEBREW_MIN_RATIO = 0.6
 
@@ -55,7 +60,17 @@ class AnalysisFailed(Exception):
 
 
 class OllamaUnavailable(Exception):
-    """Ollama could not be reached or returned an HTTP error (OLLAMA_DOWN)."""
+    """Ollama could not be reached or rejected the request (OLLAMA_DOWN)."""
+
+
+class BudgetExhausted(Exception):
+    """No time left before the caller's deadline: leave the mail pending."""
+
+
+RETRY_REMINDER = (
+    "Your previous answer was invalid. Return only the JSON object of the schema, and write every text field "
+    "in Hebrew only."
+)
 
 
 _INT_FIELDS = ("urgency", "threat", "distress")
@@ -128,11 +143,20 @@ def _request(model: str, messages: list[dict]) -> dict:
         "messages": messages,
         "stream": False,
         "format": Analysis.model_json_schema(),
-        "options": {"temperature": 0, "num_ctx": NUM_CTX},
+        "options": {"temperature": 0, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
     }
     if model.lower().startswith("qwen3"):
         req["think"] = False
     return req
+
+
+def _systemic(e: httpx.HTTPError) -> bool:
+    """True if the error says Ollama itself is unusable, False if it may be specific to this mail."""
+    if isinstance(e, httpx.HTTPStatusError):
+        return e.response.status_code < 500
+    if isinstance(e, httpx.TimeoutException):
+        return isinstance(e, (httpx.ConnectTimeout, httpx.PoolTimeout))
+    return True  # connect errors, protocol errors
 
 
 def analyze(
@@ -141,31 +165,44 @@ def analyze(
     *,
     client: httpx.Client | None = None,
     config_dir: Path = CONFIG_DIR,
+    deadline: float | None = None,
 ) -> Analysis:
-    """Analyze one mail. No tools are ever sent. See the module docstring for the outcomes."""
+    """Analyze one mail. No tools are ever sent. deadline is a time.monotonic() value; see the module docstring."""
     model = load_settings(config_dir).model
     own = client is None
     http = client or httpx.Client(base_url=OLLAMA_URL, timeout=TIMEOUT_S)
-    transport_error: Exception | None = None
+    systemic: Exception | None = None
     try:
-        for _ in range(ATTEMPTS):
+        for attempt in range(ATTEMPTS):
+            timeout = TIMEOUT_S
+            if deadline is not None:
+                timeout = min(TIMEOUT_S, deadline - time.monotonic())
+                if timeout < MIN_ATTEMPT_S:
+                    raise BudgetExhausted
+            messages = build_messages(mail, operator_context)
+            if attempt:
+                messages.append({"role": "system", "content": RETRY_REMINDER})
             try:
-                resp = http.post("/api/chat", json=_request(model, build_messages(mail, operator_context)))
+                resp = http.post(
+                    "/api/chat",
+                    json=_request(model, messages),
+                    timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
+                )
                 resp.raise_for_status()
                 content = resp.json()["message"]["content"]
             except httpx.HTTPError as e:
-                transport_error = e
+                systemic = e if _systemic(e) else None
                 continue
             except (ValueError, KeyError, TypeError):
-                transport_error = None
+                systemic = None
                 continue
-            transport_error = None
+            systemic = None
             result = parse_reply(content)
             if result is not None:
                 return result
     finally:
         if own:
             http.close()
-    if transport_error is not None:
-        raise OllamaUnavailable(type(transport_error).__name__) from transport_error
+    if systemic is not None:
+        raise OllamaUnavailable(type(systemic).__name__) from systemic
     raise AnalysisFailed("no valid analysis after retry")

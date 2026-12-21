@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 import pytest
 
-from analyze.llm import Analysis, AnalysisFailed, OllamaUnavailable, analyze, parse_reply
+from analyze.llm import Analysis, AnalysisFailed, BudgetExhausted, OllamaUnavailable, analyze, parse_reply
 from forensics.model import Attribution, MailForAnalysis
 
 TZ = timezone(timedelta(hours=2))
@@ -68,6 +68,7 @@ def test_request_shape(tmp_path):
     assert req["format"] == Analysis.model_json_schema()
     assert req["options"]["temperature"] == 0
     assert req["options"]["num_ctx"] == 8192
+    assert 0 < req["options"]["num_predict"] <= 2048
     assert "tools" not in req and "think" not in req
     assert [m["role"] for m in req["messages"]] == ["system", "user"]
 
@@ -164,9 +165,13 @@ def test_retry_once_then_success(tmp_path):
     assert len(fake.requests) == 2
 
 
-def test_drift_then_success(tmp_path):
+def test_drift_then_success_and_retry_adds_hebrew_reminder(tmp_path):
     fake = FakeOllama({**GOOD, "summary_he": "这是摘要"}, GOOD)
     assert run(fake, tmp_path).summary_he == GOOD["summary_he"]
+    first, second = fake.requests
+    assert [m["role"] for m in first["messages"]] == ["system", "user"]
+    assert [m["role"] for m in second["messages"]] == ["system", "user", "system"]
+    assert "Hebrew" in second["messages"][2]["content"]
 
 
 def test_two_invalid_replies_fail(tmp_path):
@@ -188,10 +193,45 @@ def test_transport_error_then_success(tmp_path):
     assert run(fake, tmp_path).threat == 8
 
 
-def test_http_500_counts_as_unavailable(tmp_path):
+def test_read_timeout_twice_fails_the_mail_not_the_run(tmp_path):
+    fake = FakeOllama(httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow"))
+    with pytest.raises(AnalysisFailed):
+        run(fake, tmp_path)
+
+
+def test_http_500_twice_fails_the_mail(tmp_path):
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500)), base_url="http://o")
-    with pytest.raises(OllamaUnavailable):
+    with pytest.raises(AnalysisFailed):
         analyze(make_mail(), None, client=client, config_dir=tmp_path)
+
+
+def test_connect_timeout_is_unavailable(tmp_path):
+    fake = FakeOllama(httpx.ConnectTimeout("x"), httpx.ConnectTimeout("x"))
+    with pytest.raises(OllamaUnavailable):
+        run(fake, tmp_path)
+
+
+def test_deadline_passed_raises_budget_exhausted_without_request(tmp_path):
+    import time
+
+    fake = FakeOllama(GOOD)
+    with pytest.raises(BudgetExhausted):
+        analyze(make_mail(), None, client=fake.client(), config_dir=tmp_path, deadline=time.monotonic() - 1)
+    assert fake.requests == []
+
+
+def test_deadline_caps_request_timeout(tmp_path):
+    import time
+
+    seen = []
+
+    def handler(request):
+        seen.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={"message": {"content": json.dumps(GOOD)}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://o")
+    analyze(make_mail(), None, client=client, config_dir=tmp_path, deadline=time.monotonic() + 30)
+    assert 0 < seen[0] <= 30
 
 
 def test_http_404_model_missing_counts_as_unavailable(tmp_path):
