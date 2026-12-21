@@ -8,36 +8,36 @@
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: block; }
 @font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-Bold.ttf") format("truetype"); font-weight: 700; font-display: block; }
 
-/* Design tokens (ui-ux-pro-max: dark ops dashboard built on #00135c dark blue). Accent is
-   light sky #7dd3fc, alert red #dc2626 (white text 4.8:1), "handled" emerald #34d399. Severity
-   colours keep their meaning (threat red, urgency amber, keyword indigo, distress purple,
-   style pink, injection orange): >= 6:1 on selected rows; body text >= 13:1, muted >= 7.4:1,
-   input border >= 4.7:1. */
+/* Design tokens (ui-ux-pro-max: dark ops dashboard built on #0d0a35 midnight indigo). Accent
+   is light sky #7dd3fc, alert red #dc2626 (white text 4.8:1), "handled" emerald #34d399.
+   Severity colours keep their meaning (threat red, urgency amber, keyword blue, distress
+   purple, style pink, injection orange): >= 7.8:1 on selected rows; body text >= 15:1,
+   muted >= 8.5:1, input border >= 4.1:1. */
 @theme {
   --font-sans: "Noto Sans Hebrew", "Noto Sans Arabic", "Noto Sans", sans-serif;
 
-  --color-background: #00135c;
-  --color-foreground: #f2f6ff;
-  --color-card: #0a1f6e;
-  --color-card-foreground: #f2f6ff;
-  --color-muted: #0f267a;
-  --color-muted-foreground: #bccbf2;
-  --color-border: #3557b8;
-  --color-input: #7090e0;
+  --color-background: #0d0a35;
+  --color-foreground: #f4f3ff;
+  --color-card: #171447;
+  --color-card-foreground: #f4f3ff;
+  --color-muted: #1c1953;
+  --color-muted-foreground: #c3c0ec;
+  --color-border: #3f3a8f;
+  --color-input: #7a74c4;
   --color-ring: #bae6fd;
   --color-primary: #7dd3fc;
-  --color-primary-foreground: #00135c;
-  --color-secondary: #142d85;
-  --color-secondary-foreground: #f2f6ff;
+  --color-primary-foreground: #0d0a35;
+  --color-secondary: #221e5e;
+  --color-secondary-foreground: #f4f3ff;
   --color-accent: #34d399;
-  --color-accent-foreground: #00135c;
+  --color-accent-foreground: #0d0a35;
   --color-destructive: #dc2626;
   --color-destructive-foreground: #ffffff;
 
   /* Trigger / severity colours */
   --color-threat: #fca5a5;
   --color-urgency: #fcd34d;
-  --color-keyword: #a5b4fc;
+  --color-keyword: #93c5fd;
   --color-distress: #d8b4fe;
   --color-style: #f9a8d4;
   --color-injection: #fdba74;
