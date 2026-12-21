@@ -9,7 +9,7 @@ description: Burn one named person's mail from one Sunday-to-Saturday week to DV
 - **One person per disc**, and only a **named** person; burning an unnamed one is blocked (PER-3).
 - **One Sunday-to-Saturday week per disc**, by original send time in operator local time ([[mail-forensics]]).
 - Burn **only that week's unburned mail**. Mail that arrives later in a burned week goes on a new disc. Re-burning already-burned mail needs **one confirmation per burn**.
-- The operator types the **disc label**: it must match `^[A-Za-z0-9_]{1,32}$`, used exactly as typed. Reject anything else, with a Hebrew error message.
+- The operator types the **disc label**: it must match `^[A-Za-z0-9_]{1,16}$`, used exactly as typed. Reject anything else, with a Hebrew error message.
 - If a week doesn't fit, split it across discs, keeping whole mails together and giving each disc its own `.txt`. The text doesn't say "disc 1 of 2".
 - Mail is burned only after **read-back verification**. On failure, record the disc as `bad`, keep its mails unburned and ask for a new blank disc.
 - Never run as root. Use the `cdrom` group for `/dev/sr0`.

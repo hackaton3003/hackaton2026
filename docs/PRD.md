@@ -97,7 +97,7 @@ Tauri 2 + React + Tailwind + shadcn/ui, Linux only, **Hebrew-only interface, rig
 |---|---|
 | BRN-1 | Media: **DVD±R 4.7 GB**, with about **4.5 GB** of usable payload. |
 | BRN-2 | **One person per disc.** One disc covers mail from **one calendar week (Sunday 00:00 to Saturday 23:59)**, by the mail's **original send time** in operator local time. |
-| BRN-3 | Flow: pick a named person, pick one of their weeks with unburned mail, insert a blank disc, type a **disc label** (Latin letters, digits and `_`, at most 32 characters), burn, then **verify by reading back**. |
+| BRN-3 | Flow: pick a named person, pick one of their weeks with unburned mail, insert a blank disc, type a **disc label** (Latin letters, digits and `_`, at most **16** characters, the most Windows shows for a disc name; PO decision 2026-12-21), burn, then **verify by reading back**. |
 | BRN-4 | A burn contains **only that week's unburned mail**. Mail that arrives later in an already-burned week goes on a new disc. |
 | BRN-5 | Re-burning mail that's already burned is allowed after **one confirmation for the whole burn** ("some of these mails are already burned, continue?"). |
 | BRN-6 | If a week doesn't fit on one disc, it's split across several discs. Whole mails stay together, and each disc gets its own `.txt` with only its own mails. |
