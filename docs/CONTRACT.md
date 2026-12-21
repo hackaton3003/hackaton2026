@@ -125,7 +125,7 @@ CREATE TABLE run_info (
   started_at TEXT NOT NULL,
   finished_at TEXT NOT NULL,
   result TEXT NOT NULL CHECK (result IN ('ok','error')),
-  error_code TEXT,            -- e.g. GMAIL_REAUTH, GMAIL_UNREACHABLE, OLLAMA_DOWN, TIMEOUT, INTERNAL
+  error_code TEXT,            -- e.g. GMAIL_REAUTH, OLLAMA_DOWN, TIMEOUT, INTERNAL
   error_message TEXT,
   model TEXT,
   first_run INTEGER NOT NULL DEFAULT 0,  -- 1 = IN-4 first run, nothing fetched
@@ -189,9 +189,9 @@ CREATE TABLE area_hit (       -- only places named in the mail; profile fallback
 );
 CREATE TABLE mail_trigger (        -- per-mail importance triggers computed in the VM
   mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
-  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','injection')),
+  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress')),
   score INTEGER,              -- for threat/urgency/distress
-  keyword TEXT,               -- for keyword; for injection, the family id (INJ-2)
+  keyword TEXT,               -- for keyword
   reason_he TEXT
 );
 ```
@@ -199,6 +199,10 @@ CREATE TABLE mail_trigger (        -- per-mail importance triggers computed in t
 **Trigger rules, computed in the VM:**
 - `threat` when threat ≥ 5, `urgency` when urgency ≥ 7, and one `keyword` row per hit (IMP-1).
 - `distress` when distress ≥ `settings.json.distress_threshold` (default 6; IMP-1b).
+- **Schema change for INJ, in steps so `main` stays green** (the unit tests compare the DDL blocks above and in §6 with the code, text for text):
+  - **A** adds `'injection'` to the `mail_trigger` CHECK in `vm/runout/schema.py` **and** in the run.sqlite v1 block above, in the same PR. This is an approved exception to §1 for that one line. `error_code` also takes `GMAIL_UNREACHABLE` (SCHED-8); no DDL change is needed for that.
+  - **B** keeps `001_init.sql` and the §6 v1 block as they are, and adds `migrations/002_injection.sql`, which rebuilds `important_trigger` with `'injection'` added to its CHECK (create the new table, copy the rows, drop the old one, rename). B's ingest accepts `injection` rows from runs. The test checks 002 against the block under §6 "Migration 002".
+  - For `injection`, `keyword` holds the family id and `score` is NULL.
 - One `injection` row per family hit (INJ-1/2): `keyword` = the family id (`override`, `score`, `role`, `fence`, `hidden`), `reason_he` = the fixed Hebrew text for that family from code, never mail text.
 - The `style` trigger is added later by the app (§6, D).
 
@@ -302,7 +306,7 @@ CREATE TABLE keyword_hit (mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
 CREATE TABLE important (mail_gmail_id TEXT PRIMARY KEY REFERENCES mail(gmail_id), first_triggered_at TEXT NOT NULL,
   handled_at TEXT);
 CREATE TABLE important_trigger (mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
-  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','style','injection')),
+  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','style')),
   score INTEGER, keyword TEXT, reason_he TEXT, signals_json TEXT);   -- signals_json only for 'style'
 CREATE TABLE disc (id INTEGER PRIMARY KEY, label TEXT NOT NULL, person_email TEXT NOT NULL REFERENCES person(email),
   week_start TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('ok','bad')), burned_at TEXT NOT NULL,
@@ -347,6 +351,18 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ```json
 [{"feature":"avg_sentence_len","value":4.1,"mean":17.3,"std":3.2,"z":-4.1},{"feature":"distress","value":8}]
 ```
+
+### Migration 002 (INJ, PRD §12.7; B)
+```sql
+-- contract: app.sqlite migration 002
+CREATE TABLE important_trigger_new (mail_gmail_id TEXT NOT NULL REFERENCES mail(gmail_id),
+  type TEXT NOT NULL CHECK (type IN ('threat','urgency','keyword','distress','style','injection')),
+  score INTEGER, keyword TEXT, reason_he TEXT, signals_json TEXT);   -- keyword = family id for 'injection'
+INSERT INTO important_trigger_new SELECT mail_gmail_id, type, score, keyword, reason_he, signals_json FROM important_trigger;
+DROP TABLE important_trigger;
+ALTER TABLE important_trigger_new RENAME TO important_trigger;
+```
+If 001 creates indexes on `important_trigger`, B adds the same ones to 002, after the rename.
 
 ### Ingest order (B's ingest, in one transaction per run)
 1. Upsert the run, people, mails, attachments, analyses, keyword hits, area hits and `mail_trigger` rows. The rows go into `important_trigger`, and an `important` row is created if any exists.
