@@ -132,9 +132,13 @@ function SettingsCard({ title, description, keys, settings, onSaved, validate, c
     setBusy(true);
     setMsg(null);
     try {
-      const changed = Object.fromEntries(keys.filter(({ key }) => draft[key] !== settings[key]).map(({ key }) => [key, draft[key]]));
+      // Trimmed here as Rust does, so the UI's copy matches what is stored.
+      const changed = Object.fromEntries(
+        keys.filter(({ key }) => (draft[key] ?? "").trim() !== settings[key]).map(({ key }) => [key, (draft[key] ?? "").trim()]),
+      );
       await api.setSettings(changed);
       onSaved({ ...settings, ...changed });
+      setDraft((d) => ({ ...d, ...changed }));
       setMsg({ ok: true, text: he.common.saved });
     } catch (e) {
       const t = errText(e);
@@ -419,7 +423,7 @@ function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Sett
   useEffect(() => {
     let live = true;
     if (!TOPIC_RE.test(saved)) return setQr(null);
-    QRCode.toDataURL(`https://ntfy.sh/${saved}`, { margin: 2, width: 176, color: { dark: "#0a0e13", light: "#ffffff" } })
+    QRCode.toDataURL(`https://ntfy.sh/${saved}`, { margin: 2, width: 176, color: { dark: "#003333", light: "#ffffff" } })
       .then((u) => live && setQr(u))
       .catch(() => live && setQr(null));
     return () => {

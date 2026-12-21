@@ -60,6 +60,8 @@ fn send(topic: &str, msg: &PushMessage) -> Result<(), String> {
     let url = push_url(topic)?;
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
+        // PUSH-3: connect to ntfy.sh itself, never through a proxy from the environment.
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -91,16 +93,25 @@ fn topic_of(db: &Mutex<Connection>) -> Result<String, String> {
     crate::db::get_setting(&conn, "ntfy_topic").map_err(|e| e.to_string())?.ok_or_else(|| "no ntfy topic".into())
 }
 
-/// Sends, records the result for run status (PUSH-4) and emits `push://result`.
-fn deliver(app: &AppHandle, db: &Mutex<Connection>, last: &Mutex<Option<PushResult>>, msg: PushMessage) -> PushResult {
+/// Sends and emits `push://result`. With `record`, the result is kept for run status (PUSH-4).
+/// Test pushes are not recorded, so a passing test never hides a real push that failed.
+fn deliver(
+    app: &AppHandle,
+    db: &Mutex<Connection>,
+    last: &Mutex<Option<PushResult>>,
+    msg: PushMessage,
+    record: bool,
+) -> PushResult {
     let res = topic_of(db).and_then(|topic| send(&topic, &msg));
     let out = PushResult { ok: res.is_ok(), error: res.err(), at: crate::db::now_iso() };
     match &out.error {
         None => log::info!("push sent"),
         Some(e) => log::warn!("push failed: {e}"),
     }
-    if let Ok(mut l) = last.lock() {
-        *l = Some(out.clone());
+    if record {
+        if let Ok(mut l) = last.lock() {
+            *l = Some(out.clone());
+        }
     }
     let _ = app.emit("push://result", PushEvent { ok: out.ok, error: out.error.clone() });
     out
@@ -109,7 +120,7 @@ fn deliver(app: &AppHandle, db: &Mutex<Connection>, last: &Mutex<Option<PushResu
 /// Sends the content-free push on a background thread (PUSH-1). Never blocks the warnings.
 pub fn spawn_push(app: AppHandle, db: Arc<Mutex<Connection>>, last: Arc<Mutex<Option<PushResult>>>, n: i64) {
     let spawned = std::thread::Builder::new().name("push".into()).spawn(move || {
-        deliver(&app, &db, &last, message(crate::strings::push_body(n)));
+        deliver(&app, &db, &last, message(crate::strings::push_body(n)), true);
     });
     if let Err(e) = spawned {
         log::warn!("push thread: {e}");
@@ -121,7 +132,9 @@ pub fn spawn_push(app: AppHandle, db: Arc<Mutex<Connection>>, last: Arc<Mutex<Op
 pub async fn push_test(app: AppHandle, state: State<'_, AppState>) -> Result<PushResult, String> {
     let db = Arc::clone(&state.db);
     let last = Arc::clone(&state.last_push);
-    tauri::async_runtime::spawn_blocking(move || deliver(&app, &db, &last, message(crate::strings::PUSH_TEST_BODY.into())))
+    tauri::async_runtime::spawn_blocking(move || {
+        deliver(&app, &db, &last, message(crate::strings::PUSH_TEST_BODY.into()), false)
+    })
         .await
         .map_err(|e| e.to_string())
 }
