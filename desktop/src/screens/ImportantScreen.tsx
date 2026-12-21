@@ -46,7 +46,7 @@ export function ImportantScreen() {
           </span>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <IncidentCards />
+          <IncidentCards onOpenMail={setSelected} />
           {actionError && <ErrorState className="m-3" message={`${he.errors.save}: ${actionError}`} />}
           {loading && !data && <LoadingState label={he.common.loading} />}
           {error && <ErrorState className="m-3" message={`${he.errors.load}: ${error}`} />}

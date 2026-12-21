@@ -99,6 +99,17 @@ fn topic_of(db: &Mutex<Connection>) -> Result<String, String> {
     crate::db::get_setting(&conn, "ntfy_topic").map_err(|_| "other".to_string())?.ok_or_else(|| "no_topic".into())
 }
 
+/// Keeps the result of the push that STARTED last (RFC 3339 local times from one clock).
+fn record_newest(slot: &mut Option<PushResult>, r: PushResult) {
+    let newer = match slot.as_ref().map(|p| chrono::DateTime::parse_from_rfc3339(&p.at)) {
+        Some(Ok(prev)) => chrono::DateTime::parse_from_rfc3339(&r.at).map(|t| t >= prev).unwrap_or(true),
+        _ => true,
+    };
+    if newer {
+        *slot = Some(r);
+    }
+}
+
 /// Sends and emits `push://result`. With `record`, the result is kept for run status (PUSH-4).
 /// Test pushes are not recorded, so a passing test never hides a real push that failed.
 fn deliver(
@@ -108,15 +119,18 @@ fn deliver(
     msg: PushMessage,
     record: bool,
 ) -> PushResult {
+    // Stamped with the START time: a slow older push that finishes later must not replace the
+    // result of a newer one in run status.
+    let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
     let res = topic_of(db).and_then(|topic| send(&topic, &msg));
-    let out = PushResult { ok: res.is_ok(), error: res.err(), at: crate::db::now_iso() };
+    let out = PushResult { ok: res.is_ok(), error: res.err(), at: started };
     match &out.error {
         None => log::info!("push sent"),
         Some(e) => log::warn!("push failed: {e}"),
     }
     if record {
         if let Ok(mut l) = last.lock() {
-            *l = Some(out.clone());
+            record_newest(&mut l, out.clone());
         }
     }
     let _ = app.emit("push://result", PushEvent { ok: out.ok, error: out.error.clone() });
@@ -164,6 +178,17 @@ mod tests {
         assert_eq!(m.body, "Talos: 3 מיילים חשובים חדשים");
         assert_eq!(message(crate::strings::push_body(1)).body, "Talos: מייל חשוב חדש");
         assert_eq!(m.headers, [("Title", "Talos"), ("Priority", "high"), ("Tags", "rotating_light")]);
+    }
+
+    #[test]
+    fn an_older_push_never_replaces_a_newer_result() {
+        let r = |ok: bool, at: &str| PushResult { ok, error: None, at: at.into() };
+        let mut slot = None;
+        record_newest(&mut slot, r(false, "2026-12-21T15:00:05+02:00"));
+        record_newest(&mut slot, r(true, "2026-12-21T15:00:01+02:00")); // started earlier, finished later
+        assert_eq!(slot.as_ref().unwrap().at, "2026-12-21T15:00:05+02:00");
+        record_newest(&mut slot, r(true, "2026-12-21T15:01:00+02:00"));
+        assert!(slot.unwrap().ok);
     }
 
     #[test]

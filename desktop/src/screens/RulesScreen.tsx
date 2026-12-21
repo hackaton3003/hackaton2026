@@ -15,12 +15,13 @@ import { cn, formatDateTime } from "@/lib/utils";
 import { he, pushErrorText, runErrorText } from "@/strings.he";
 import type { SchedulerStatus, Settings } from "@/types";
 
-type Msg = { ok: boolean; text: string } | null;
+/** ok: true = success (green), false = failure (red), null = neutral progress (muted). */
+type Msg = { ok: boolean | null; text: string } | null;
 
 /** The live region stays mounted and only its text changes, so screen readers announce it. */
 function StatusLine({ msg, id }: { msg: Msg; id?: string }) {
   return (
-    <p id={id} role="status" className={cn("min-h-5 text-sm", msg?.ok ? "text-ok" : "text-threat")}>
+    <p id={id} role="status" className={cn("min-h-5 text-sm", msg?.ok === true ? "text-ok" : msg?.ok === false ? "text-threat" : "text-muted-foreground")}>
       {msg?.text}
     </p>
   );
@@ -110,7 +111,7 @@ function SettingsCard({ title, description, keys, settings, onSaved, validate, o
   title: string;
   description?: string;
   /** `max` may depend on the draft (e.g. the jitter's max follows the interval being edited). */
-  keys: { key: string; label: string; step?: number; min?: number; max?: number | ((draft: Settings) => number); text?: boolean; maxLength?: number; lower?: boolean }[];
+  keys: { key: string; label: string; step?: number; min?: number; max?: number | ((draft: Settings) => number); text?: boolean; maxLength?: number; exact?: boolean }[];
   settings: Settings;
   onSaved: (s: Settings) => void;
   /** Returns a Hebrew error for the draft (and the key it is about), or null when it can be saved. */
@@ -137,7 +138,10 @@ function SettingsCard({ title, description, keys, settings, onSaved, validate, o
     try {
       // Trimmed here as Rust does, so the UI's copy matches what is stored.
       const changed = Object.fromEntries(
-        keys.filter(({ key }) => (draft[key] ?? "").trim() !== settings[key]).map(({ key }) => [key, (draft[key] ?? "").trim()]),
+        // `exact` keys (the ntfy topic, PUSH-3) are saved exactly as typed, never rewritten.
+        keys
+          .map(({ key, exact }) => [key, exact ? (draft[key] ?? "") : (draft[key] ?? "").trim()] as const)
+          .filter(([key, v]) => v !== settings[key]),
       );
       await api.setSettings(changed);
       onSaved({ ...settings, ...changed });
@@ -183,7 +187,7 @@ function SettingsCard({ title, description, keys, settings, onSaved, validate, o
                     autoCapitalize="off"
                     maxLength={k.maxLength}
                     value={draft[k.key] ?? ""}
-                    onChange={(e) => setDraft({ ...draft, [k.key]: k.lower ? e.target.value.toLowerCase() : e.target.value })}
+                    onChange={(e) => setDraft({ ...draft, [k.key]: e.target.value })}
                   />
                 </div>
               ) : (
@@ -431,25 +435,27 @@ const TOPIC_RE = /^[a-z0-9_-]{16,64}$/;
 
 /** QR code drawn locally as SVG from uqr's module matrix: no remote service, no HTML strings.
  *  Always dark on white whatever the theme (cameras need it), with the 4-module quiet zone. */
-function TopicQr({ text, stale }: { text: string; stale: boolean }) {
+function TopicQr({ text }: { text: string }) {
   const path = useMemo(() => {
     const { data, size } = encode(text, { border: 4 });
     let d = "";
     data.forEach((row, y) => row.forEach((on, x) => on && (d += `M${x} ${y}h1v1h-1z`)));
     return { d, size };
   }, [text]);
+  // Whole device pixels per module (about 176 px wide), so no module is blurred or uneven.
+  const px = path.size * Math.max(2, Math.floor(176 / path.size));
   return (
     <svg
       role="img"
       aria-label={he.rules.pushQrAlt}
       viewBox={`0 0 ${path.size} ${path.size}`}
-      width={176}
-      height={176}
-      className={cn("rounded-md", stale && "opacity-40")}
+      width={px}
+      height={px}
+      className="rounded-md"
       shapeRendering="crispEdges"
     >
       <rect width={path.size} height={path.size} className="fill-white" />
-      <path d={path.d} className="fill-background" />
+      <path d={path.d} className="fill-black" />
     </svg>
   );
 }
@@ -471,7 +477,7 @@ function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Sett
   async function test() {
     if (unavailable) return; // aria-disabled keeps the button focusable, so guard here
     setBusy(true);
-    setMsg({ ok: true, text: he.rules.pushTestSending });
+    setMsg({ ok: null, text: he.rules.pushTestSending });
     try {
       const r = await api.pushTest();
       setMsg(r.ok ? { ok: true, text: he.rules.pushTestOk } : { ok: false, text: `${he.rules.pushTestFailed}: ${pushErrorText(r.error)}` });
@@ -490,8 +496,8 @@ function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Sett
       settings={settings}
       onSaved={onSaved}
       onDirty={setDirty}
-      validate={(d) => (TOPIC_RE.test((d.ntfy_topic ?? "").trim()) ? null : { key: "ntfy_topic", text: he.rules.pushTopicInvalid })}
-      keys={[{ key: "ntfy_topic", label: he.rules.pushTopic, text: true, maxLength: 64, lower: true }]}
+      validate={(d) => (TOPIC_RE.test(d.ntfy_topic ?? "") ? null : { key: "ntfy_topic", text: he.rules.pushTopicInvalid })}
+      keys={[{ key: "ntfy_topic", label: he.rules.pushTopic, text: true, maxLength: 64, exact: true }]}
     >
       <div className="flex flex-wrap items-start gap-6">
         <div className="flex min-w-60 flex-1 flex-col gap-2">
@@ -501,7 +507,7 @@ function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Sett
               type="button"
               variant="outline"
               aria-disabled={unavailable}
-              aria-describedby="push-test-reason push-test-status"
+              aria-describedby="push-test-reason"
               className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
               onClick={() => void test()}
             >
@@ -514,12 +520,15 @@ function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Sett
             {reason ?? he.rules.pushTestNotRecorded}
           </p>
         </div>
-        {valid && (
+        {/* Hidden, not faded, while the field holds an unsaved topic: a scan must never
+            subscribe the phone to a topic other than the one pushes go to (PUSH-3). */}
+        {valid && !dirty && (
           <figure className="flex flex-col items-center gap-2">
-            <TopicQr text={`https://ntfy.sh/${saved}`} stale={dirty} />
-            <figcaption className="max-w-44 text-center text-xs text-muted-foreground">{dirty ? he.rules.pushQrStale : he.rules.pushQr}</figcaption>
+            <TopicQr text={`https://ntfy.sh/${saved}`} />
+            <figcaption className="max-w-44 text-center text-xs text-muted-foreground">{he.rules.pushQr}</figcaption>
           </figure>
         )}
+        {valid && dirty && <p className="max-w-44 text-sm text-muted-foreground">{he.rules.pushQrStale}</p>}
       </div>
     </SettingsCard>
   );
