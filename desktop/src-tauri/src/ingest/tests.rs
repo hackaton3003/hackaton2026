@@ -374,6 +374,9 @@ fn retries_are_spread_over_ten_minutes() {
         assert!(!give_up(&mut a, "r", t0), "many fast failures never give up");
     }
     assert!(give_up(&mut a, "r", t0 + Duration::from_secs(10 * 60)));
+    assert!(!may_retry(&a, "r", t0 + Duration::from_secs(10 * 60 + 30)), "backoff after a failure");
+    assert!(may_retry(&a, "r", t0 + Duration::from_secs(11 * 60)));
+    assert!(may_retry(&a, "new", t0));
     let mut b: Attempts = HashMap::new();
     assert!(!give_up(&mut b, "s", t0 + Duration::from_secs(3600)), "one late failure is not enough");
 }

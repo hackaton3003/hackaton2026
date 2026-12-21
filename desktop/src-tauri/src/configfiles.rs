@@ -11,7 +11,9 @@ use crate::paths;
 
 /// Writes `value` to `path` atomically. The temp file has a random name, is created with
 /// `create_new` + `O_NOFOLLOW` (an existing file or a planted symlink is never written through)
-/// and mode 0640 (the host's service user reads it through the group), then fsynced and renamed.
+/// and mode 0640, then fsynced and renamed. The file gets the config dir's group (`mailsentinel`
+/// on the demo PC, whose member the operator is), so the host's service user can read it; if
+/// that chgrp fails the write fails, rather than leave a file the host cannot read.
 pub fn write_json_atomic(path: &Path, value: &Value) -> std::io::Result<()> {
     use rand::Rng;
     use std::os::unix::fs::OpenOptionsExt;
@@ -27,6 +29,9 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> std::io::Result<()> {
             .mode(0o640)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
+        use std::os::unix::fs::MetadataExt;
+        let gid = std::fs::metadata(dir)?.gid();
+        std::os::unix::fs::fchown(&f, None, Some(gid))?;
         let mut bytes = serde_json::to_vec_pretty(value)?;
         bytes.push(b'\n');
         f.write_all(&bytes)?;
@@ -142,6 +147,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777 & !0o022, 0o640 & !0o022);
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().gid(), std::fs::metadata(p.parent().unwrap()).unwrap().gid());
 
         assert_eq!(settings_value_with(&conn, (10, 0)).unwrap(), json!({"model": "aya-expanse:8b", "distress_threshold": 6, "patrol_interval_min": 10, "patrol_jitter_min": 0}));
 

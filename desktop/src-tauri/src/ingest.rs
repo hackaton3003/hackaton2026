@@ -162,12 +162,21 @@ const MAX_ATTEMPTS: u32 = 5;
 /// never drops a run for good.
 const MIN_RETRY_SPAN: Duration = Duration::from_secs(10 * 60);
 
-/// Failed attempts of one run: how many, and when the first one was.
-pub type Attempts = HashMap<String, (u32, std::time::Instant)>;
+/// A failed run is tried again at most this often (a big run.sqlite is not re-read every scan).
+const RETRY_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Failed attempts of one run: how many, when the first was, when the last was.
+pub type Attempts = HashMap<String, (u32, std::time::Instant, std::time::Instant)>;
+
+/// Whether a run that failed before may be tried again now.
+fn may_retry(attempts: &Attempts, run_id: &str, now: std::time::Instant) -> bool {
+    attempts.get(run_id).is_none_or(|e| now.duration_since(e.2) >= RETRY_BACKOFF)
+}
 
 fn give_up(attempts: &mut Attempts, run_id: &str, now: std::time::Instant) -> bool {
-    let e = attempts.entry(run_id.to_string()).or_insert((0, now));
+    let e = attempts.entry(run_id.to_string()).or_insert((0, now, now));
     e.0 += 1;
+    e.2 = now;
     e.0 >= MAX_ATTEMPTS && now.duration_since(e.1) >= MIN_RETRY_SPAN
 }
 
@@ -338,6 +347,9 @@ fn validate(run_dir: &Path, d: &mut RunData) -> Result<Vec<String>, String> {
     });
     let mut ana_keys: HashSet<String> = HashSet::new();
     d.analyses.retain(|a| ok(&a.mail) && ana_keys.insert(a.mail.clone()));
+    for (_, kw) in d.keyword_hits.iter_mut() {
+        *kw = strip_invisible(kw);
+    }
     d.keyword_hits.retain(|(m, kw)| ok(m) && !kw.is_empty() && kw.chars().count() <= 100);
     d.area_hits.retain(|(m, area, _)| ok(m) && AREA_ID.is_match(area));
     d.triggers.retain(|t| {
@@ -356,6 +368,7 @@ fn validate(run_dir: &Path, d: &mut RunData) -> Result<Vec<String>, String> {
         } else {
             t.score = t.score.map(|v| v.clamp(0, 10));
             t.reason_he = t.reason_he.as_deref().map(strip_invisible);
+            t.keyword = t.keyword.as_deref().map(strip_invisible);
         }
     }
     for a in d.analyses.iter_mut() {
@@ -903,6 +916,9 @@ fn scan(app: &AppHandle, ctx: &Ctx, attempts: &mut Attempts) {
     };
     for dir in dirs {
         let Some(run_id) = is_ready(&dir) else { continue };
+        if !may_retry(attempts, &run_id, std::time::Instant::now()) {
+            continue;
+        }
         let loaded = load_run(&dir, &run_id);
         let res = {
             let Ok(mut conn) = ctx.db.lock() else { return };
