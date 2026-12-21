@@ -226,8 +226,8 @@ const LAST_ID_KEY: &str = "area_last_id";
 /// Highest area number ever handed out: the stored mark, and any id in `area` or `incident`
 /// (both only hold ids the app created). Area hits are not counted: they come from the VM,
 /// and a hostile run could otherwise push the next id to the limit and lock area creation.
-/// A hit on an id above the mark can't belong to any area, and the views ignore hits on
-/// areas that don't exist.
+/// The views ignore hits on areas that don't exist, and a new area's planted hits are
+/// deleted when it is created.
 fn max_used_id(c: &Connection) -> rusqlite::Result<u64> {
     let mut max = crate::db::get_setting(c, LAST_ID_KEY)?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     for sql in ["SELECT id FROM area", "SELECT DISTINCT area_id FROM incident"] {
@@ -286,6 +286,9 @@ pub fn save_areas_db(conn: &Connection, list: &[Area]) -> Result<Saved, String> 
             next = next.checked_add(1).filter(|n| *n < 10u64.pow(MAX_ID_DIGITS as u32)).ok_or_else(|| err::TOO_MANY_AREAS.to_string())?;
             a.id = format!("a{next}");
             tx.execute("INSERT INTO area(id, name) VALUES (?1, ?2)", params![a.id, a.name]).map_err(db)?;
+            // Hits on this id can't come from a VM match (no areas.json ever listed it): a
+            // hostile run may have planted them ahead of time. A new area starts with none.
+            tx.execute("DELETE FROM area_hit WHERE area_id = ?1", [&a.id]).map_err(db)?;
         } else {
             tx.execute("UPDATE area SET name = ?2 WHERE id = ?1", params![a.id, a.name]).map_err(db)?;
             tx.execute("DELETE FROM area_alias WHERE area_id = ?1", [&a.id]).map_err(db)?;
@@ -321,13 +324,17 @@ fn file_err<E: std::fmt::Display>(name: &'static str) -> impl Fn(E) -> String {
 /// the error says which file; the next save writes both again.
 pub fn save_areas(conn: &Connection, list: &[Area], config_dir: &Path) -> Result<Vec<Area>, String> {
     let saved = save_areas_db(conn, list)?;
-    // Both files on every save, so a failed write is repaired by the next save. People first:
-    // a profile must never point at an area that areas.json no longer lists (a removed id
-    // still listed for a moment is harmless).
+    write_config_files(conn, config_dir)?;
+    Ok(saved.areas)
+}
+
+/// Both files on every save, so a failed write is repaired by the next save. People first:
+/// a profile must never point at an area that areas.json no longer lists (a removed id still
+/// listed for a moment is harmless).
+pub fn write_config_files(conn: &Connection, config_dir: &Path) -> Result<(), String> {
     let v = configfiles::people_context_value(conn).map_err(file_err("people-context.json"))?;
     configfiles::write_json_atomic(&config_dir.join("people-context.json"), &v).map_err(file_err("people-context.json"))?;
-    write_areas_json(conn, config_dir)?;
-    Ok(saved.areas)
+    write_areas_json(conn, config_dir)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -341,12 +348,14 @@ pub async fn list_areas(state: State<'_, AppState>) -> Result<Vec<Area>, String>
 #[tauri::command(rename_all = "snake_case")]
 pub async fn set_areas(state: State<'_, AppState>, list: Vec<Area>) -> Result<Vec<Area>, String> {
     let conn = state.conn()?;
-    let areas = save_areas(&conn, &list, &paths::config_dir())?;
-    // Area notes and names in the vault follow the change (VAULT-4: logged, never an error here).
+    let saved = save_areas_db(&conn, &list)?;
+    // The DB is committed: the vault follows it even if a config file write fails
+    // (VAULT-4: its own errors are logged, never returned).
+    let files = write_config_files(&conn, &paths::config_dir());
     if let Err(err) = crate::vault::rebuild(&conn) {
         log::warn!("vault after area change: {err}");
     }
-    Ok(areas)
+    files.map(|()| saved.areas)
 }
 
 /// AREA-3: one area's level, over the last `area_window_h` hours.
@@ -408,7 +417,17 @@ fn members(c: &Connection) -> rusqlite::Result<Vec<Member>> {
         let at = crate::sty::mail_instant(&sent_raw, r.get(6)?);
         let profile_area: Option<String> = r.get(8)?;
         Ok((
-            Member { gmail_id: r.get(0)?, person_email: r.get(1)?, person_name: r.get(2)?, subject: r.get(3)?, summary_he: r.get(4)?, sent_raw, at, threat: r.get(7)?, areas: Vec::new() },
+            Member {
+                gmail_id: r.get(0)?,
+                person_email: r.get(1)?,
+                person_name: r.get(2)?,
+                subject: r.get(3)?,
+                summary_he: r.get(4)?,
+                sent_raw,
+                at,
+                threat: r.get::<_, Option<i64>>(7)?.map(|v| v.clamp(0, 10)), // run data: untrusted
+                areas: Vec::new(),
+            },
             profile_area,
         ))
     })?;
@@ -445,7 +464,7 @@ pub fn query_levels(c: &Connection, now: chrono::DateTime<chrono::Local>) -> rus
             let (mut level, mut count) = (0i64, 0i64);
             for m in mails.iter().filter(|m| m.at.is_some_and(|d| d >= since) && m.areas.iter().any(|(id, _)| *id == a.id)) {
                 count += 1;
-                level = level.max(m.threat.unwrap_or(0).clamp(0, 10));
+                level = level.max(m.threat.unwrap_or(0));
                 people.insert(m.person_email.as_str());
             }
             AreaLevel { id: a.id, name: a.name, level, mail_count: count, people_count: people.len() as i64, window_h: wh }

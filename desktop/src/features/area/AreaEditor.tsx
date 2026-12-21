@@ -32,7 +32,7 @@ type Msg = { ok: boolean; text: string } | null;
 
 function StatusLine({ msg, busy }: { msg: Msg; busy?: boolean }) {
   return (
-    <p role="status" className={cn("min-h-5 text-sm", msg && !msg.ok ? "text-threat" : "text-ok")}>
+    <p role={msg && !msg.ok ? "alert" : "status"} className={cn("min-h-5 text-sm", msg && !msg.ok ? "text-threat" : "text-ok")}>
       {busy ? (
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
           <Loader2 className="size-4 animate-spin" aria-hidden />
@@ -85,10 +85,13 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
     if (r === null) done();
     else setErr(r);
   }
+  /** Back to view mode; focus returns to the control that opened the mode it leaves. */
   function close() {
+    const back = { rename: "ren", alias: "add", confirm: "trash", view: null }[mode];
     setMode("view");
     setErr(null);
     setAlias("");
+    if (back) focusLater(`${uid}-${back}`);
   }
   function startRename() {
     setName(area.name); // the current name, also after an earlier rename
@@ -159,10 +162,7 @@ function AreaRow({ area, others, busy, onSave, afterRemove }: {
             size="sm"
             variant="ghost"
             autoFocus
-            onClick={() => {
-              close();
-              document.getElementById(`${uid}-trash`)?.focus();
-            }}
+            onClick={close}
           >
             {he.common.cancel}
           </Button>

@@ -314,6 +314,27 @@ mod levels {
     }
 
     #[test]
+    fn hits_planted_before_an_area_exists_do_not_count() {
+        let c = setup();
+        mail(&c, "planted", "v@x", &ago(1), "{}", 0);
+        threat(&c, "planted", 10);
+        c.execute("INSERT INTO area_hit VALUES ('planted','a4','x'), ('planted','a5','x')", []).unwrap();
+        let mut list = query_areas(&c).unwrap();
+        list.push(a("", "מערב", &[]));
+        let got = save_areas_db(&c, &list).unwrap().areas;
+        assert_eq!(got[3].id, "a4");
+        assert!(query_area_mails(&c, "a4", Local::now()).unwrap().is_empty());
+        assert_eq!(query_levels(&c, Local::now()).unwrap().iter().find(|l| l.id == "a4").unwrap().level, 0);
+    }
+
+    #[test]
+    fn threat_is_clamped() {
+        let c = setup();
+        threat(&c, "m2", 99);
+        assert_eq!(query_area_mails(&c, "a2", Local::now()).unwrap().iter().find(|m| m.gmail_id == "m2").unwrap().threat, Some(10));
+    }
+
+    #[test]
     fn unknown_area_has_no_mails() {
         let c = setup();
         assert!(query_area_mails(&c, "a99", Local::now()).unwrap().is_empty());

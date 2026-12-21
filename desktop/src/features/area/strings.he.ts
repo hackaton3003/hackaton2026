@@ -25,7 +25,11 @@ export const areaHe = {
   view: {
     title: "אזורים",
     hint: (h: number) => `רמת האזור היא האיום הגבוה ביותר במיילים שלו ב-${h} השעות האחרונות.`,
-    empty: "עדיין אין אזורים. מוסיפים אזורים במסך כללים והגדרות.",
+    empty: "עדיין אין אזורים",
+    emptyHint: "מוסיפים אזורים וכינויים במסך כללים והגדרות.",
+    toRules: "למסך כללים והגדרות",
+    noRecent: (h: number) => `אין מיילים ב-${h} השעות האחרונות`,
+    capped: (n: number) => `מוצגים ${n} המיילים האחרונים`,
     level: (n: number) => `רמה ${n}/10`,
     band: { low: "נמוכה", mid: "בינונית", high: "גבוהה" },
     mails: (n: number) => (n === 1 ? "מייל אחד" : `${n} מיילים`),
@@ -39,6 +43,5 @@ export const areaHe = {
     outsideWindow: "מחוץ לחלון",
     threat: (n: number) => `איום ${n}/10`,
     back: "חזרה לרשימה",
-    unnamed: "ללא שם",
   },
 } as const;
