@@ -118,7 +118,8 @@ def test_context_with_only_area_keeps_only_that_key():
 
 
 def test_context_notes_truncated_to_500():
-    text = user_text(build_messages(make_mail(), OperatorContext(notes_he="א" * 900)))
+    # The model rejects > 500 (PR #5 fix 7); model_construct skips validation to test the prompt's own cap.
+    text = user_text(build_messages(make_mail(), OperatorContext.model_construct(notes_he="א" * 900)))
     s = text.index(">>>") + 3
     assert len(json.loads(text[s : text.index("<<<END_OPERATOR_CONTEXT")])["notes_he"]) == 500
 
@@ -162,7 +163,7 @@ def test_metadata_bounded_with_many_attachments():
 
 def test_whole_user_message_bounded():
     atts = [att(i, "😀" * 200, "PDF", text="😀" * 100_000, status="read") for i in range(50)]
-    ctx = OperatorContext(current_area_name="😀" * 900, notes_he="😀" * 900)
+    ctx = OperatorContext.model_construct(current_area_name="😀" * 900, notes_he="😀" * 900)  # skips the caps
     text = user_text(build_messages(make_mail(body="😀" * 100_000, subject="😀" * 5000, attachments=atts), ctx))
     assert len(text.encode()) < prompt.MAX_CONTENT_BYTES + 8000
 

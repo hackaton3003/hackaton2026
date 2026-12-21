@@ -15,6 +15,7 @@ from rules.match import CONFIG_DIR, load_areas
 DEFAULT_MODEL = "aya-expanse:8b"
 DEFAULT_DISTRESS_THRESHOLD = 6
 NOTES_MAX = 500  # PROF-2
+AREA_NAME_MAX = 100  # not in the PRD; area names are short labels (D100)
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ def load_operator_context(person_email: str, config_dir: Path = CONFIG_DIR):
         area_name = next((a.get("name") for a in load_areas(config_dir) if a["id"] == area_id), None)
     notes = entry.get("notes_he")
     notes = notes[:NOTES_MAX] if isinstance(notes, str) and notes.strip() else None
-    area_name = area_name if isinstance(area_name, str) and area_name.strip() else None
+    area_name = area_name[:AREA_NAME_MAX] if isinstance(area_name, str) and area_name.strip() else None
 
     if area_name is None and notes is None:
         return None

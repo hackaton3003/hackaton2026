@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 import httpx
 from pydantic import BaseModel, Field
 
-from analyze.config import load_settings
+from analyze.config import AREA_NAME_MAX, NOTES_MAX, load_settings
 from analyze.prompt import build_messages
 from rules.match import CONFIG_DIR
 
@@ -51,8 +51,10 @@ class Analysis(BaseModel):  # also the Ollama `format` JSON schema
 
 
 class OperatorContext(BaseModel):
-    current_area_name: str | None = None
-    notes_he: str | None = None  # ≤ 500 chars (PROF-2)
+    """Trusted operator context (PROF-3). load_operator_context() truncates to these caps before building it."""
+
+    current_area_name: str | None = Field(default=None, max_length=AREA_NAME_MAX)
+    notes_he: str | None = Field(default=None, max_length=NOTES_MAX)  # PROF-2
 
 
 class AnalysisFailed(Exception):
@@ -111,7 +113,12 @@ def _score(v: object) -> int | None:
 
 
 def parse_reply(raw: str) -> Analysis | None:
-    """Validated, clamped Analysis from the model's raw reply, or None if it's invalid."""
+    """Validated, clamped Analysis from the model's raw reply, or None if it's invalid.
+
+    Scores are clamped and strings cut to their max_length BEFORE the pydantic model is built, so an oversize
+    reason or an out-of-range score never fails the mail (D100). Only a missing/wrong-typed field, an empty
+    summary or Hebrew drift makes the reply invalid.
+    """
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, TypeError):

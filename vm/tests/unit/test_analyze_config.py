@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from analyze.config import DEFAULT_MODEL, load_operator_context, load_settings
+from analyze.config import AREA_NAME_MAX, DEFAULT_MODEL, NOTES_MAX, load_operator_context, load_settings
 
 
 def write(d, name, obj):
@@ -76,3 +76,22 @@ def test_context_empty_entry_is_none(tmp_path):
 def test_context_notes_capped_at_500(tmp_path):
     write(tmp_path, "people-context.json", {"people": {"w@x": {"notes_he": "א" * 700}}})
     assert len(load_operator_context("w@x", tmp_path).notes_he) == 500
+
+
+def test_context_area_name_capped(tmp_path):
+    write(tmp_path, "areas.json", {"areas": [{"id": "a1", "name": "צ" * 300, "aliases": []}]})
+    write(tmp_path, "people-context.json", {"people": {"w@x": {"current_area_id": "a1"}}})
+    assert len(load_operator_context("w@x", tmp_path).current_area_name) == AREA_NAME_MAX
+
+
+def test_operator_context_model_rejects_oversize_values():
+    # PR #5 review fix 7: the model itself caps both fields; load_operator_context truncates before building it.
+    from pydantic import ValidationError
+
+    from analyze.llm import OperatorContext
+
+    OperatorContext(current_area_name="א" * AREA_NAME_MAX, notes_he="ב" * NOTES_MAX)
+    with pytest.raises(ValidationError):
+        OperatorContext(notes_he="ב" * (NOTES_MAX + 1))
+    with pytest.raises(ValidationError):
+        OperatorContext(current_area_name="א" * (AREA_NAME_MAX + 1))

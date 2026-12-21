@@ -112,6 +112,18 @@ def test_truncates_long_strings_and_drops_unknown_fields():
     assert not hasattr(a, "extra")
 
 
+def test_oversize_reply_through_analyze_is_clamped_not_failed(tmp_path):
+    # PR #5 review fix 7: clamp and truncate before pydantic validation, so an oversize reason never fails the mail.
+    big = {**GOOD, "summary_he": "א" * 5000, "urgency_reason_he": "ב" * 2000, "threat_reason_he": "ג" * 301,
+           "distress_reason_he": "ד" * 300, "urgency": 99, "threat": -7, "distress": "12"}
+    fake = FakeOllama(big)
+    a = run(fake, tmp_path)
+    assert len(fake.requests) == 1  # accepted on the first attempt, no retry
+    assert (len(a.summary_he), len(a.urgency_reason_he), len(a.threat_reason_he), len(a.distress_reason_he)) == (
+        800, 300, 300, 300)
+    assert (a.urgency, a.threat, a.distress) == (10, 0, 10)
+
+
 def test_numeric_strings_accepted():
     assert parse_reply(json.dumps({**GOOD, "urgency": "7"})).urgency == 7
 
