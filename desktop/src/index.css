@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+/* Fonts are bundled locally (no remote loading, PRD §7 / tauri-desktop skill). */
+@font-face { font-family: "Noto Sans Hebrew"; src: url("./assets/fonts/NotoSansHebrew-Regular.ttf") format("truetype"); font-weight: 400; font-display: block; }
+@font-face { font-family: "Noto Sans Hebrew"; src: url("./assets/fonts/NotoSansHebrew-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: block; }
+@font-face { font-family: "Noto Sans Hebrew"; src: url("./assets/fonts/NotoSansHebrew-Bold.ttf") format("truetype"); font-weight: 700; font-display: block; }
+@font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-Regular.ttf") format("truetype"); font-weight: 400; font-display: block; }
+@font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: block; }
+@font-face { font-family: "Noto Sans Arabic"; src: url("./assets/fonts/NotoSansArabic-Bold.ttf") format("truetype"); font-weight: 700; font-display: block; }
+
+/* Design tokens (ui-ux-pro-max: dark ops dashboard, semantic severity colours). */
+@theme {
+  --font-sans: "Noto Sans Hebrew", "Noto Sans Arabic", "Noto Sans", sans-serif;
+
+  --color-background: #0f172a;
+  --color-foreground: #f8fafc;
+  --color-card: #1b2336;
+  --color-card-foreground: #f8fafc;
+  --color-muted: #272f42;
+  --color-muted-foreground: #a3b1c6;
+  --color-border: #334155;
+  --color-input: #475569;
+  --color-ring: #93c5fd;
+  --color-primary: #3b82f6;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #334155;
+  --color-secondary-foreground: #f8fafc;
+  --color-accent: #22c55e;
+  --color-accent-foreground: #0f172a;
+  --color-destructive: #dc2626;
+  --color-destructive-foreground: #ffffff;
+
+  /* Trigger / severity colours */
+  --color-threat: #f87171;
+  --color-urgency: #fbbf24;
+  --color-keyword: #60a5fa;
+  --color-distress: #c084fc;
+  --color-style: #f472b6;
+  --color-ok: #4ade80;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-background);
+  color: var(--color-foreground);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+/* Mail text: keep line breaks, wrap long tokens, plain text only. */
+.mail-text { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }

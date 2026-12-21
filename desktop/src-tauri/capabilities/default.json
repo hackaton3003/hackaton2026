@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capabilities: core (events, window) plus the read-only notification permission check the plugin shim makes. No fs, shell, http or opener access from the webview. Notifications and the ntfy push are sent from Rust.",
+  "windows": ["main"],
+  "permissions": ["core:default", "notification:allow-is-permission-granted"]
+}
