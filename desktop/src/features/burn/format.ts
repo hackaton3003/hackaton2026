@@ -17,5 +17,6 @@ export function badLabelChar(label: string): string | null {
 /** An error for display: Hebrew for a known reason code, else the raw text isolated (FSI…PDI). */
 export function errorText(err: string | null | undefined): string {
   if (!err) return "";
-  return burnReasonText(err) ?? `\u2068${err}\u2069`;
+  // Bidi controls are removed first, so an embedded PDI can't close the isolate early.
+  return burnReasonText(err) ?? `\u2068${err.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")}\u2069`;
 }

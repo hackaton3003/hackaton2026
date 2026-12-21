@@ -91,5 +91,6 @@ export const burnHe = {
 export function burnReasonText(err: string | null | undefined): string | null {
   if (!err) return null;
   if (err === "not implemented") return burnHe.notImplemented;
-  return burnHe.reasons[err.split(/[:\s]/, 1)[0]] ?? null;
+  const code = err.split(/[:\s]/, 1)[0];
+  return Object.hasOwn(burnHe.reasons, code) ? burnHe.reasons[code] : null;
 }

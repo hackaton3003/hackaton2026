@@ -38,6 +38,10 @@ const IDLE: Omit<BurnState, "finished"> = {
 let state: BurnState = { ...IDLE, finished: 0 };
 const subscribers = new Set<() => void>();
 let listening = false;
+// Each start() call gets a generation: answers to an older call are dropped. burn://progress and
+// burn://done carry no plan_id yet (a CONTRACT §7 question), so events are only taken while the
+// current call is in flight, and start_burn's refusal always wins over events that arrived meanwhile.
+let generation = 0;
 
 function set(next: Partial<BurnState>) {
   state = { ...state, ...next };
@@ -69,12 +73,14 @@ export const burnStore = {
   },
   async start(email: string, week_start: string, label: string, confirm_reburn: boolean) {
     if (active()) return;
+    const gen = ++generation;
+    const current = () => gen === generation && state.email === email && state.week_start === week_start;
     set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn });
     try {
       const s = await burnApi.startBurn(email, week_start, label, confirm_reburn);
-      if (state.email === email) set({ started: s, status: state.status === "starting" ? "running" : state.status });
+      if (current()) set({ started: s, status: state.status === "starting" ? "running" : state.status });
     } catch (e) {
-      if (state.email !== email || state.status !== "starting") return;
+      if (!current()) return;
       const err = errText(e);
       const n = reburnCount(err);
       if (n !== null && !confirm_reburn) set({ status: "confirm", reburn_n: n });
@@ -83,7 +89,10 @@ export const burnStore = {
   },
   /** Back to idle: the operator closed the result, or said no to the re-burn question. */
   dismiss() {
-    if (!active()) set({ ...IDLE });
+    if (!active()) {
+      generation++;
+      set({ ...IDLE });
+    }
   },
 };
 

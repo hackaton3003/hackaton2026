@@ -224,7 +224,8 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
       className="flex flex-col gap-3"
       onSubmit={(e) => {
         e.preventDefault();
-        if (valid) void burnStore.start(email, week.week_start, label, false);
+        // PER-3, BRN-3: the disabled button is not the only guard (start_burn checks again in Rust).
+        if (valid && named && !busyElsewhere && !week.plan_error) void burnStore.start(email, week.week_start, label, false);
       }}
     >
       <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
