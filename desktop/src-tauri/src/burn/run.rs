@@ -224,20 +224,16 @@ fn write_plan(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Is a `burn.sh` still running on this plan? An app that crashed leaves its burn.sh running (it has its
-/// own process group), and that burn.sh is still writing a disc from this plan and work dir. burn.sh is
-/// started as `bash burn.sh <plan>`: a process whose argument just before the plan is a `burn.sh` is it
-/// (a `tail -f` or an editor on the plan file is not).
+/// own process group), and that burn.sh is still writing a disc from this plan and work dir. burn.sh holds
+/// an flock on `<plan_id>.lock` next to the plan for as long as it (or a tool it started) runs, so the
+/// answer is whether that lock is taken: nothing to guess from `/proc`, nothing another process, user or
+/// path spelling can fake. No lock file, or one nobody holds, is "not in use".
 pub fn plan_in_use(plan: &Path) -> bool {
-    let want = plan.as_os_str().as_encoded_bytes();
-    let Ok(procs) = std::fs::read_dir("/proc") else { return false };
-    procs.flatten().any(|p| {
-        p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
-            && std::fs::read(p.path().join("cmdline"))
-                .is_ok_and(|c| {
-                    let args: Vec<&[u8]> = c.split(|b| *b == 0).collect();
-                    args.windows(2).any(|w| w[1] == want && w[0].ends_with(b"burn.sh"))
-                })
-    })
+    use std::os::fd::AsRawFd;
+    let Ok(f) = std::fs::File::open(plan.with_extension("lock")) else { return false };
+    // SAFETY: flock on a descriptor this function owns; a shared try-lock fails only while someone holds it exclusively.
+    let got = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    got == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
 /// A plan of this folder that some burn.sh is still running.
@@ -255,7 +251,7 @@ pub fn running_plan(dir: &Path) -> Option<PathBuf> {
 /// the pair named by `keep` and any pair a burn.sh is still running on. Only names of the plan-id
 /// form, never anything else in the folder.
 pub fn clean_stale(dir: &Path, keep: Option<&Path>) {
-    let re = Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}\.(json|d)$").expect("static pattern");
+    let re = Regex::new(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,6}\.(json|d|lock)$").expect("static pattern");
     let keep_stem = keep.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned());
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -684,6 +680,21 @@ mod tests {
         }
     }
 
+    /// A stand-in burn.sh that holds the plan's flock, as the real one does, for 30 s (exec: no child keeps the lock after a kill).
+    fn locking_script(dir: &Path, plan: &Path) -> PathBuf {
+        let lock = plan.with_extension("lock");
+        script(dir, &format!("exec 9>>'{}'; flock 9; exec sleep 30", lock.display()))
+    }
+
+    /// The stand-in takes its lock a moment after it starts: wait for it before asserting.
+    fn wait_for_lock(plan: &Path) {
+        let t = Instant::now();
+        while !plan_in_use(plan) {
+            assert!(t.elapsed() < Duration::from_secs(10), "the stand-in burn.sh never took its lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn script(dir: &Path, body: &str) -> PathBuf {
         let p = dir.join("burn.sh");
         std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
@@ -1026,14 +1037,48 @@ mod tests {
     }
 
     #[test]
-    fn only_a_burn_sh_counts_as_using_a_plan() {
+    fn only_a_held_lock_counts_as_using_a_plan() {
+        use std::os::fd::AsRawFd;
         let tmp = tempfile::tempdir().unwrap();
         let plan = tmp.path().join("20261221T101500Z-1.json");
         std::fs::write(&plan, "{}").unwrap();
+        assert!(!plan_in_use(&plan), "no lock file");
         let mut tail = Command::new("/usr/bin/tail").args(["-f"]).arg(&plan).spawn().unwrap();
         assert!(!plan_in_use(&plan), "tail -f on the plan is not a burn");
         tail.kill().unwrap();
         tail.wait().unwrap();
+        // a command line that looks like a burn.sh on the plan proves nothing without the lock
+        let mut fake = Command::new("/bin/bash").args(["-c", "sleep 30", "burn.sh"]).arg(&plan).spawn().unwrap();
+        assert!(!plan_in_use(&plan), "a look-alike command line without the lock");
+        fake.kill().unwrap();
+        fake.wait().unwrap();
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(plan.with_extension("lock")).unwrap();
+        assert!(!plan_in_use(&plan), "a lock file nobody holds");
+        assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert!(plan_in_use(&plan), "held");
+        drop(f);
+        assert!(!plan_in_use(&plan), "released with the descriptor (a killed burn.sh releases it the same way)");
+    }
+
+    #[test]
+    fn stale_lock_files_go_with_their_plan_but_a_held_one_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = burn_dir(tmp.path()).unwrap();
+        for stem in ["20261221T090000Z-1", "20261221T101500Z-2"] {
+            std::fs::write(dir.join(format!("{stem}.json")), "{}").unwrap();
+            std::fs::write(dir.join(format!("{stem}.lock")), "").unwrap();
+        }
+        std::fs::write(dir.join("burn.lock"), "").unwrap(); // the global lock: not a plan's file
+        let held = dir.join("20261221T101500Z-2.json");
+        let s = locking_script(tmp.path(), &held);
+        let mut child = spawn(&s, &held, tmp.path()).unwrap();
+        wait_for_lock(&held);
+        clean_stale(&dir, None);
+        assert!(!dir.join("20261221T090000Z-1.lock").exists() && !dir.join("20261221T090000Z-1.json").exists());
+        assert!(dir.join("20261221T101500Z-2.lock").exists() && held.exists(), "still burning");
+        assert!(dir.join("burn.lock").exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
@@ -1251,8 +1296,9 @@ mod tests {
         std::fs::create_dir(dir.join("20261221T101500Z-1.d")).unwrap();
         let old = dir.join("20261221T090000Z-1.json"); // an earlier one nobody runs
         std::fs::write(&old, "{}").unwrap();
-        let s = script(tmp.path(), "sleep 30");
+        let s = locking_script(tmp.path(), &plan);
         let mut child = spawn(&s, &plan, tmp.path()).unwrap(); // bash <script> <plan>, as burn.sh is
+        wait_for_lock(&plan);
         assert!(plan_in_use(&plan) && !plan_in_use(&old));
         assert_eq!(running_plan(&dir), Some(plan.clone()));
         clean_stale(&dir, None);
@@ -1274,8 +1320,9 @@ mod tests {
         let dir = burn_dir(&r.env.data).unwrap();
         let plan = dir.join("20261221T101500Z-1.json");
         std::fs::write(&plan, "{}").unwrap();
-        let s = script(r.tmp.path(), "sleep 30");
+        let s = locking_script(r.tmp.path(), &plan);
         let mut child = spawn(&s, &plan, r.tmp.path()).unwrap();
+        wait_for_lock(&plan);
         let e = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "NOA_W51", false).unwrap_err();
         assert!(e.starts_with("busy"), "{e}");
         child.kill().unwrap();

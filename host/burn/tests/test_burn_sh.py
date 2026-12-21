@@ -6,6 +6,7 @@ stage.py, next to a stand-in verify.py that runs the real verify.py with the dri
 stand-ins on PATH. Proves the output protocol (PROGRESS / RESULT lines), the verify step and the
 bad-disc path (BRN-7/8) without a burner. The real tools are exercised on the demo PC (docs/GATES.md).
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ PLAN_ID = "20261221T101500Z-1"
 # alone, so the real xorriso and growisofs (installed on PC 3 and the demo PC, next to a real burner)
 # can never be reached, not even when the stand-ins can't run (a noexec TMPDIR): then it is missing_tool.
 TOOLS = ("stdbuf", "sleep", "bash", "python3", "id", "realpath", "dirname", "basename", "sha256sum", "cut", "rm", "mkdir", "stat",
-         "tr", "grep", "tee", "tail", "cp", "dd", "truncate", "cat")
+         "tr", "grep", "tee", "tail", "cp", "dd", "truncate", "cat", "flock")
 
 FAKE_XORRISO = textwrap.dedent("""\
     #!/usr/bin/env bash
@@ -266,6 +267,31 @@ class BurnShTest(unittest.TestCase):
         self.run_burn(FAKE_NO_MEDIUM="1")  # leaves the burned work dir, as reinsert_disc does
         work = self.plan_path.parent / f"{PLAN_ID}.d"
         self.assertTrue((work / "burned").is_file())
+
+    def hold(self, name):
+        """Another process' flock on a lock file of the burn dir (a different open file description)."""
+        f = open(self.plan_path.parent / name, "a")  # noqa: SIM115 (closed by the caller)
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+
+    def test_a_second_burn_sh_is_busy_and_touches_nothing(self):
+        for lock in ("burn.lock", f"{PLAN_ID}.lock"):  # any burn, or this plan's
+            f = self.hold(lock)
+            try:
+                r, lines = self.run_burn()
+            finally:
+                f.close()
+            self.assertEqual(lines, ["RESULT bad busy"], (lock, r.stderr))
+            self.assertEqual(self.burns(), 0, "nothing was burned")
+            self.assertFalse((self.plan_path.parent / f"{PLAN_ID}.d").exists(), "no work dir was made")
+            self.assertTrue(self.plan_path.is_file(), "the plan stays")
+
+    def test_the_locks_are_free_again_after_a_run(self):
+        for _ in range(2):  # a finished burn.sh (ok or not) leaves nothing locked
+            _r, lines = self.run_burn()
+            self.assertEqual(lines[-1].split()[:2], ["RESULT", "ok"])
+        for lock in ("burn.lock", f"{PLAN_ID}.lock"):
+            self.hold(lock).close()  # raises BlockingIOError when still held
 
     def test_kept_work_dir_holds_no_plaintext(self):
         self.run_burn(FAKE_NO_MEDIUM="1")

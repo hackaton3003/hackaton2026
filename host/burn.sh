@@ -12,7 +12,11 @@
 #   RESULT ok <iso_sha256>        the disc was burned and read back identical (BRN-8)
 #   RESULT bad <reason>           reason: root, plan_missing, workdir, plan_invalid, missing_tool,
 #                                 iso_failed, too_large, no_blank_disc, burn_failed, verify_failed,
-#                                 reinsert_disc, cancelled
+#                                 reinsert_disc, cancelled, busy
+#
+# One burn.sh at a time: it holds an flock on $DATA/app/burn/burn.lock (any plan) and on
+# <plan_id>.lock (this plan) until it exits. A second one answers "RESULT bad busy" and touches nothing.
+# The app asks the plan's lock whether a burn.sh still runs on it (burn/run.rs plan_in_use).
 #
 # reinsert_disc: the disc was burned, but the drive reported no medium for 90 s during the read-back
 # (growisofs ejects and reloads the tray, and a slim drive can't pull it back in). The disc is probably
@@ -77,11 +81,16 @@ private() {  # owned by us, not a symlink, no group or other write bit
   [[ -e $1 && ! -L $1 && -O $1 ]] && (( (8#$(stat -c %a -- "$1") & 8#022) == 0 ))
 }
 private "$BURN_DIR" && private "$PLAN" || { echo "plan or $BURN_DIR is not the operator's own" >&2; finish bad plan_invalid; }
-need=(python3 xorriso)
+need=(python3 xorriso flock)
 [[ ${BURN_ISO_ONLY:-0} == 1 ]] || need+=(growisofs)
 for tool in "${need[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; finish bad missing_tool; }
 done
+
+# Single instance, before anything is written. The locks go with the process (also when it is killed), and
+# the children (xorriso, growisofs) inherit them, so a lock outlives burn.sh only while a child still runs.
+exec 8>>"$BURN_DIR/burn.lock" && flock -n 8 || { echo "another burn.sh is running" >&2; finish bad busy; }
+exec 9>>"${PLAN%.json}.lock" && flock -n 9 || { echo "this plan is already being burned" >&2; finish bad busy; }
 
 WORK="${PLAN%.json}.d"
 ISO="$WORK/disc.iso"
