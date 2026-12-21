@@ -1,0 +1,103 @@
+# Mail Sentinel host: shared constants and the mailnet egress allowlist (PRD ENV-4/5, §9; kata-nerdctl skill).
+# Sourced by host/setup-host.sh and host/run-once.sh (both run as root). Not executable on its own.
+# shellcheck shell=bash
+
+DATA=${DATA:-/var/lib/mail-sentinel}
+SVC_USER=mailsentinel
+NET=mailnet
+SUBNET=10.89.0.0/24
+OLLAMA_IP=10.89.0.2
+OLLAMA_PORT=11434
+OLLAMA_IMAGE=docker.io/ollama/ollama
+OLLAMA_LABEL=mailsentinel.ollama=mailnet-v1   # marks an Ollama container created by setup-host.sh on mailnet
+VM_IMAGE=mailvm:latest
+# The only Google endpoints the VM needs: token refresh and the Gmail API (google-api-python-client uses its
+# bundled static discovery document, so www.googleapis.com is not needed).
+GOOGLE_HOSTS=(oauth2.googleapis.com gmail.googleapis.com)
+NFT_TABLE="inet mailsentinel"
+
+log() { printf '%s %s\n' "$(date -Is)" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+# IPv4 addresses of one host name, one per line (the host's own resolver).
+resolve4() { getent ahostsv4 "$1" | awk '{print $1}' | sort -u; }
+
+# The host's real upstream DNS servers (IPv4), not the 127.0.0.53 stub. One per line; may be empty.
+upstream_dns() {
+  local f
+  for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
+    [[ -r $f ]] || continue
+    awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2}' "$f"
+  done | sort -u
+}
+
+# The egress allowlist for everything on mailnet (by source subnet, so it doesn't depend on the bridge's name):
+#   - replies to allowed connections;
+#   - Ollama (pinned IP) on 11434;
+#   - DNS to the host's upstream resolvers only (set dns4);
+#   - HTTPS to the resolved Google endpoints only (set google4);
+#   - everything else from mailnet is dropped, including to the host itself, the LAN and the Ollama container's
+#     own egress. Nothing outside may open a connection into mailnet.
+# A drop in any base chain is final, so nerdctl/CNI's own accept rules can't undo it.
+nft_ruleset() {
+  cat <<EOF
+table $NFT_TABLE {}
+delete table $NFT_TABLE
+table $NFT_TABLE {
+  set google4 { type ipv4_addr; }
+  set dns4 { type ipv4_addr; }
+  set pull4 { type ipv4_addr; }
+
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    ip saddr $SUBNET ct state established,related accept
+    ip saddr $SUBNET ip daddr $OLLAMA_IP tcp dport $OLLAMA_PORT accept
+    ip saddr $SUBNET ip daddr @dns4 udp dport 53 accept
+    ip saddr $SUBNET ip daddr @dns4 tcp dport 53 accept
+    ip saddr $SUBNET ip daddr @google4 tcp dport 443 accept
+    ip saddr @pull4 tcp dport 443 accept
+    ip saddr $SUBNET counter drop
+    ip daddr $SUBNET ct state established,related accept
+    ip daddr $SUBNET counter drop
+  }
+
+  chain input {
+    type filter hook input priority filter - 10; policy accept;
+    ip saddr $SUBNET ct state established,related accept
+    ip saddr $SUBNET counter drop
+  }
+}
+EOF
+}
+
+# Load (or reload) the table. Idempotent; sets start empty, so call nft_refresh_sets afterwards.
+nft_apply_rules() { nft_ruleset | nft -f -; }
+
+nft_table_present() { nft list table $NFT_TABLE >/dev/null 2>&1; }
+
+# Refresh google4 and dns4 in one atomic transaction. Prints "--add-host=<name>:<ip>" lines on stdout so
+# run-once.sh can pin each Google name to an address that is in the set (DNS round-robin can't pick another).
+# Returns 1 without touching the sets if a Google name can't be resolved (offline: fixture mode still works).
+nft_refresh_sets() {
+  local h ip first tx="" pins=() n=0
+  tx+="flush set $NFT_TABLE google4"$'\n'
+  tx+="flush set $NFT_TABLE dns4"$'\n'
+  for h in "${GOOGLE_HOSTS[@]}"; do
+    first=""
+    while read -r ip; do
+      [[ -n $ip ]] || continue
+      tx+="add element $NFT_TABLE google4 { $ip }"$'\n'
+      [[ -n $first ]] || first=$ip
+    done < <(resolve4 "$h")
+    [[ -n $first ]] || { log "cannot resolve $h on the host"; return 1; }
+    pins+=("--add-host=$h:$first")
+  done
+  while read -r ip; do
+    [[ -n $ip ]] || continue
+    tx+="add element $NFT_TABLE dns4 { $ip }"$'\n'
+    n=$((n + 1))
+  done < <(upstream_dns)
+  [[ $n -gt 0 ]] || log "warning: no upstream DNS found; the VM relies on the pinned --add-host entries only"
+  printf '%s' "$tx" | nft -f - || { log "nft set refresh failed"; return 1; }
+  printf '%s\n' "${pins[@]}"
+}
