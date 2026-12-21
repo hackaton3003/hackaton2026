@@ -321,3 +321,50 @@ fn demo_mails_flags_and_dump() {
     let dump = serde_json::json!({ "get_style": styles, "get_person_style": persons, "list_important": important });
     std::fs::write(out.join("gate1.json"), serde_json::to_string_pretty(&dump).unwrap()).unwrap();
 }
+
+#[test]
+fn malformed_date_header_still_flags() {
+    // No usable date at all: the mail counts as the newest, so it is compared with the whole history.
+    let c = db();
+    let ids = seed(&c, "w@x", 5);
+    flag_new(&c, &ids).unwrap();
+    mail(&c, "bad", "w@x", "Mon, 32 Foo 2026 99:99", &odd(), 8);
+    flag_new(&c, &["bad".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag WHERE mail_gmail_id='bad'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM important_trigger WHERE mail_gmail_id='bad' AND type='style'"), 1);
+}
+
+#[test]
+fn malformed_date_header_falls_back_to_internal_date() {
+    let c = db();
+    let ids = seed(&c, "w@x", 5);
+    flag_new(&c, &ids).unwrap();
+    // internal_date = 2026-11-01: older than every seed, so there is no history before it
+    mail(&c, "bad", "w@x", "garbage", &odd(), 8);
+    c.execute("UPDATE mail SET internal_date = 1793520000000 WHERE gmail_id = 'bad'", []).unwrap();
+    flag_new(&c, &["bad".into()]).unwrap();
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM style_flag"), 0, "placed by internal_date, not as newest");
+    let order: Vec<String> = person_rows(&c, "w@x").unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(order.first().map(String::as_str), Some("bad"));
+}
+
+#[test]
+fn recent_flags_sorted_by_instant_not_text() {
+    let c = db();
+    // 12 flags on consecutive days, plus two whose text order disagrees with their instants.
+    for i in 0..12 {
+        let id = format!("f{i:02}");
+        mail(&c, &id, "w@x", &format!("2026-11-{:02}T09:00:00+02:00", 1 + i), &calm(i), 1);
+        c.execute("INSERT INTO style_flag VALUES (?1, 'w@x', '[]', 'now')", [&id]).unwrap();
+    }
+    mail(&c, "utc", "w@x", "2026-12-10T01:00:00+00:00", &calm(0), 1); // 01:00Z, the newest
+    mail(&c, "east", "w@x", "2026-12-10T02:00:00+05:00", &calm(0), 1); // 21:00Z the day before
+    mail(&c, "undated", "w@x", "garbage", &calm(0), 1); // no date: counts as newest of all
+    for id in ["utc", "east", "undated"] {
+        c.execute("INSERT INTO style_flag VALUES (?1, 'w@x', '[]', 'now')", [id]).unwrap();
+    }
+    let got: Vec<String> = person_style(&c, "w@x").unwrap().recent_flags.into_iter().map(|f| f.mail_id).collect();
+    assert_eq!(got.len(), 10);
+    assert_eq!(&got[..4], ["undated", "utc", "east", "f11"]);
+    assert_eq!(got[9], "f05", "3 special + f11..f05");
+}

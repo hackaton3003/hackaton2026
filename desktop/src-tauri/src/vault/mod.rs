@@ -206,7 +206,7 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
     let mut st = conn.prepare(
         "SELECT m.gmail_id, m.person_email, m.original_sent_at, a.threat, a.distress, a.distress_reason_he,
                 EXISTS(SELECT 1 FROM important_trigger t WHERE t.mail_gmail_id = m.gmail_id AND t.type = 'distress'),
-                f.signals_json
+                f.signals_json, m.internal_date
          FROM mail m LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id
          LEFT JOIN style_flag f ON f.mail_gmail_id = m.gmail_id",
     )?;
@@ -217,7 +217,7 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
             Ok(MailRow {
                 id: r.get(0)?,
                 person: r.get(1)?,
-                sent: DateTime::parse_from_rfc3339(&sent_raw).ok(),
+                sent: sty::mail_instant(&sent_raw, r.get(8)?),
                 sent_raw,
                 threat: r.get(3)?,
                 distress: r.get(4)?,
@@ -231,8 +231,8 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
     for m in &mut mails {
         m.areas = hits.remove(&m.id).unwrap_or_default();
     }
-    // Newest first, one total order: real instant (unparseable dates last), raw text, id.
-    mails.sort_by_cached_key(|m| (std::cmp::Reverse((m.sent.map(|d| d.timestamp_micros()), m.sent_raw.clone())), m.id.clone()));
+    // Newest first: the reverse of STY's order (sty::chrono_key), so undated mails come first.
+    mails.sort_by_cached_key(|m| std::cmp::Reverse(sty::chrono_key(m.sent, &m.sent_raw, &m.id)));
     Ok((people, areas, mails))
 }
 
@@ -471,21 +471,70 @@ fn ensure_obsidian(target: &Path) -> std::io::Result<()> {
     fs::rename(&tmp, dir.join("community-plugins.json")).inspect_err(|_| remove_any(&tmp))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: make the swap fail just before this entry is moved into place.
+    pub(crate) static FAIL_SWAP_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Clean up after a crash. A `.old-*` dir holds entries that were moved aside: any whose
+/// name is missing from the vault is put back first (the swap died between the two renames).
+fn recover_leftovers(target: &Path) {
+    let Ok(rd) = fs::read_dir(target) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with(OLD_PREFIX) && is_real_dir(&e.path()) {
+            for name in ENTRIES {
+                let (aside, dst) = (e.path().join(name), target.join(name));
+                if fs::symlink_metadata(&aside).is_ok() && fs::symlink_metadata(&dst).is_err() {
+                    let _ = fs::rename(&aside, &dst);
+                }
+            }
+        }
+        if n.starts_with(STAGING_PREFIX) || n.starts_with(OLD_PREFIX) {
+            remove_any(&e.path());
+        }
+    }
+}
+
+/// One entry of the swap: whether the previous entry was put aside in `old`, and whether the
+/// new one is in place, so a failure can be undone.
+struct Moved {
+    name: &'static str,
+    aside: bool,
+    installed: bool,
+}
+
+/// Undo a partial swap, newest first: remove what we installed, put the old entry back.
+/// Returns false if something could not be restored (then `old` must be kept).
+fn roll_back(moved: &[Moved], target: &Path, old: &Path) -> bool {
+    let mut ok = true;
+    for m in moved.iter().rev() {
+        let dst = target.join(m.name);
+        if m.aside {
+            // rename replaces a file atomically; a dir we installed has to go first.
+            if m.installed && is_real_dir(&dst) {
+                remove_any(&dst);
+            }
+            ok &= fs::rename(old.join(m.name), &dst).is_ok();
+        } else if m.installed {
+            remove_any(&dst);
+        }
+    }
+    ok
+}
+
 /// Write `files` (paths relative to the vault) into `target`, which must be an existing
 /// real directory: build in a staging dir inside it, then move each top-level entry in.
+/// All or nothing: if any entry can't be moved, the ones already swapped are put back, and the
+/// previous entries in `.old-*` are deleted only after the whole swap succeeded.
 fn write_and_swap(files: &BTreeMap<PathBuf, String>, target: &Path) -> std::io::Result<()> {
     if !is_real_dir(target) {
         return Err(std::io::Error::other(format!("vault dir {} is missing or not a directory", target.display())));
     }
-    // Leftovers from a crash.
-    if let Ok(rd) = fs::read_dir(target) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with(STAGING_PREFIX) || n.starts_with(OLD_PREFIX) {
-                remove_any(&e.path());
-            }
-        }
-    }
+    recover_leftovers(target);
+    // VAULT-3 before anything else: if plugins can't be pinned off, don't swap in new notes.
+    ensure_obsidian(target)?;
     let st = stamp();
     let staging = target.join(format!("{STAGING_PREFIX}{st}"));
     let old = target.join(format!("{OLD_PREFIX}{st}"));
@@ -504,34 +553,54 @@ fn write_and_swap(files: &BTreeMap<PathBuf, String>, target: &Path) -> std::io::
             fs::write(&path, content)?;
             set_mode(&path, FILE_MODE)?;
         }
-        Ok(())
+        mkdir(&old)
     })();
     if let Err(e) = built {
         remove_any(&staging);
+        remove_any(&old);
         return Err(e);
     }
+    let mut moved: Vec<Moved> = Vec::new();
     let swapped = (|| -> std::io::Result<()> {
-        mkdir(&old)?;
         for name in ENTRIES {
             let new = staging.join(name);
             let dst = target.join(name);
             if !new.exists() {
                 continue;
             }
-            if name.ends_with(".md") {
-                fs::rename(&new, &dst)?; // atomic replace of a file
-            } else {
-                if fs::symlink_metadata(&dst).is_ok() {
-                    fs::rename(&dst, old.join(name))?; // move the old dir (or a planted link) aside
-                }
-                fs::rename(&new, &dst)?;
+            let exists = fs::symlink_metadata(&dst).is_ok();
+            let is_file = name.ends_with(".md") && exists && !is_real_dir(&dst);
+            if is_file {
+                // Keep a second link to the old file, so the rename below stays an atomic replace.
+                fs::hard_link(&dst, old.join(name))?;
+            } else if exists {
+                fs::rename(&dst, old.join(name))?; // move the old dir (or a planted link) aside
             }
+            moved.push(Moved { name, aside: exists, installed: false });
+            #[cfg(test)]
+            if FAIL_SWAP_AT.with(|f| f.get()) == Some(name) {
+                return Err(std::io::Error::other("injected swap failure"));
+            }
+            fs::rename(&new, &dst)?;
+            moved.last_mut().expect("just pushed").installed = true;
         }
-        ensure_obsidian(target)
+        Ok(())
     })();
     remove_any(&staging);
-    remove_any(&old);
-    swapped
+    match swapped {
+        Ok(()) => {
+            remove_any(&old);
+            Ok(())
+        }
+        Err(e) => {
+            if roll_back(&moved, target, &old) {
+                remove_any(&old);
+            } else {
+                log::error!("vault swap failed and could not be fully undone; old entries kept in {}", old.display());
+            }
+            Err(e)
+        }
+    }
 }
 
 /// One rebuild at a time: render, write and swap happen under this lock, so a manual

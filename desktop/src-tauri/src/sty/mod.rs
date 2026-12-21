@@ -67,6 +67,21 @@ fn now() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
 
+/// When a mail was sent, for ordering: `original_sent_at` if it parses as RFC 3339, otherwise
+/// Gmail's `internal_date` (ms). `None` if neither works (a malformed Date header in fixture mode).
+pub(crate) fn mail_instant(sent_raw: &str, internal_ms: Option<i64>) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(sent_raw)
+        .ok()
+        .or_else(|| internal_ms.and_then(DateTime::from_timestamp_millis).map(|d| d.fixed_offset()))
+}
+
+/// One total order on mails, oldest first, shared by STY and the vault: by instant, and a mail
+/// with no usable date counts as newer than every dated one (so it is still compared against
+/// the person's whole history); then raw text, then id.
+pub(crate) fn chrono_key(at: Option<DateTime<FixedOffset>>, raw: &str, id: &str) -> (bool, i64, String, String) {
+    (at.is_none(), at.map_or(0, |d| d.timestamp_micros()), raw.to_string(), id.to_string())
+}
+
 struct Row {
     id: String,
     at: Option<DateTime<FixedOffset>>,
@@ -84,19 +99,19 @@ fn parse_features(json: &str) -> Option<Features> {
 fn person_rows(c: &Connection, email: &str) -> rusqlite::Result<Vec<Row>> {
     let mut st = c.prepare(
         "SELECT m.gmail_id, m.original_sent_at, m.style_features,
-                EXISTS(SELECT 1 FROM style_flag f WHERE f.mail_gmail_id = m.gmail_id)
+                EXISTS(SELECT 1 FROM style_flag f WHERE f.mail_gmail_id = m.gmail_id), m.internal_date
          FROM mail m WHERE m.person_email = ?1 AND m.analysis_state = 'analyzed' AND m.style_features IS NOT NULL",
     )?;
     let mut rows: Vec<Row> = st
         .query_map([email], |r| {
             let at_raw: String = r.get(1)?;
             let json: String = r.get(2)?;
-            Ok(Row { id: r.get(0)?, at: DateTime::parse_from_rfc3339(&at_raw).ok(), at_raw, features: parse_features(&json), flagged: r.get(3)? })
+            let at = mail_instant(&at_raw, r.get(4)?);
+            Ok(Row { id: r.get(0)?, at, at_raw, features: parse_features(&json), flagged: r.get(3)? })
         })?
         .collect::<Result<_, _>>()?;
     rows.retain(|r| r.features.is_some());
-    // One total order: real instant (unparseable dates first), then raw text, then id.
-    rows.sort_by_cached_key(|r| (r.at.map(|d| d.timestamp_micros()), r.at_raw.clone(), r.id.clone()));
+    rows.sort_by_cached_key(|r| chrono_key(r.at, &r.at_raw, &r.id));
     Ok(rows)
 }
 
@@ -264,15 +279,19 @@ pub fn person_style(c: &Connection, email: &str) -> rusqlite::Result<PersonStyle
         .collect();
     stats.sort_by_key(|(p, _)| *p);
     let mut st = c.prepare(
-        "SELECT f.mail_gmail_id, m.original_sent_at, f.signals_json FROM style_flag f JOIN mail m ON m.gmail_id = f.mail_gmail_id
-         WHERE f.person_email = ?1 ORDER BY m.original_sent_at DESC LIMIT 10",
+        "SELECT f.mail_gmail_id, m.original_sent_at, f.signals_json, m.internal_date FROM style_flag f
+         JOIN mail m ON m.gmail_id = f.mail_gmail_id WHERE f.person_email = ?1",
     )?;
-    let recent_flags = st
+    // Newest first by the real instant (not the RFC 3339 text, whose offsets don't sort), as person_rows.
+    let mut flags: Vec<((bool, i64, String, String), FlagSummary)> = st
         .query_map([email], |r| {
-            let json: String = r.get(2)?;
-            Ok(FlagSummary { mail_id: r.get(0)?, sent_at: r.get(1)?, signals: serde_json::from_str(&json).unwrap_or_default() })
+            let (id, sent_at, json): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let key = chrono_key(mail_instant(&sent_at, r.get(3)?), &sent_at, &id);
+            Ok((key, FlagSummary { mail_id: id, sent_at, signals: serde_json::from_str(&json).unwrap_or_default() }))
         })?
         .collect::<Result<_, _>>()?;
+    flags.sort_by(|a, b| b.0.cmp(&a.0));
+    let recent_flags: Vec<FlagSummary> = flags.into_iter().take(10).map(|(_, f)| f).collect();
     Ok(PersonStyle {
         email: email.to_string(),
         baseline_n: n,

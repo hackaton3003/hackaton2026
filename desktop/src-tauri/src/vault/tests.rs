@@ -322,6 +322,56 @@ fn planted_symlinks_are_replaced_not_followed() {
     std::os::unix::fs::symlink(&outside, v2.join(".obsidian")).unwrap();
     assert!(rebuild_into(&c, &v2).is_err());
     assert!(!outside.join("community-plugins.json").exists());
+    // VAULT-3 comes first: with plugins not pinned off, no notes are swapped in
+    for e in ENTRIES {
+        assert!(fs::symlink_metadata(v2.join(e)).is_err(), "{e} swapped in although .obsidian failed");
+    }
+}
+
+/// Fill the app's entries with markers, so a rollback can be checked byte for byte.
+fn mark(v: &Path) {
+    fs::write(v.join("Index.md"), "old index").unwrap();
+    for d in ["People", "Areas", "Flags"] {
+        fs::write(v.join(d).join("marker.md"), d).unwrap();
+    }
+}
+
+fn top_names(v: &Path) -> Vec<String> {
+    let mut top: Vec<String> = fs::read_dir(v).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    top.sort();
+    top
+}
+
+#[test]
+fn failed_swap_puts_every_entry_back() {
+    let c = setup();
+    for at in ENTRIES {
+        let (_d, v) = build(&c);
+        mark(&v);
+        let before = all_files(&v);
+        FAIL_SWAP_AT.with(|f| f.set(Some(at)));
+        let r = rebuild_into(&c, &v);
+        FAIL_SWAP_AT.with(|f| f.set(None));
+        assert!(r.is_err(), "failure at {at} must be reported");
+        assert_eq!(all_files(&v), before, "failure at {at}: previous vault not restored");
+        assert_eq!(top_names(&v), vec![".obsidian", "Areas", "Flags", "Index.md", "People"], "failure at {at}: leftovers");
+        rebuild_into(&c, &v).unwrap();
+        assert!(!v.join("People/marker.md").exists(), "next rebuild replaces again");
+    }
+}
+
+#[test]
+fn crashed_swap_is_recovered_not_deleted() {
+    let c = setup();
+    let (_d, v) = build(&c);
+    mark(&v);
+    // A crash between "move People aside" and "move the new People in".
+    let old = v.join(format!("{OLD_PREFIX}crash"));
+    fs::create_dir(&old).unwrap();
+    fs::rename(v.join("People"), old.join("People")).unwrap();
+    recover_leftovers(&v);
+    assert_eq!(fs::read_to_string(v.join("People/marker.md")).unwrap(), "People");
+    assert!(!old.exists());
 }
 
 #[test]
