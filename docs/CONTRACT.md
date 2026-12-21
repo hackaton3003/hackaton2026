@@ -364,6 +364,16 @@ ALTER TABLE important_trigger_new RENAME TO important_trigger;
 ```
 If 001 creates indexes on `important_trigger`, B adds the same ones to 002, after the rename.
 
+### Migration 003 (AREA-2b area at arrival, PRD §12.2; B)
+```sql
+-- contract: app.sqlite migration 003
+ALTER TABLE mail ADD COLUMN profile_area_id TEXT REFERENCES area(id);   -- sender's area when first ingested
+UPDATE mail SET profile_area_id = (SELECT current_area_id FROM person WHERE person.email = mail.person_email);
+```
+- B's ingest sets `profile_area_id` from `person.current_area_id` **only when the mail row is first inserted**. The IN-7 upsert never changes it, and neither does `set_person_profile`.
+- The `UPDATE` backfills existing rows once, from today's areas, because the earlier history isn't known.
+- D's area views and vault, and C's incidents, read `mail.profile_area_id` instead of joining `person.current_area_id`.
+
 ### Ingest order (B's ingest, in one transaction per run)
 1. Upsert the run, people, mails, attachments, analyses, keyword hits, area hits and `mail_trigger` rows. The rows go into `important_trigger`, and an `important` row is created if any exists.
 2. Call **`sty::on_ingested(&tx, &new_analyzed_ids)`** (D). It updates the baselines and writes `style_flag` rows, plus a `style` row in `important_trigger` (with an `important` row) when flagged.
@@ -378,7 +388,7 @@ If 001 creates indexes on `important_trigger`, B adds the same ones to 002, afte
    - call **`vault::rebuild(&conn)`** (D), whose errors are logged and never block anything.
 
 ### Area rule (AREA-2b), used by D's views
-A mail belongs to the areas in its `area_hit` rows. If it has none, it belongs to its sender's `person.current_area_id`, shown with source "from profile".
+A mail belongs to the areas in its `area_hit` rows. If it has none, it belongs to `mail.profile_area_id` (the sender's area when the mail was first ingested, Migration 003; PO 2026-12-21), shown with source "from profile". It never follows a later change of `person.current_area_id`.
 
 ---
 
