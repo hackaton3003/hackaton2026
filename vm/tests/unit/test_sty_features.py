@@ -246,8 +246,32 @@ def test_crlf_equals_lf():
 
 
 def test_crlf_equals_lf_huge():
-    big = (MAYA + "\n") * 300
-    assert style(big.replace("\n", "\r\n"))["char_len"] == style(big)["char_len"]
+    for big in ((MAYA + "\n") * 300, "ok.\n" * 1700 + "Best regards,\nMaya Cohen", "ok.\n" * 2100 + "Thanks!"):
+        assert style(big.replace("\n", "\r\n")) == style(big)
+
+
+def test_dash_signature_only_without_space():
+    assert style("Shopping list:\n- Milk")["has_signoff"] == 0.0
+    assert style("We moved it from 10 - noon")["has_signoff"] == 0.0
+    assert style("Shopping list:\n-Milk\n-Eggs")["has_signoff"] == 0.0
+    assert style(DAN)["has_signoff"] == 1.0
+    assert style("on my way.\n-d")["has_signoff"] == 1.0
+    assert style("done ~Dan")["has_signoff"] == 1.0
+
+
+def test_formal_signature_blocks():
+    assert style("done.\nBest regards,\nDr. Maya Cohen")["has_signoff"] == 1.0
+    assert style("done.\nBest regards,\nMaya Cohen\nOperations Manager\nAcme Ltd.\nmaya@acme.example\n+972-50-123-4567")["has_signoff"] == 1.0
+    assert style("הדוח מוכן.\nבברכה,\nד\"ר נועה לוי\nמנהלת תפעול\nטל: 050-1234567")["has_signoff"] == 1.0
+    out = style("the report is ready now.\nBest regards,\nDr. Maya Cohen\nmaya@acme.example")
+    assert out["avg_sentence_len"] == 5.0
+
+
+def test_bidi_controls_ignored():
+    rle = "\u202b" + NOA.replace("\n", "\n\u202b") + "\u202c"
+    out = style(rle)
+    assert out["has_greeting"] == 1.0 and out["has_signoff"] == 1.0
+    assert style("\u2067שלום רב,\u2069\nטקסט.\n\u2067בברכה, נועה\u2069")["has_signoff"] == 1.0
 
 
 def test_signoff_in_last_lines_only():
