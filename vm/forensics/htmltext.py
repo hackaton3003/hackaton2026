@@ -1,7 +1,11 @@
-"""HTML to plain text for mail bodies and HTML attachments (mail-forensics skill).
+"""HTML to plain text for mail bodies and HTML attachments (mail-forensics, mail-injection-guard skills).
 
-Drops scripts, styles, head/title and hidden elements (display:none, visibility:hidden, the hidden attribute),
-keeps line breaks at block elements. Never fetches anything: URLs stay plain text or are dropped.
+Drops scripts, styles, head/title and hidden elements: display:none, visibility:hidden, the hidden attribute,
+zero font-size/opacity/height/width, off-screen positioning, white text not on a dark background, and classes or
+ids that a <style> block hides. Keeps line breaks at block elements. Never fetches anything.
+
+Hostile-input bounds: input capped at MAX_HTML chars, open-element stack capped, every tag/text step O(1) amortized
+(suppression and dark-background are counters; end-tag and implied-close searches look at most SEARCH deep).
 """
 
 from __future__ import annotations
@@ -9,66 +13,154 @@ from __future__ import annotations
 import re
 from html.parser import HTMLParser
 
+MAX_HTML = 1_000_000
+MAX_STACK = 1000
+SEARCH = 64
+
 _SKIP = {"script", "style", "head", "title", "template", "noscript", "object", "embed", "iframe", "svg", "math"}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _BLOCK = {
     "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol", "blockquote",
     "pre", "hr", "section", "article", "header", "footer", "dd", "dt",
 }
+_ZERO = r"-?0*\.?0+(?:px|pt|em|rem|%|vh|vw)?\s*(?:!important)?\s*(?:;|$)"
 _HIDDEN_STYLE = re.compile(
-    r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d])|opacity\s*:\s*0(?![.\d])", re.I
+    r"display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
+    rf"|font-size\s*:\s*{_ZERO}|opacity\s*:\s*{_ZERO}|(?:max-)?(?:height|width)\s*:\s*{_ZERO}"
+    r"|(?:left|top|right|text-indent|margin-left|margin-top)\s*:\s*-\s*\d{3,}"
+    r"|clip\s*:\s*rect\(\s*0",
+    re.I,
 )
+_WHITE = (
+    r"(?:white|#f{3}\b|#f{6}\b|#fefefe|transparent"
+    r"|rgba?\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]\s*(?:,\s*[\d.]+\s*)?\))"
+)
+_WHITE_COLOR = re.compile(rf"(?:^|;)\s*color\s*:\s*{_WHITE}", re.I)
+_BG = re.compile(r"background(?:-color)?\s*:\s*([^;]+)", re.I)
+_WHITE_ONLY = re.compile(rf"^\s*{_WHITE}\s*(?:!important)?\s*$", re.I)
+_STYLE_BLOCK = re.compile(r"<style[^>]*>(.*?)</style\s*>", re.I | re.S)
+_RULE = re.compile(r"([^{}]{1,500})\{([^{}]{0,2000})\}")
+_SIMPLE_SEL = re.compile(r"^[a-z0-9]*([.#])([\w-]+)$", re.I)
+
+# HTML5 implied end tags: a start tag closes these open elements (as a browser would), so an unclosed hidden
+# <p>/<li>/<td> can't hide the visible text after it.
+_P_CLOSERS = {
+    "p", "div", "ul", "ol", "dl", "table", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "section",
+    "article", "header", "footer", "hr", "li", "dt", "dd", "form", "nav", "aside", "address", "fieldset", "figure",
+    "main", "menu", "details", "center",
+}
+_CLOSES: dict[str, set[str]] = {t: {"p"} for t in _P_CLOSERS}
+_CLOSES.update({
+    "li": {"p", "li"}, "dt": {"p", "dt", "dd"}, "dd": {"p", "dt", "dd"},
+    "td": {"td", "th"}, "th": {"td", "th"}, "tr": {"tr", "td", "th"},
+    "tbody": {"tr", "td", "th", "thead", "tbody", "tfoot"}, "thead": {"tr", "td", "th", "tbody", "tfoot"},
+    "tfoot": {"tr", "td", "th", "thead", "tbody"}, "option": {"option"}, "optgroup": {"option", "optgroup"},
+})
+_SCOPE = {"table", "ul", "ol", "dl", "select", "html", "body", "td", "th"}  # implied closing stops here
 
 
-def _hidden(attrs: list[tuple[str, str | None]]) -> bool:
-    for name, value in attrs:
-        name = name.lower()
-        if name == "hidden":
-            return True
-        if name == "aria-hidden" and (value or "").strip().lower() == "true":
-            return True
-        if name == "style" and value and _HIDDEN_STYLE.search(value):
-            return True
-    return False
+def _hidden_selectors(html: str) -> tuple[set[str], set[str]]:
+    """Classes and ids that a <style> block hides (simple .x / #x / tag.x selectors only)."""
+    classes: set[str] = set()
+    ids: set[str] = set()
+    for block in _STYLE_BLOCK.findall(html[:MAX_HTML])[:50]:
+        for selectors, body in _RULE.findall(block[:200_000]):
+            if not _HIDDEN_STYLE.search(body) and not _WHITE_COLOR.search(body):
+                continue
+            for sel in selectors.split(","):
+                m = _SIMPLE_SEL.match(sel.strip())
+                if m:
+                    (classes if m.group(1) == "." else ids).add(m.group(2).lower())
+    return classes, ids
 
 
 class _Text(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, hidden_classes: set[str], hidden_ids: set[str]) -> None:
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
-        self.stack: list[tuple[str, bool]] = []  # (tag, suppresses text)
+        self.stack: list[tuple[str, bool, bool]] = []  # (tag, suppresses text, sets a dark background)
+        self.n_suppress = 0
+        self.n_dark = 0
+        self.hidden_classes = hidden_classes
+        self.hidden_ids = hidden_ids
 
-    def _suppressed(self) -> bool:
-        return any(s for _, s in self.stack)
+    def _pop_to(self, i: int) -> None:
+        for _, s, d in self.stack[i:]:
+            self.n_suppress -= s
+            self.n_dark -= d
+        del self.stack[i:]
+
+    def _find(self, tags: set[str], scope: set[str] = frozenset()) -> int | None:
+        for i in range(len(self.stack) - 1, max(-1, len(self.stack) - 1 - SEARCH), -1):
+            t = self.stack[i][0]
+            if t in tags:
+                return i
+            if t in scope:
+                return None
+        return None
+
+    def _classify(self, tag: str, attrs: list[tuple[str, str | None]]) -> tuple[bool, bool]:
+        hidden, dark, white = tag in _SKIP, False, False
+        for name, value in attrs:
+            name, value = name.lower(), (value or "")
+            if name == "hidden" or (name == "aria-hidden" and value.strip().lower() == "true"):
+                hidden = True
+            elif name == "class" and self.hidden_classes:
+                hidden |= any(c.lower() in self.hidden_classes for c in value.split()[:20])
+            elif name == "id" and value.strip().lower() in self.hidden_ids:
+                hidden = True
+            elif name == "style" and value:
+                v = value[:4000]
+                if _HIDDEN_STYLE.search(v):
+                    hidden = True
+                white |= bool(_WHITE_COLOR.search(v))
+                bg = _BG.search(v)
+                if bg and not _WHITE_ONLY.match(bg.group(1)):
+                    dark = True
+            elif name == "color" and tag == "font" and re.fullmatch(_WHITE, value.strip(), re.I):
+                white = True
+            elif name == "bgcolor" and value.strip() and not _WHITE_ONLY.match(value):
+                dark = True
+        if white and not dark and self.n_dark == 0:
+            hidden = True  # white (or transparent) text on the default white background
+        return hidden, dark
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
-        if tag in _BLOCK and not self._suppressed():
+        closes = _CLOSES.get(tag)
+        if closes:
+            i = self._find(closes, _SCOPE)
+            if i is not None:
+                self._pop_to(i)
+        if tag in _BLOCK and not self.n_suppress:
             self.out.append("\n")
-        if tag in _VOID:
+        if tag in _VOID or len(self.stack) >= MAX_STACK:
             return
-        self.stack.append((tag, tag in _SKIP or _hidden(attrs)))
+        hidden, dark = self._classify(tag, attrs)
+        self.stack.append((tag, hidden, dark))
+        self.n_suppress += hidden
+        self.n_dark += dark
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in _BLOCK and not self._suppressed():
+        if tag.lower() in _BLOCK and not self.n_suppress:
             self.out.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
-        for i in range(len(self.stack) - 1, -1, -1):
-            if self.stack[i][0] == tag:
-                del self.stack[i:]
-                break
-        if tag in _BLOCK and not self._suppressed():
+        i = self._find({tag})
+        if i is not None:
+            self._pop_to(i)
+        if tag in _BLOCK and not self.n_suppress:
             self.out.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self._suppressed():
+        if not self.n_suppress:
             self.out.append(data)
 
 
 def html_to_text(html: str) -> str:
-    p = _Text()
+    html = html[:MAX_HTML]
+    p = _Text(*_hidden_selectors(html))
     try:
         p.feed(html)
         p.close()

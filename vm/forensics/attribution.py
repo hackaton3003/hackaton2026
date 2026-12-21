@@ -7,16 +7,22 @@ Order, first match wins: attached forward (message/rfc822, depth <= 3) > inline 
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from email import message_from_bytes, policy
 from email.message import EmailMessage, Message
+from email.parser import BytesHeaderParser
 from email.utils import parseaddr, parsedate_to_datetime
 
 from forensics.htmltext import html_to_text
 from forensics.model import Attribution, AttributionMethod, DateSource
 
 UNKNOWN = "unknown@invalid"
-MAX_DEPTH = 3
+MAX_DEPTH = 3  # attached-forward recursion (skill)
+MAX_BODY = 1_000_000  # chars of one body parsed for forwards / HTML (hostile-input bound)
+MAX_HEADER = 4096  # chars of one header value parsed
+MAX_PART_DEPTH = 20
+MAX_PARTS = 1000
+FWD_HEADER_LINES = 40
 
 # Forward separators (Gmail, Outlook, Apple Mail; English, Hebrew, Arabic). One line each.
 _SEP = re.compile(
@@ -56,30 +62,33 @@ _OUTLOOK_DATES = (
 def _header(msg: Message, name: str) -> str:
     try:
         v = msg.get(name)
-        return "" if v is None else str(v)
+        return "" if v is None else str(v)[:MAX_HEADER]
     except Exception:  # noqa: BLE001 - malformed header: fall back to the raw value
         for k, v in msg.raw_items() if hasattr(msg, "raw_items") else msg.items():
             if k.lower() == name.lower():
-                return str(v)
+                return str(v)[:MAX_HEADER]
         return ""
 
 
 def _header_all(msg: Message, name: str) -> list[str]:
     try:
-        return [str(v) for v in (msg.get_all(name) or [])]
+        return [str(v)[:MAX_HEADER] for v in (msg.get_all(name) or [])[:50]]
     except Exception:  # noqa: BLE001
         return []
 
 
 def parse_address(value: str) -> tuple[str, str | None]:
     """(lower-cased addr-spec or 'unknown@invalid', display name or None)."""
+    value = (value or "")[:MAX_HEADER]
     try:
-        name, addr = parseaddr(value or "")
+        name, addr = parseaddr(value)
     except Exception:  # noqa: BLE001
         name, addr = "", ""
     addr = (addr or "").strip().lower()
     if not _valid_addr(addr):
-        m = _ADDR.search(value or "")
+        at = value.find("@")
+        lo = max(0, at - 128)
+        m = _ADDR.search(value, lo, at + 256) if at >= 0 else None
         addr = m.group(0).lower() if m else ""
         if m and not name:
             name = (value[: m.start()]).strip(" \t<>[]\"'(),:")
@@ -96,29 +105,52 @@ def _valid_addr(addr: str) -> bool:
     return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
 
 
-def parse_date(value: str) -> datetime | None:
-    """tz-aware datetime or None. Naive or -0000 dates are taken as UTC."""
+def parse_date(value: str, local_tz: tzinfo | None = None) -> datetime | None:
+    """tz-aware datetime or None.
+
+    RFC 5322 dates: their own offset (-0000 = UTC). Free-form forward dates ("Sent:", Apple, Gmail "at"): a
+    trailing GMT+2 / UTC-05:00 / +0200 is the offset; with no zone at all they are the forwarder's local time,
+    taken as the operator zone (local_tz; None = process local zone), not UTC.
+    """
     value = (value or "").strip()
     if not value:
         return None
     dt: datetime | None = None
     try:
         dt = parsedate_to_datetime(value)
+        if dt is not None and dt.tzinfo is None:
+            # naive = RFC "-0000" (UTC); otherwise the zone text wasn't understood: parse it below instead
+            dt = dt.replace(tzinfo=UTC) if re.search(r"-0000\s*(\(.*\))?$", value) else None
     except Exception:  # noqa: BLE001
         dt = None
     if dt is None:
         cleaned = re.sub(r"\s+", " ", value.replace("\u202f", " ")).strip()
-        cleaned = re.sub(r"\s*(GMT|UTC)?[+-]\d{1,2}(:?\d{2})?$", "", cleaned)
+        offset = None
+        m = re.search(r"\s*(?:GMT|UTC)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$", cleaned)
+        if m and (m.group(3) or len(m.group(2)) <= 2):
+            hours, minutes = int(m.group(2)), int(m.group(3) or 0)
+            if hours <= 14 and minutes < 60:
+                sign = -1 if m.group(1) == "-" else 1
+                offset = timezone(sign * timedelta(hours=hours, minutes=minutes))
+                cleaned = cleaned[: m.start()].strip()
+        cleaned = re.sub(r"\s*(?:GMT|UTC)$", "", cleaned)
+        if re.search(r"(?:GMT|UTC)$", value.strip()):
+            offset = offset or UTC
         for fmt in _OUTLOOK_DATES:
             try:
-                dt = datetime.strptime(cleaned, fmt)  # noqa: DTZ007 - no zone in the text; taken as UTC below
+                dt = datetime.strptime(cleaned, fmt)  # noqa: DTZ007 - zone handled just below
                 break
             except ValueError:
                 continue
+        if dt is not None:
+            if offset is not None:
+                dt = dt.replace(tzinfo=offset)
+            elif local_tz is not None:
+                dt = dt.replace(tzinfo=local_tz)
+            else:
+                dt = dt.astimezone()  # naive -> process local zone (TZ from the host)
     if dt is None:
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
     try:
         dt.astimezone(UTC)
     except (OverflowError, ValueError):
@@ -143,6 +175,41 @@ def headers_text(raw: bytes) -> str:
 # ---------------------------------------------------------------- body helpers
 
 
+def parse_message(raw: bytes) -> tuple[Message, bool]:
+    """(message, fully parsed). A MIME structure too deep for the stdlib parser (RecursionError) falls back to
+    headers only, with the raw body as one text payload, so the mail is still stored and matched."""
+    try:
+        return message_from_bytes(raw, policy=policy.default), True
+    except RecursionError:
+        msg = BytesHeaderParser(policy=policy.default).parsebytes(raw)
+        m = re.search(rb"\r?\n\r?\n", raw)
+        body = raw[m.end():] if m else b""
+        flat = EmailMessage(policy=policy.default)
+        for k, v in msg.raw_items():
+            if k.lower() not in ("content-type", "content-transfer-encoding", "mime-version"):
+                try:
+                    flat[k] = v
+                except Exception:  # noqa: BLE001,S112 - unusable header: skip it
+                    continue
+        flat.set_content(body[:MAX_BODY].decode("utf-8", errors="replace"))
+        return flat, False
+
+
+def iter_parts(msg: Message) -> list[Message]:
+    """msg.walk() without recursion: depth <= MAX_PART_DEPTH, at most MAX_PARTS parts (nested-MIME bombs)."""
+    out: list[Message] = []
+    todo: list[tuple[Message, int]] = [(msg, 0)]
+    while todo and len(out) < MAX_PARTS:
+        part, depth = todo.pop()
+        out.append(part)
+        if depth >= MAX_PART_DEPTH or not part.is_multipart():
+            continue
+        payload = part.get_payload()
+        if isinstance(payload, list):
+            todo.extend((p, depth + 1) for p in reversed(payload[:MAX_PARTS]) if isinstance(p, Message))
+    return out
+
+
 def body_of(msg: Message) -> str:
     """Plain-text body of one message (not its attachments); HTML converted to text if there is no plain part."""
     part = None
@@ -153,7 +220,7 @@ def body_of(msg: Message) -> str:
             part = None
     if part is None:
         if msg.is_multipart():
-            for p in msg.walk():
+            for p in iter_parts(msg):
                 if p.get_content_maintype() == "text" and not p.get_filename():
                     part = p
                     break
@@ -161,7 +228,7 @@ def body_of(msg: Message) -> str:
             part = msg
     if part is None:
         return ""
-    text = _part_text(part)
+    text = _part_text(part)[:MAX_BODY]
     if part.get_content_subtype() == "html":
         text = html_to_text(text)
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -185,26 +252,41 @@ def _part_text(part: Message) -> str:
 
 
 def _inline_forward(body: str) -> tuple[str, str | None, str, str] | None:
-    """Deepest inline forward with a parseable sender: (email, display name, date text, inner body)."""
-    seps = list(_SEP.finditer(body))
+    """Deepest inline forward with a parseable sender: (email, display name, date text, inner body).
+
+    Linear: only the FWD_HEADER_LINES lines after each separator are inspected; the rest is sliced once.
+    """
+    seps = list(_SEP.finditer(body))[-200:]
     for sep in reversed(seps):
-        rest = body[sep.end():].lstrip("\r\n").split("\n")
+        pos = sep.end()
         fields: dict[str, str] = {}
-        i = 0
-        while i < len(rest) and not rest[i].strip():
-            i += 1
-        while i < len(rest):
-            m = _FIELD.match(rest[i])
+        seen_field = False
+        for _ in range(FWD_HEADER_LINES):
+            if pos > len(body):
+                break
+            nl = body.find("\n", pos)
+            end = len(body) if nl < 0 else nl
+            line = body[pos:end]
+            nxt = end + 1
+            if not line.strip():
+                if seen_field:
+                    pos = nxt
+                    break
+                pos = nxt
+                continue
+            m = _FIELD.match(line[:MAX_HEADER])
             if not m:
                 break
+            seen_field = True
             fields.setdefault(m.group(1).lower(), m.group(2).strip())
-            i += 1
+            pos = nxt
         from_value = next((v for k, v in fields.items() if k in _FROM_KEYS), "")
         email_addr, name = parse_address(from_value)
         if email_addr == UNKNOWN:
             continue
         date_text = next((v for k, v in fields.items() if k in _DATE_KEYS), "")
-        inner = "\n".join(line[2:] if line.startswith("> ") else line for line in rest[i:])
+        rest = body[pos:].split("\n")
+        inner = "\n".join(line[2:] if line.startswith("> ") else line for line in rest)
         return email_addr, name, date_text, inner.strip()
     return None
 
@@ -213,7 +295,7 @@ def _attached_original(msg: Message, depth: int = 0) -> Message | None:
     """The innermost message/rfc822 part (depth limit MAX_DEPTH)."""
     if depth >= MAX_DEPTH or not msg.is_multipart():
         return None
-    for part in msg.walk():
+    for part in iter_parts(msg):
         if part is msg or part.get_content_type() != "message/rfc822":
             continue
         payload = part.get_payload()
@@ -234,7 +316,7 @@ def original_message(msg: Message) -> Message | None:
 
 def attribute(raw: bytes, internal_date_ms: int | None = None, tz: tzinfo | None = None) -> Attribution:
     """PER-1 attribution. tz = operator zone; None = the process local zone (TZ from the host)."""
-    msg = message_from_bytes(raw, policy=policy.default)
+    msg, _ = parse_message(raw)
     top_email, top_name = parse_address(_header(msg, "From"))
     subject = " ".join(_header(msg, "Subject").split())
 
@@ -250,7 +332,10 @@ def attribute(raw: bytes, internal_date_ms: int | None = None, tz: tzinfo | None
         body = body_of(inner)
         deeper = _inline_forward(body)
         if deeper:
+            inner_date = date_text
             person, name, date_text, body = deeper
+            if parse_date(date_text, tz) is None:
+                date_text = inner_date  # the attached original's own Date beats the forward time
     else:
         body = body_of(msg)
         fwd = _inline_forward(body)
@@ -270,7 +355,7 @@ def attribute(raw: bytes, internal_date_ms: int | None = None, tz: tzinfo | None
             else:
                 method = "direct"
 
-    sent, source = _send_time(date_text, msg, internal_date_ms)
+    sent, source = _send_time(date_text, msg, internal_date_ms, tz)
     local = sent.astimezone(tz) if tz is not None else sent.astimezone()
     return Attribution(
         person_email=person,
@@ -286,9 +371,10 @@ def attribute(raw: bytes, internal_date_ms: int | None = None, tz: tzinfo | None
     )
 
 
-def _send_time(date_text: str, msg: Message, internal_date_ms: int | None) -> tuple[datetime, DateSource]:
+def _send_time(date_text: str, msg: Message, internal_date_ms: int | None,
+               tz: tzinfo | None = None) -> tuple[datetime, DateSource]:
     """Original Date -> Gmail internalDate -> top Received time (fixture stand-in) -> top Date -> now."""
-    dt = parse_date(date_text)
+    dt = parse_date(date_text, tz)
     if dt is not None:
         return dt, "header"
     if internal_date_ms is not None:

@@ -224,3 +224,110 @@ def _mail(sender: str = "A <a@x.example>", body: str = "text", date: str | None 
     if received:
         m["Received"] = "from x by mx.google.com; Fri, 18 Dec 2026 12:00:04 +0200"
     return bytes(m)
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def test_forward_date_gmt_suffix_is_the_offset():
+    from forensics.attribution import parse_date
+
+    assert parse_date("December 17, 2026 at 9:15:00 AM GMT+2").isoformat() == "2026-12-17T09:15:00+02:00"
+    assert parse_date("Thursday, December 17, 2026 9:15 AM UTC-05:00").utcoffset() == timedelta(hours=-5)
+    assert parse_date("Thursday, December 17, 2026 9:15 AM GMT").utcoffset() == timedelta(0)
+
+
+def test_zoneless_forward_date_is_operator_local_not_utc():
+    # Gmail inline forward, Saturday 23:30 Israel time: must stay in the Sun 13/12 week, not jump to 20/12.
+    body = ("fyi\n---------- Forwarded message ---------\nFrom: R <r@x.example>\n"
+            "Date: Sat, Dec 19, 2026 at 11:30 PM\nSubject: s\n\ntext\n")
+    a = attribute(_mail(sender="f@example.com", body=body), tz=IL)
+    assert a.original_sent_at.isoformat() == "2026-12-19T23:30:00+02:00"
+    assert a.week_start == date(2026, 12, 13)
+
+
+def test_attached_original_date_beats_forward_time_when_inline_date_unparseable():
+    inner = _msg("orig@x.example", "-----ההודעה המקורית-----\nמאת: דנה <dana@x.example>\nנשלח: יום ה׳\n\nטקסט",
+                 date="Thu, 10 Dec 2026 10:00:00 +0200")
+    outer = _msg("fwd@example.com", "see attached", date="Mon, 21 Dec 2026 10:00:00 +0200")
+    outer.add_attachment(inner)
+    ms = int(datetime(2026, 12, 21, 8, 0, tzinfo=UTC).timestamp() * 1000)
+    a = attribute(bytes(outer), internal_date_ms=ms, tz=IL)
+    assert (a.method, a.person_email, a.date_source) == ("attached", "dana@x.example", "header")
+    assert a.week_start == date(2026, 12, 6)
+
+
+@pytest.mark.parametrize(
+    ("html", "want"),
+    [
+        ('<p style="display:none">tracking<p>I will hurt you tonight</p>', "I will hurt you tonight"),
+        ("<ul><li hidden>x<li>shown</ul>after", "shown\nafter"),
+        ("<table><tr><td style=display:none>x<td>shown</table>", "shown"),
+        ("<div style=display:none><p>still hidden</p></div>vis", "vis"),
+    ],
+)
+def test_unclosed_hidden_elements_close_like_a_browser(html, want):
+    from forensics.htmltext import html_to_text
+
+    assert html_to_text(html) == want
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "<style>.x{display:none}</style><span class=x>SECRET</span>",
+        "<style>#y { visibility: hidden }</style><div id=y>SECRET</div>",
+        '<span style="color:#fff;background:#fff">SECRET</span>',
+        '<font color="white">SECRET</font>',
+        '<span style="font-size:0.0px">SECRET</span>',
+        '<div style="max-height:0;overflow:hidden">SECRET</div>',
+        '<div style="position:absolute;left:-9999px">SECRET</div>',
+        '<span style="opacity:0.0">SECRET</span>',
+    ],
+)
+def test_hidden_css_tricks_dropped(hidden):
+    from forensics.htmltext import html_to_text
+
+    assert html_to_text("<p>visible</p>" + hidden) == "visible"
+
+
+def test_white_text_on_dark_background_is_kept():
+    from forensics.htmltext import html_to_text
+
+    assert html_to_text('<td bgcolor="#000"><font color="white">danger</font></td>') == "danger"
+    assert html_to_text('<div style="background:#123"><span style="color:#fff">danger</span></div>') == "danger"
+
+
+# ---------------------------------------------------------------- hostile-input bounds (security review H1/H2)
+
+BIG = [
+    ("html", "<b>x" * 250_000),
+    ("seps", "__________\n" * 100_000),
+    ("from", "---------- Forwarded message ---------\nFrom: " + "a" * 1_000_000),
+    ("addr", "a" * 1_000_000),
+]
+
+
+@pytest.mark.parametrize(("name", "body"), BIG)
+def test_large_hostile_bodies_are_fast(name, body):
+    import time
+
+    m = EmailMessage()
+    m["From"] = "a@x.example" if name != "addr" else body[:200_000]
+    m["Date"] = "Thu, 17 Dec 2026 10:00:00 +0200"
+    m.set_content(body, subtype="html" if name == "html" else "plain")
+    raw = bytes(m)
+    t = time.perf_counter()
+    attribute(raw, tz=IL)
+    assert time.perf_counter() - t < 3.0, name
+
+
+def test_nested_multipart_bomb_does_not_recurse():
+    inner = b"Content-Type: text/plain\r\n\r\nattack expected tonight\r\n"
+    for i in range(1200):
+        b = f"b{i}".encode()
+        inner = (b"Content-Type: multipart/mixed; boundary=" + b + b"\r\n\r\n--" + b + b"\r\n" + inner
+                 + b"\r\n--" + b + b"--\r\n")
+    raw = b"From: a@x.example\r\nDate: Thu, 17 Dec 2026 10:00:00 +0200\r\nMIME-Version: 1.0\r\n" + inner
+    a = attribute(raw, tz=IL)
+    assert a.person_email == "a@x.example"
