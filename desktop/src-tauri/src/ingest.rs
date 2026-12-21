@@ -352,12 +352,17 @@ fn validate(run_dir: &Path, d: &mut RunData) -> Result<Vec<String>, String> {
     }
     d.keyword_hits.retain(|(m, kw)| ok(m) && !kw.is_empty() && kw.chars().count() <= 100);
     d.area_hits.retain(|(m, area, _)| ok(m) && AREA_ID.is_match(area));
+    let mut inj_keys: HashSet<(String, String)> = HashSet::new();
     d.triggers.retain(|t| {
         ok(&t.mail)
             && match t.r#type.as_str() {
                 "threat" | "urgency" | "keyword" | "distress" => true,
                 // INJ: keyword is the family id; anything else is dropped.
-                "injection" => t.keyword.as_deref().and_then(injection_reason).is_some(),
+                // One row per (mail, family).
+                "injection" => match t.keyword.as_deref() {
+                    Some(f) if injection_reason(f).is_some() => inj_keys.insert((t.mail.clone(), f.to_string())),
+                    _ => false,
+                },
                 _ => false,
             }
     });

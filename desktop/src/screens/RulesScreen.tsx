@@ -249,7 +249,7 @@ function RunNowButton() {
         variant="secondary"
         onClick={() => void run()}
         aria-disabled={unavailable}
-        aria-describedby="run-now-reason"
+        aria-describedby={cn("run-now-reason", failed && !msg && !sch?.running && "run-now-check", sch?.request_stale && !msg && "run-now-stale")}
         className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
       >
         {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Play aria-hidden />}
@@ -258,8 +258,14 @@ function RunNowButton() {
       <p id="run-now-reason" role="status" className={cn("text-sm", msg ? (msg.ok ? "text-ok" : "text-threat") : "text-muted-foreground")}>
         {msg?.text ?? reason}
       </p>
+      {sch?.request_stale && !msg && (
+        <p id="run-now-stale" className="flex items-center gap-1.5 text-sm text-urgency">
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
+          {he.rules.requestStale}
+        </p>
+      )}
       {failed && !msg && !sch?.running && (
-        <p className="flex items-center gap-1.5 text-sm text-urgency">
+        <p id="run-now-check" className="flex items-center gap-1.5 text-sm text-urgency">
           <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
           {he.rules.checkFailed}: {runErrorText(failed.code)}
         </p>
@@ -332,7 +338,18 @@ function RunStatusCard() {
             )}
           </dd>
           <dt className="text-muted-foreground">{he.rules.schedRequest}</dt>
-          <dd>{status.scheduler.request_pending ? <Badge variant="warn">{he.rules.schedRequestWaiting}</Badge> : he.rules.schedRequestNone}</dd>
+          <dd>
+            {status.scheduler.request_pending ? (
+              <Badge variant="warn">{he.rules.schedRequestWaiting}</Badge>
+            ) : status.scheduler.request_stale ? (
+              <Badge variant="warn">
+                <AlertTriangle className="size-3" aria-hidden />
+                {he.rules.requestStale}
+              </Badge>
+            ) : (
+              he.rules.schedRequestNone
+            )}
+          </dd>
           <dt className="text-muted-foreground">{he.rules.nextRun}</dt>
           <dd className="flex flex-wrap items-center gap-2">
             {status.scheduler.next_run_at ? <bdi>{formatDateTime(status.scheduler.next_run_at)}</bdi> : he.rules.nextRunUnknown}

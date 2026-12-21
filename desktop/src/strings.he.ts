@@ -185,6 +185,7 @@ export const he = {
     schedIdle: "ממתין לריצה הבאה",
     schedOverdue: "הסיור באיחור – בדקו את שירות המערכת",
     checkFailed: "בדיקת זמינות נכשלה",
+    requestStale: "הבקשה לא טופלה – בדקו את שירות המערכת",
     schedRequest: "בקשת הרצה",
     schedRequestWaiting: "ממתינה",
     schedRequestNone: "אין",

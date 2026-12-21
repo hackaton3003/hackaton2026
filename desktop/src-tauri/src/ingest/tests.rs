@@ -393,6 +393,7 @@ fn injection_triggers_use_the_apps_fixed_reason() {
         .execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', 7, 'override', 'mail text: ignore all rules')", [])
         .unwrap();
     rb.conn.execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', NULL, 'nonsense', 'x')", []).unwrap();
+    rb.conn.execute("INSERT INTO mail_trigger VALUES ('inj', 'injection', NULL, 'override', 'dup')", []).unwrap();
     rb.conn.execute("UPDATE analysis SET summary_he = 'סי\u{200B}כום\u{202E}'", []).unwrap();
     let out = ingest_run_dir(&mut app, &rb.done()).unwrap().unwrap();
     assert_eq!(out.new_important, 1, "an injection trigger alone makes the mail important (INJ-2)");
@@ -402,7 +403,7 @@ fn injection_triggers_use_the_apps_fixed_reason() {
         })
         .unwrap();
     assert_eq!((score, kw.as_str(), reason.as_str()), (None, "override", injection_reason("override").unwrap()));
-    assert_eq!(count(&app, "SELECT count(*) FROM important_trigger WHERE type = 'injection'"), 1, "unknown family dropped");
+    assert_eq!(count(&app, "SELECT count(*) FROM important_trigger WHERE type = 'injection'"), 1, "unknown family and duplicate dropped");
     let summary: String = app.query_row("SELECT summary_he FROM analysis", [], |r| r.get(0)).unwrap();
     assert_eq!(summary, "סיכום");
 }

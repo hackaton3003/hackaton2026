@@ -21,6 +21,11 @@ pub const DEFAULT_JITTER_MIN: i64 = 0;
 pub const STALE_RUNNING_SECS: i64 = 540 + 60;
 /// A `requested_at` this far in the future is ignored (a bad clock must not block requests).
 pub const MAX_FUTURE_REQUEST_SECS: i64 = 5 * 60;
+/// A waiting request the host has not acted on within this time (minutely tick + 60 s cooldown
+/// + 10 s check, with margin) is stale: the host service is probably stopped. It no longer
+/// blocks "run now", and the UI says so. Counted from the request, or from the end of the last
+/// run if that is later (a request made during a run waits for it), never while a run is active.
+pub const REQUEST_TTL_SECS: i64 = 3 * 60;
 
 /// SCHED-7: the host's reachability check before a run. `code` is NET_DNS, GMAIL_UNREACHABLE,
 /// OLLAMA_DOWN or MODEL_MISSING when `ok` is false.
@@ -42,6 +47,8 @@ pub struct SchedulerStatus {
     pub last_attempt_at: Option<String>,
     /// scheduler.json says running, but the start is older than STALE_RUNNING_SECS.
     pub stale_running: bool,
+    /// A request waited longer than REQUEST_TTL_SECS without the host acting on it.
+    pub request_stale: bool,
 }
 
 /// SCHED-1/2: interval 2..=240, jitter 0..=interval-1.
@@ -98,14 +105,24 @@ pub fn read_status(data: &Path, now: DateTime<FixedOffset>) -> SchedulerStatus {
         code: v.get("code").and_then(Value::as_str).filter(|c| code_ok(c)).map(str::to_string),
         at: time_str(v, "at"),
     });
+    let running = says_running && !stale;
+    let waiting = match requested {
+        Some(r) => started.is_none_or(|s| r > s) && attempted.is_none_or(|a| r > a),
+        None => false,
+    };
+    let finished = time(&sched, "last_finished_at");
+    let request_stale = waiting
+        && !running
+        && requested.is_some_and(|r| {
+            let since = finished.filter(|f| *f > r).unwrap_or(r);
+            (now - since).num_seconds() > REQUEST_TTL_SECS
+        });
     SchedulerStatus {
-        running: says_running && !stale,
+        running,
         last_started_at: time_str(&sched, "last_started_at"),
         next_run_at: time_str(&sched, "next_run_at"),
-        request_pending: match requested {
-            Some(r) => started.is_none_or(|s| r > s) && attempted.is_none_or(|a| r > a),
-            None => false,
-        },
+        request_pending: waiting && !request_stale,
+        request_stale,
         last_check,
         last_attempt_at: time_str(&sched, "last_attempt_at"),
         stale_running: stale,
@@ -122,7 +139,8 @@ pub fn request(data: &Path, now: DateTime<FixedOffset>) -> Result<(), String> {
     if st.running || st.request_pending {
         return Err("busy".into());
     }
-    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    // Milliseconds, so a click in the same second as the host's last_attempt_at still counts.
+    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
     crate::configfiles::write_json_atomic(&data.join("config/run-request.json"), &json!({ "requested_at": at }))
         .map_err(|e| format!("run-request.json: {e}"))
 }
@@ -231,6 +249,49 @@ mod tests {
         // "Run now" works again at once.
         request(data, now).unwrap();
         assert!(read_status(data, now).request_pending);
+    }
+
+    #[test]
+    fn unanswered_request_expires() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path();
+        request(data, t("2026-12-21T17:00:00.250+02:00")).unwrap();
+        let raw = std::fs::read_to_string(data.join("config/run-request.json")).unwrap();
+        assert!(raw.contains("17:00:00.250+02:00"), "requested_at has milliseconds: {raw}");
+        let st = read_status(data, t("2026-12-21T17:02:59+02:00"));
+        assert!(st.request_pending && !st.request_stale);
+        // The host never acted (service stopped): after ~3 minutes it no longer blocks.
+        let late = t("2026-12-21T17:03:02+02:00");
+        let st = read_status(data, late);
+        assert!(!st.request_pending && st.request_stale);
+        request(data, late).unwrap();
+
+        // A request made during a run waits for the run, and its 3 minutes start at the run's end.
+        write(&data.join("state/scheduler.json"), json!({"running": true, "last_started_at": "2026-12-21T17:02:00+02:00"}));
+        request(data, t("2026-12-21T17:03:30+02:00")).unwrap_err();
+        let st = read_status(data, t("2026-12-21T17:09:00+02:00"));
+        assert!(st.running && !st.request_stale);
+        write(
+            &data.join("state/scheduler.json"),
+            json!({"running": false, "last_started_at": "2026-12-21T17:02:00+02:00", "last_finished_at": "2026-12-21T17:09:30+02:00"}),
+        );
+        let st = read_status(data, t("2026-12-21T17:11:00+02:00"));
+        assert!(st.request_pending && !st.request_stale, "1.5 min after the run ended");
+        assert!(read_status(data, t("2026-12-21T17:12:31+02:00")).request_stale);
+    }
+
+    #[test]
+    fn same_second_click_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path();
+        write(
+            &data.join("state/scheduler.json"),
+            json!({"running": false, "last_attempt_at": "2026-12-21T17:05:04+02:00",
+                   "last_check": {"ok": false, "code": "NET_DNS", "at": "2026-12-21T17:05:04+02:00"}}),
+        );
+        let now = t("2026-12-21T17:05:04.600+02:00");
+        request(data, now).unwrap();
+        assert!(read_status(data, now).request_pending, "a click later in the same second is not lost");
     }
 
     #[test]

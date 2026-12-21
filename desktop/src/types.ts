@@ -127,6 +127,8 @@ export interface SchedulerStatus {
   last_attempt_at: string | null;
   /** running was set but is older than the VM limit plus a margin (host crashed). */
   stale_running: boolean;
+  /** A request waited ~3 minutes with no host action (service stopped?); "run now" is allowed. */
+  request_stale: boolean;
 }
 
 export interface LastCheck {
