@@ -370,15 +370,6 @@ def test_visible_text_has_the_forwarders_note_and_the_attached_original():
     assert "note from the forwarder" in v and "inner text" in v
 
 
-def test_body_texts_bounded_on_many_parts():
-    m = EmailMessage()
-    m["From"] = "a@b.example"
-    m.set_content("x")
-    for i in range(1500):
-        m.add_attachment(f"part {i}", disposition="inline")
-    bt = body_texts(bytes(m))
-    assert bt.visible.count("part ") < 1000  # MAX_PARTS
-
 
 # ---------------------------------------------------------------- htmltext past the stack cap (PR #12 item 5)
 

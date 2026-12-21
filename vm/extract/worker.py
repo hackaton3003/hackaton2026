@@ -1,8 +1,12 @@
 """Text extraction worker, run ONLY as a subprocess under rlimits by extract.attachments (PRD AN-6).
 
     python -E -P worker.py <kind> [charset] < bytes  ->  stdout: {"status": "read"|"too_large", "text": "..."}
+    python -E -P worker.py sniff < frames           ->  stdout: {"status": "read", "mimes": [str|null, ...]}
+    (frames: 4-byte big-endian length + bytes, repeated: the head of each attachment, for libmagic)
 
 Text only: no macros, no viewers, no network, no files written. Any exception exits non-zero (status 'error').
+It imports what the kind needs and reads stdin, then installs the seccomp filter (extract/sandbox.py) before it
+parses a single byte: from then on it can't open a file, a socket or a process (PR #12 item 3).
 """
 
 from __future__ import annotations
@@ -163,11 +167,86 @@ def _eml(data: bytes) -> tuple[str, str]:
     return "read", "\n".join(head) + "\n\n" + body_of(msg)
 
 
+# Codecs a mail attachment commonly declares, looked up before the filter (codec modules are lazy imports).
+_CODECS = ("utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "latin-1", "ascii", "cp1252", "cp1255",
+           "cp1256", "iso8859-8", "iso8859-6", "iso8859-15", "koi8-r", "cp1251", "mac-roman", "cp437")
+_WARM_EML = (b"From: a@b.example\r\nSubject: =?utf-8?q?x?=\r\nMIME-Version: 1.0\r\n"
+             b'Content-Type: multipart/alternative; boundary="b"\r\n\r\n'
+             b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n"
+             b"Content-Transfer-Encoding: base64\r\n\r\neA==\r\n--b\r\nContent-Type: text/html; charset=iso-8859-8\r\n"
+             b"Content-Transfer-Encoding: quoted-printable\r\n\r\n<p>x=3D</p>\r\n--b--\r\n")
+
+
+def _prepare(kind: str, charset: str | None) -> None:
+    """Every import the kind needs, before lock_down(): after it no module file can be opened."""
+    import codecs
+    import re  # noqa: F401
+    import zlib  # noqa: F401
+
+    for cs in (*_CODECS, charset):
+        try:
+            if cs:
+                codecs.lookup(cs)
+        except LookupError:
+            pass
+    if kind == "pdf":
+        import pypdf  # noqa: F401
+        from pypdf import filters, generic  # noqa: F401
+        from pypdf.errors import PdfReadError  # noqa: F401
+    elif kind == "docx":
+        import zipfile  # noqa: F401
+
+        import docx  # noqa: F401
+    elif kind == "xlsx":
+        import openpyxl  # noqa: F401
+    elif kind == "html":
+        import forensics.htmltext  # noqa: F401
+    elif kind == "eml":
+        from forensics.attribution import body_of, parse_message
+
+        body_of(parse_message(_WARM_EML)[0])  # loads the email package's lazy header/content modules
+    elif kind == "sniff":
+        try:
+            import magic  # type: ignore[import-not-found]
+
+            magic.from_buffer(b"%PDF-1.4", mime=True)  # opens the magic database now
+        except Exception:  # noqa: BLE001,S110 - no libmagic: sniff answers None, the caller's table decides
+            pass
+
+
+def _sniff(data: bytes) -> tuple[str, list[str | None]]:
+    try:
+        import magic  # type: ignore[import-not-found]  (already imported by _prepare)
+    except Exception:  # noqa: BLE001
+        magic = None
+    mimes: list[str | None] = []
+    pos = 0
+    while pos + 4 <= len(data) and len(mimes) < 1000:
+        n = int.from_bytes(data[pos : pos + 4], "big")
+        chunk, pos = data[pos + 4 : pos + 4 + n], pos + 4 + n
+        found = None
+        if magic is not None:
+            try:
+                found = magic.from_buffer(chunk[:65536], mime=True) or None
+            except Exception:  # noqa: BLE001
+                found = None
+        mimes.append(found[:200] if isinstance(found, str) else None)
+    return "read", mimes
+
+
 def main(argv: list[str]) -> int:
     sys.path[:0] = [str(Path(__file__).resolve().parents[1])]  # vm/ root, for forensics.*
     kind = argv[1]
     charset = argv[2] if len(argv) > 2 and argv[2] else None
+    _prepare(kind, charset)
     data = sys.stdin.buffer.read()
+    from extract.sandbox import lock_down
+
+    lock_down()  # no file, socket or process from here on; raises (exit != 0) if it can't be installed
+    if kind == "sniff":
+        status, mimes = _sniff(data)
+        sys.stdout.write(json.dumps({"status": status, "mimes": mimes}))
+        return 0
     if kind == "pdf":
         status, text = _pdf(data)
     elif kind == "docx":

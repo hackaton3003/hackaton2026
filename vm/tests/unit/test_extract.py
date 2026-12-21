@@ -299,11 +299,11 @@ def test_run_worker_timeout_never_above_the_cap(monkeypatch):
 
     seen = []
 
-    def fake_run(cmd, **kw):
-        seen.append(kw["timeout"])
-        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+    def fake_spawn(cmd, data, timeout):
+        seen.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
 
-    monkeypatch.setattr(ex.subprocess, "run", fake_run)
+    monkeypatch.setattr(ex, "_spawn", fake_spawn)
     assert ex.run_worker("text", b"x", timeout=99) == ("not_read_too_large", "")
     assert ex.run_worker("text", b"x", timeout=3.5)[0] == "not_read_too_large"
     assert seen == [ex.TIMEOUT_S, 3.5]
@@ -324,3 +324,59 @@ def test_defer_false_marks_not_read_instead_of_raising(monkeypatch):
     atts = _two_txt()
     ex.extract_all(atts, clock=lambda: next(t), deadline=30.0, defer=False)
     assert [a.text_status for a in atts] == ["read", "not_read_too_large"]
+
+
+# ---------------------------------------------------------------- sandbox (PR #12 item 3, security L7)
+
+_PROBE = """
+import json, os, socket, sys
+sys.path[:0] = [sys.argv[1]]
+from extract.sandbox import lock_down
+sys.stdin.buffer.read()
+lock_down()
+res = {}
+def probe(name, fn):
+    try:
+        fn()
+        res[name] = "allowed"
+    except (OSError, RuntimeError):
+        res[name] = "denied"
+probe("read_token", lambda: open(sys.argv[2]).read())
+probe("socket", lambda: socket.socket())
+probe("unlink", lambda: os.unlink(sys.argv[3]))
+probe("create", lambda: open(sys.argv[3] + ".new", "w"))
+probe("signal_parent", lambda: os.kill(os.getppid(), 0))
+probe("fork", lambda: os.fork())
+probe("exec", lambda: os.execv("/bin/true", ["true"]))
+sys.stdout.write(json.dumps(res))
+"""
+
+
+def test_worker_sandbox_denies_token_network_files_and_processes(tmp_path):
+    import json
+    from pathlib import Path
+
+    token = tmp_path / "fake-oauth.json"  # stands in for the token mounted at /secrets
+    token.write_text('{"refresh_token": "x"}')
+    done = tmp_path / "DONE"
+    done.write_text("")
+    probe = tmp_path / "probe.py"
+    probe.write_text(_PROBE)
+    vm = str(Path(ex.__file__).resolve().parents[1])
+    rc, out, err = ex._spawn([ex.sys.executable, "-E", "-P", str(probe), vm, str(token), str(done)], b"", 10)
+    assert rc == 0, err[-500:]
+    assert set(json.loads(out).values()) == {"denied"}, out
+    assert done.exists() and not (tmp_path / "DONE.new").exists()
+
+
+def test_worker_still_reads_text_under_the_sandbox():
+    assert ex.run_worker("text", "שלום evacuate".encode()) == ("read", "שלום evacuate")
+
+
+def test_sniff_runs_in_the_worker_and_falls_back_to_the_table(monkeypatch):
+    monkeypatch.setattr(ex, "HAVE_MAGIC", True)  # run the worker even where python-magic isn't installed
+    got = ex.sniff_all([b"%PDF-1.4 x", b"\x89PNG\r\n\x1a\n...", b"plain words"])
+    assert got[0] == "application/pdf" and got[1] == "image/png"  # libmagic in the worker, or the table
+    monkeypatch.setattr(ex, "_spawn", lambda *a, **k: (_ for _ in ()).throw(OSError("no worker")))
+    assert ex.sniff_all([b"%PDF-1.4 x"]) == ["application/pdf"]  # table only
+

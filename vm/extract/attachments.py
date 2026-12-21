@@ -9,11 +9,13 @@ attachments are collected, their body is the mail text (forensics).
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import mimetypes
 import os
 import re
 import resource
+import signal
 import subprocess
 import sys
 import time
@@ -74,16 +76,34 @@ def sanitize_name(name: str | None, mime: str | None, idx: int) -> str:
     return name
 
 
-def sniff(data: bytes) -> str | None:
-    """libmagic if present (it is in the image), else a small signature table."""
-    try:
-        import magic  # type: ignore[import-not-found]
+SNIFF_HEAD = 65536  # bytes of each attachment libmagic looks at
+SNIFF_TIMEOUT_S = 5.0
+# Only looked up, never imported here: a machine without python-magic (a dev PC) skips the sniff worker run.
+HAVE_MAGIC = importlib.util.find_spec("magic") is not None
 
-        found = magic.from_buffer(data[:65536], mime=True)
-    except Exception:  # noqa: BLE001 - no libmagic on this machine: fall back
-        found = None
-    if found:
-        return found
+
+def sniff_all(datas: list[bytes], deadline: float | None = None) -> list[str | None]:
+    """libmagic MIME types, one sandboxed worker run for all of a mail's attachments (libmagic parses hostile
+    bytes, so it runs only in the worker, never here). Falls back to sniff()'s signature table per attachment
+    when the worker or libmagic gives nothing. Never raises."""
+    if not datas:
+        return []
+    timeout = SNIFF_TIMEOUT_S if deadline is None else min(SNIFF_TIMEOUT_S, deadline - time.monotonic())
+    mimes: list[str | None] = [None] * len(datas)
+    if HAVE_MAGIC and timeout >= MIN_WORKER_S:
+        frames = b"".join(len(d[:SNIFF_HEAD]).to_bytes(4, "big") + d[:SNIFF_HEAD] for d in datas)
+        try:
+            rc, out, _ = _spawn(_worker_cmd("sniff", None), frames, timeout)
+            got = json.loads(out.decode("utf-8")).get("mimes") if rc == 0 else None
+            if isinstance(got, list) and len(got) == len(datas):
+                mimes = [m[:200] if isinstance(m, str) and m else None for m in got]
+        except (subprocess.TimeoutExpired, OSError, ValueError, UnicodeDecodeError, AttributeError):
+            pass
+    return [m or sniff(d) for m, d in zip(mimes, datas, strict=True)]
+
+
+def sniff(data: bytes) -> str | None:
+    """A small signature table, pure Python: the fallback when libmagic (sniff_all) gives nothing."""
     head = data[:16]
     sigs = (
         (b"%PDF-", "application/pdf"), (b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
@@ -154,7 +174,7 @@ def collect(raw: bytes, extract_text: bool = True, deadline: float | None = None
     deadline: a time.monotonic() value for the whole run. If it cuts extraction, raises ExtractDeadline when
     defer is True, else marks the rest not_read_too_large (a mail is deferred at most once)."""
     msg, full = parse_message(raw)
-    out: list[AttachmentInfo] = []
+    found: list[tuple[Message, bytes, str | None]] = []
     charsets: list[str | None] = []
     for part in (iter_parts(msg) if full else []):
         if not _is_attachment(part):
@@ -169,8 +189,15 @@ def collect(raw: bytes, extract_text: bool = True, deadline: float | None = None
             declared = part.get_content_type().lower()[:200] if part.get("Content-Type") else None
         except Exception:  # noqa: BLE001
             declared = None
-        sniffed = sniff(data)
-        idx = len(out)
+        found.append((part, data, declared))
+        try:
+            cs = part.get_content_charset()
+        except Exception:  # noqa: BLE001
+            cs = None
+        charsets.append(cs if cs and _CHARSET.match(cs) else None)
+    sniffed_all = sniff_all([data for _, data, _ in found], deadline=deadline)
+    out: list[AttachmentInfo] = []
+    for idx, ((part, data, declared), sniffed) in enumerate(zip(found, sniffed_all, strict=True)):
         out.append(
             AttachmentInfo(
                 idx=idx,
@@ -184,11 +211,6 @@ def collect(raw: bytes, extract_text: bool = True, deadline: float | None = None
                 text_status="not_read_type",
             )
         )
-        try:
-            cs = part.get_content_charset()
-        except Exception:  # noqa: BLE001
-            cs = None
-        charsets.append(cs if cs and _CHARSET.match(cs) else None)
     if extract_text:
         extract_all(out, charsets, deadline=deadline, defer=defer)
     return out
@@ -247,31 +269,53 @@ def _limits() -> None:  # pragma: no cover - runs in the child
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))  # no child processes or threads (seccomp denies them too)
+
+
+_ENV = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
+
+
+def _worker_cmd(kind: str, charset: str | None) -> list[str]:
+    return [sys.executable, "-E", "-P", str(WORKER), kind, charset or ""]
+
+
+def _spawn(cmd: list[str], data: bytes, timeout: float) -> tuple[int, bytes, bytes]:
+    """Run the worker in its own session under rlimits; on timeout kill its whole process group, then raise
+    subprocess.TimeoutExpired. Raises OSError/ValueError if it can't start."""
+    p = subprocess.Popen(  # noqa: S603 - fixed argv, no shell; data goes through stdin
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ENV,
+        preexec_fn=_limits, start_new_session=True,  # noqa: PLW1509
+    )
+    try:
+        out, err = p.communicate(data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        p.communicate()
+        raise
+    return p.returncode, out, err
 
 
 def run_worker(kind: str, data: bytes, charset: str | None = None,
                timeout: float = TIMEOUT_S) -> tuple[TextStatus, str]:
     """Run extract/worker.py under rlimits with a wall-clock timeout (at most TIMEOUT_S). Never raises."""
-    env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
     if charset and not _CHARSET.match(charset):
         charset = None
-    cmd = [sys.executable, "-E", "-P", str(WORKER), kind, charset or ""]
     try:
-        p = subprocess.run(  # noqa: S603 - fixed argv, no shell; data goes through stdin
-            cmd, input=data, capture_output=True, timeout=min(TIMEOUT_S, timeout), env=env,
-            preexec_fn=_limits, check=False,  # noqa: PLW1509
-        )
+        rc, stdout, stderr = _spawn(_worker_cmd(kind, charset), data, min(TIMEOUT_S, timeout))
     except subprocess.TimeoutExpired:
         return "not_read_too_large", ""
     except (OSError, ValueError):
         return "error", ""
-    if p.returncode != 0:
+    if rc != 0:
         # Killed by the CPU limit (SIGXCPU/SIGKILL) or out of memory counts as over the limit.
-        if p.returncode in (-9, -24) or b"MemoryError" in p.stderr[-2000:]:
+        if rc in (-9, -24) or b"MemoryError" in stderr[-2000:]:
             return "not_read_too_large", ""
         return "error", ""
     try:
-        res = json.loads(p.stdout.decode("utf-8"))
+        res = json.loads(stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return "error", ""
     if res.get("status") == "too_large":

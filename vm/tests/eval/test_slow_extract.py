@@ -44,3 +44,29 @@ def test_docx_xlsx_html_eml_text():
     assert "cell\t42" in b.text
     assert "seen" in c.text and "unseen" not in c.text
     assert "nested body" in e.text
+
+
+def test_worker_timeout_kills_the_whole_process_group(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    import time
+
+    import pytest
+
+    slow = tmp_path / "slow.py"
+    slow.write_text("import time\ntime.sleep(30)\n")
+    killed = []
+    real = ex.os.killpg
+
+    def killpg(pgid, sig):
+        killed.append((pgid, sig))
+        real(pgid, sig)
+
+    monkeypatch.setattr(ex.os, "killpg", killpg)
+    t = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        ex._spawn([ex.sys.executable, str(slow)], b"", 1.0)
+    assert time.monotonic() - t < 5
+    assert len(killed) == 1 and killed[0][1] == signal.SIGKILL
+    with pytest.raises(ProcessLookupError):
+        real(killed[0][0], 0)  # its own session's group, and it is gone
