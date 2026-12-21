@@ -325,3 +325,105 @@ def test_operator_tz(monkeypatch):
     for bad in ("", ":/etc/localtime", "No/Such_Zone"):
         monkeypatch.setenv("TZ", bad)
         assert main.operator_tz() is None
+
+
+# ---------------------------------------------------------------- 99a3ba9: poison mail, RunTimeout, logs, TZ
+
+MAILTEXT = "MAILTEXT-MAIL-TEXT-7731"
+POISON = (b"From: Dana Levi <dana@example.org>\r\nTo: inbox@example.org\r\nSubject: " + MAILTEXT.encode()
+          + b"\r\nDate: Mon, 21 Dec 2026 09:00:00 +0200\r\n\r\nPlease EVACUATE the building. " + MAILTEXT.encode()
+          + b"\r\n")
+
+
+@pytest.fixture
+def poison_env(env, tmp_path, monkeypatch):
+    fx = tmp_path / "fx"
+    (fx / "eml").mkdir(parents=True)
+    (fx / "eml" / "900-poison.eml").write_bytes(POISON)
+    (fx / "eml" / "100-fine.eml").write_bytes(POISON.replace(b"EVACUATE", b"visit"))
+    monkeypatch.setenv("FIXTURES_DIR", str(fx))
+    real = main.attribute
+
+    def attribute(raw, internal_date, tz=None):
+        if b"EVACUATE" in raw:
+            raise ValueError(f"parser broke on {MAILTEXT}")
+        return real(raw, internal_date, tz=tz)
+
+    monkeypatch.setattr(main, "attribute", attribute)
+    return env
+
+
+def test_poison_mail_stored_as_failed_with_keywords_and_seen(poison_env, monkeypatch, capsys):
+    out = poison_env["out"]
+    main.run()
+    assert rows(out, "SELECT result FROM run_info") == [("ok",)]
+    states = dict(rows(out, "SELECT gmail_id, analysis_state FROM mail"))
+    assert states == {"900-poison": "failed", "100-fine": "analyzed"}
+    assert rows(out, "SELECT person_email FROM mail WHERE gmail_id='900-poison'") == [("dana@example.org",)]
+    assert rows(out, "SELECT count(*) FROM keyword_hit WHERE mail_gmail_id='900-poison'")[0][0] >= 1  # IMP-3
+    assert rows(out, "SELECT count(*) FROM mail_trigger WHERE mail_gmail_id='900-poison' AND type='keyword'") \
+        == [(1,)]
+    assert (out / rows(out, "SELECT raw_path FROM mail WHERE gmail_id='900-poison'")[0][0]).read_bytes() == POISON
+    assert poison_env["calls"] == ["100-fine"]  # never analyzed
+    state = json.loads((out / "state.json").read_text())
+    assert "900-poison" in state["seen_ids"] and state["pending_ids"] == []
+
+    # next run: not retried
+    (poison_env["tmp"] / "state").mkdir()
+    (poison_env["tmp"] / "state" / "state.json").write_text(json.dumps(state))
+    out2 = poison_env["tmp"] / "out2"
+    out2.mkdir()
+    monkeypatch.setattr(main, "OUT", out2)
+    main.run()
+    assert rows(out2, "SELECT count(*) FROM mail") == [(0,)]
+    assert MAILTEXT not in capsys.readouterr().err  # L2: no mail text in logs
+
+
+def test_poison_mail_minimal_row_fails_too(poison_env, monkeypatch, capsys):
+    def broken(*a, **kw):
+        raise OSError(MAILTEXT)
+
+    monkeypatch.setattr(main, "write_minimal", broken)
+    main.run()
+    out = poison_env["out"]
+    assert rows(out, "SELECT result FROM run_info") == [("ok",)]
+    assert dict(rows(out, "SELECT gmail_id, analysis_state FROM mail")) == {"100-fine": "analyzed"}
+    assert "900-poison" in json.loads((out / "state.json").read_text())["seen_ids"]
+    err = capsys.readouterr().err
+    assert "minimal row failed too id=900-poison (OSError)" in err and MAILTEXT not in err
+
+
+def test_run_timeout_is_not_swallowed(env, monkeypatch):
+    assert issubclass(main.RunTimeout, BaseException) and not issubclass(main.RunTimeout, Exception)
+
+    def killed(mail, ctx):
+        raise main.RunTimeout()
+
+    monkeypatch.setattr(main, "analyze", killed)
+    main.run()
+    out = env["out"]
+    assert rows(out, "SELECT result, error_code FROM run_info") == [("error", "TIMEOUT")]
+    assert rows(out, "SELECT count(*) FROM mail WHERE analysis_state='failed'") == [(0,)]  # not stored as poison
+    assert not (out / "state.json").exists()
+    assert_done_last(out)
+
+
+def test_run_failure_log_has_no_mail_text(env, monkeypatch, capsys):
+    def boom(cfg):
+        raise ValueError(MAILTEXT)
+
+    monkeypatch.setattr(main, "load_keywords", boom)
+    main.run()
+    assert rows(env["out"], "SELECT result, error_code, error_message FROM run_info") == [
+        ("error", "INTERNAL", "ValueError")]
+    err = capsys.readouterr().err
+    assert "run failed (ValueError)" in err and MAILTEXT not in err and "Traceback" not in err
+
+
+def test_bad_tz_warns(monkeypatch, capsys):
+    monkeypatch.setenv("TZ", "No/Such_Zone")
+    assert main.operator_tz() is None
+    assert "TZ does not resolve" in capsys.readouterr().err
+    monkeypatch.setenv("TZ", "Asia/Jerusalem")
+    main.operator_tz()
+    assert capsys.readouterr().err == ""
