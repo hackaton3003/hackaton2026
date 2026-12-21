@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import sqlite3
 import sys
 import time
-import traceback
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -26,8 +26,8 @@ from analyze.config import load_operator_context, load_settings
 from analyze.llm import AnalysisFailed, OllamaUnavailable, analyze
 from extract.attachments import collect
 from fetch.source import STATE_FILE, GmailReauthError, MailSource, load_state, make_source
-from forensics.attribution import attribute
-from forensics.model import MailForAnalysis
+from forensics.attribution import UNKNOWN, attribute, headers_text, parse_address, week_start_of
+from forensics.model import Attribution, MailForAnalysis
 from rules.match import load_areas, load_keywords, match_areas, match_keywords
 from runout.writer import create_db, iso, write_done, write_files, write_mail, write_run_info, write_state
 from sty.features import compute_style
@@ -40,8 +40,14 @@ WRITE_DEADLINE_S = 510.0  # past this, mails are carried over without rows (host
 MIN_ANALYSIS_S = 60.0  # don't start an analysis that can't finish before the deadline
 
 
-class RunTimeout(Exception):
-    """SIGTERM from the host's timeout."""
+class RunTimeout(BaseException):
+    """SIGTERM from the host's timeout. BaseException, so no broad `except Exception` can swallow it."""
+
+
+def log(what: str, e: BaseException | None = None, gmail_id: str | None = None) -> None:
+    """stderr goes to journald: exception type and mail id only, never messages or frames (mail text)."""
+    print(f"mailvm: {what}" + (f" id={gmail_id}" if gmail_id else "") + (f" ({type(e).__name__})" if e else ""),
+          file=sys.stderr)
 
 
 def operator_tz() -> tzinfo | None:
@@ -52,6 +58,7 @@ def operator_tz() -> tzinfo | None:
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
+        log("TZ does not resolve; using the process zone")
         return None
 
 
@@ -92,7 +99,7 @@ def run(clock=time.monotonic) -> int:
     except RunTimeout:
         result, code, message = "error", "TIMEOUT", "run stopped by the host timeout"
     except Exception as e:  # noqa: BLE001 - every failure still ends with run_info + DONE
-        traceback.print_exc(file=sys.stderr)
+        log("run failed", e)
         result, code, message = "error", "INTERNAL", f"{type(e).__name__}"[:200]
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -153,12 +160,18 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
                        style_features=style, keyword_hits=kw_hits, area_hits=area_hits,
                        distress_threshold=distress_threshold)
             conn.commit()
-        except (GmailReauthError, RunTimeout):
+        except GmailReauthError:
             raise
-        except Exception:  # noqa: BLE001 - one bad mail must not sink the run; retried next run
+        except Exception as e:  # noqa: BLE001 - one bad mail must not sink the run, or hide: store it as failed
             conn.rollback()
-            traceback.print_exc(file=sys.stderr)
-            out.pending_ids.append(fm.gmail_id)
+            log("mail processing failed, stored as failed", e, fm.gmail_id)
+            out.done_ids.append(fm.gmail_id)
+            try:
+                write_minimal(conn, fm, keywords=keywords, tz=tz, distress_threshold=distress_threshold)
+                conn.commit()
+            except Exception as e2:  # noqa: BLE001
+                conn.rollback()
+                log("minimal row failed too", e2, fm.gmail_id)
             continue
 
         if state == "pending_analysis":
@@ -170,9 +183,31 @@ def process(conn: sqlite3.Connection, src: MailSource, fetched, *, keywords: lis
                 src.mark_read(fm.gmail_id)  # IN-2: only after the analysis is stored
             except GmailReauthError:
                 raise
-            except Exception:  # noqa: BLE001 - stays UNREAD in Gmail; nothing else depends on it
-                traceback.print_exc(file=sys.stderr)
+            except Exception as e:  # noqa: BLE001 - stays UNREAD in Gmail; nothing else depends on it
+                log("mark_read failed", e, fm.gmail_id)
     return out
+
+
+def write_minimal(conn: sqlite3.Connection, fm, *, keywords: list[str], tz: tzinfo | None,
+                  distress_threshold: int) -> None:
+    """A mail that broke parsing: raw eml kept, top From if cheaply found, a bounded best-effort body,
+    analysis_state 'failed', keyword rules still applied (IMP-3), so it is visible and can still warn."""
+    raw = fm.raw
+    m = re.search(rb"\r?\n\r?\n", raw[:1_000_000])
+    head, body = (raw[: m.start()], raw[m.end():]) if m else (raw[:1_000_000], b"")
+    fm_from = re.search(rb"(?im)^from:[^\r\n]{0,300}", head)
+    person, name = parse_address(fm_from.group(0)[5:].decode("utf-8", "replace")) if fm_from else (UNKNOWN, None)
+    when = (datetime.fromtimestamp(fm.internal_date / 1000, UTC) if fm.internal_date else datetime.now(UTC))
+    local = when.astimezone(tz) if tz else when.astimezone()
+    text = body[:200_000].decode("utf-8", errors="replace")
+    attribution = Attribution(person_email=person, display_name_hint=name, via_account=None, method="direct",
+                              original_sent_at=local, date_source="gmail_internal", week_start=week_start_of(local),
+                              subject="", headers_text=headers_text(raw), body_text=text)
+    raw_path, _ = write_files(OUT, fm.gmail_id, raw, [])
+    write_mail(conn, gmail_id=fm.gmail_id, internal_date=fm.internal_date, attribution=attribution, attachments=[],
+               raw_path=raw_path, attachment_paths=[], analysis_state="failed", analysis=None, model=None,
+               analyzed_at=None, style_features=None, keyword_hits=match_keywords(text, keywords), area_hits=[],
+               distress_threshold=distress_threshold)
 
 
 if __name__ == "__main__":
