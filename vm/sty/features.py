@@ -71,14 +71,22 @@ _GREETINGS = (
     # Arabic (harakat already stripped)
     "السلام عليكم", "سلام", "مرحبا", "مرحبًا", "أهلا", "اهلا", "صباح الخير", "مساء الخير", "عزيزي", "عزيزتي", "تحية طيبة",
 )
-_SIGNOFFS = (
+# Closing phrases that may be followed by a name on the same line ("בברכה, נועה").
+_SIGNOFFS_STRONG = (
     # Hebrew
-    "בברכה", "בברכת", "בתודה", "תודה", "להתראות", "שלך", "שלכם", "בהוקרה", "ביי", "המשך יום טוב", "יום טוב",
+    "בברכה", "בברכת", "בהוקרה", "בתודה מראש", "להתראות",
     # English
-    "best regards", "kind regards", "warm regards", "regards", "best", "all the best", "thanks", "thank you",
-    "many thanks", "cheers", "sincerely", "yours", "br", "talk soon",
+    "best regards", "kind regards", "warm regards", "regards", "all the best", "sincerely", "cheers",
+    "yours sincerely", "yours truly",
     # Arabic
-    "مع خالص التحية", "مع التحية", "مع تحياتي", "تحياتي", "مع الشكر", "شكرا", "وشكرا", "مع السلامة", "دمتم بخير",
+    "مع خالص التحية", "مع التحية", "مع تحياتي", "تحياتي", "مع الشكر", "مع السلامة", "دمتم بخير",
+)
+# Everyday words that also open ordinary sentences ("Best time is now.", "Thanks, got it."):
+# a sign-off only when the line is the phrase alone, optionally ending in punctuation.
+_SIGNOFFS_WEAK = (
+    "תודה", "תודה רבה", "בתודה", "שלך", "שלכם", "ביי", "יום טוב", "המשך יום טוב",
+    "best", "yours", "thanks", "thank you", "many thanks", "br", "talk soon", "thx",
+    "شكرا", "وشكرا", "شكرا جزيلا",
 )
 
 
@@ -88,18 +96,33 @@ def _phrase_re(phrases: tuple[str, ...]) -> re.Pattern[str]:
 
 
 _GREETING_RE = _phrase_re(_GREETINGS)
-_SIGNOFF_RE = _phrase_re(_SIGNOFFS)
+_SIGNOFF_STRONG_RE = _phrase_re(_SIGNOFFS_STRONG)
+_SIGNOFF_WEAK_RE = _phrase_re(_SIGNOFFS_WEAK)
 _DASH_SIG_RE = re.compile(r"(?:^|\s)[-\u2013\u2014~]\s?[^\W\d_]{1,20}\.?\s*$")
-_SIGNOFF_MAX_WORDS = 5
+_SENT_END_RE = re.compile(r"[.!?\u061F:;]")
+_NAME_MAX_WORDS = 3
 
 
 def _norm_line(line: str) -> str:
     return line.strip().casefold()
 
 
+def _is_name_like(rest: str) -> bool:
+    """A signature name: at most 3 words, no sentence punctuation."""
+    return len(_WORD_RE.findall(rest)) <= _NAME_MAX_WORDS and not _SENT_END_RE.search(rest)
+
+
 def _is_signoff_line(line: str) -> bool:
     n = _norm_line(line)
-    return bool(_SIGNOFF_RE.match(n)) and len(_WORD_RE.findall(n)) <= _SIGNOFF_MAX_WORDS
+    m = _SIGNOFF_WEAK_RE.match(n)
+    if m and not _WORD_RE.search(n[m.end():]):
+        return True  # the phrase alone: "Thanks,", "תודה", "best"
+    m = _SIGNOFF_STRONG_RE.match(n)
+    return bool(m) and _is_name_like(n[m.end():])  # "Best regards,", "בברכה, נועה"
+
+
+def _nl(s: str) -> str:
+    return s.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _send_hour(sent_at: datetime) -> float:
@@ -134,21 +157,26 @@ def compute_style(text: str, sent_at: datetime) -> dict[str, float]:
         return out
 
     whole = total_len <= _CAP
-    raw = text[start:start + _CAP]
+    # Line endings are normalized first, so CRLF and LF bodies give the same features.
+    raw = _nl(text[start:end] if whole else text[start:start + _CAP])
     n = len(raw)  # rates are per character of the body as written (marks included)
-    sample = _MARKS_RE.sub("", raw.replace("\r\n", "\n").replace("\r", "\n"))
-    tail = sample if whole else _MARKS_RE.sub("", text[end - _TAIL:end].replace("\r\n", "\n").replace("\r", "\n"))
+    total_len = n if whole else total_len - text.count("\r\n", start, end)
+    sample = _MARKS_RE.sub("", raw)
+    tail = sample if whole else _MARKS_RE.sub("", _nl(text[end - _TAIL:end]))
 
     lines = [ln for ln in sample.split("\n") if ln.strip()]
     tail_lines = [ln for ln in tail.split("\n") if ln.strip()]
 
     has_greeting = bool(lines) and bool(_GREETING_RE.match(_norm_line(lines[0])))
 
-    # Sign-off: a short closing line among the last 3, or a dash signature at the very end.
+    # Sign-off: scanning back over the last 3 lines, a closing line followed only by
+    # name-like lines ("Best regards," / "Maya Cohen"), or a dash signature at the end.
     signoff_at = None  # index into tail_lines where the sign-off block starts
-    for i in range(max(0, len(tail_lines) - 3), len(tail_lines)):
+    for i in range(len(tail_lines) - 1, max(-1, len(tail_lines) - 4), -1):
         if _is_signoff_line(tail_lines[i]):
             signoff_at = i
+            break
+        if not _is_name_like(tail_lines[i]):
             break
     dash_sig = bool(tail_lines) and bool(_DASH_SIG_RE.search(tail_lines[-1]))
     has_signoff = signoff_at is not None or dash_sig

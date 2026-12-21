@@ -190,6 +190,42 @@ def test_deterministic():
     assert style(NOA) == style(NOA)
 
 
+def test_signoff_not_greedy_on_ordinary_sentences():
+    out = style("Best time is now.")
+    assert out["has_signoff"] == 0.0 and out["avg_sentence_len"] == 4.0
+    out = style("Thanks, got it.\nWill send tomorrow.\nDan")
+    assert out["has_signoff"] == 0.0 and out["avg_sentence_len"] > 0
+    assert style("Yours is on the desk.")["has_signoff"] == 0.0
+    assert style("תודה שהזכרת, אטפל בזה מחר.")["has_signoff"] == 0.0
+    assert style("שלך הספר על השולחן.")["has_signoff"] == 0.0
+    assert style("Regards to your family, see you monday.")["has_signoff"] == 0.0
+
+
+def test_signoff_standalone_or_with_name():
+    assert style("done.\nBest,\nDan")["has_signoff"] == 1.0
+    assert style("done.\nThanks!")["has_signoff"] == 1.0
+    assert style("done.\nyours,\nDan")["has_signoff"] == 1.0
+    assert style("הכל בסדר.\nבברכה, נועה")["has_signoff"] == 1.0
+    assert style("تم.\nمع خالص التحية، سامي")["has_signoff"] == 1.0
+    out = style("Thanks,\nthe report is due friday.\nok")
+    assert out["has_signoff"] == 0.0
+
+
+def test_signoff_block_excluded_from_sentences():
+    assert style("the report is ready now.\nBest regards,\nMaya Cohen")["avg_sentence_len"] == 5.0
+
+
+def test_crlf_equals_lf():
+    for text in (NOA, SAMI, MAYA, AVI, "a\nb", "line one!\n\nline two?\n"):
+        assert style(text.replace("\n", "\r\n")) == style(text)
+    assert style("a\r\nb")["newline_rate"] == pytest.approx(1 / 3)
+
+
+def test_crlf_equals_lf_huge():
+    big = (MAYA + "\n") * 300
+    assert style(big.replace("\n", "\r\n"))["char_len"] == style(big)["char_len"]
+
+
 def test_signoff_in_last_lines_only():
     assert style("thanks for the help yesterday.\nthe report is attached and ready.\nmore later today.\nok")["has_signoff"] == 0.0
     assert style("the report is ready.\nThanks,\nDan")["has_signoff"] == 1.0
