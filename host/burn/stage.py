@@ -254,7 +254,10 @@ def validate(plan: dict, data_dir: Path) -> list[tuple[str, Path, tuple, str]]:
             ext = name[len(stem) + 1:] if name.startswith(stem + ".") else None
             plain = ext is not None and EXT_RE.fullmatch(ext) and ext != "eml" and ext not in WINDOWS_ACTIVE
             neutral = ext is not None and ext.endswith(".bin") and ext[:-4] in WINDOWS_ACTIVE   # BRN-11
-            if not (name == stem or plain or neutral):
+            # no extension of its own, but the person's name may end in one ("Dan.exe"): then .bin as well
+            tail_active = "." in stem and stem.rsplit(".", 1)[1].lower() in WINDOWS_ACTIVE
+            bare = (name == stem and not tail_active) or (tail_active and name == stem + ".bin")
+            if not (bare or plain or neutral):
                 raise PlanError(f"attachment name {name!r} should be {stem}[.ext] (numbered across the disc; "
                                 f"ext [a-z0-9]{{1,10}}, not eml; Windows-active extensions end in .bin)")
             if sanitize(name) != name or has_control(name):

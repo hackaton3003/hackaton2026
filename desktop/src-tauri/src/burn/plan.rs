@@ -312,6 +312,10 @@ fn attachment_name(a: &SrcAttachment, n: usize, person_name: &str) -> String {
         // BRN-11: kept, but Windows must not open, run or fetch icons for it: ".bin" after the extension
         Some(e) if is_windows_active(&e) => format!("{}{n}From{person_name}.{e}.bin", a.type_group),
         Some(e) => format!("{}{n}From{person_name}.{e}", a.type_group),
+        // no extension of its own: the name must not end in one Windows acts on either ("Dan.exe")
+        None if person_name.rsplit_once('.').is_some_and(|(_, last)| is_windows_active(&last.to_lowercase())) => {
+            format!("{}{n}From{person_name}.bin", a.type_group)
+        }
         None => format!("{}{n}From{person_name}", a.type_group),
     }
 }
@@ -429,6 +433,13 @@ mod tests {
             assert!(is_windows_active(e), "{e}");
         }
         assert!(!is_windows_active("pdf") && !is_windows_active("bin") && !is_windows_active("URL"));
+    }
+
+    #[test]
+    fn a_person_name_ending_in_a_windows_extension_gets_bin_too() {
+        let mails = vec![mail("a", "2026-12-14T10:00:00+02:00", vec![att(0, "noext", "File", 1), att(1, "x.pdf", "PDF", 1)])];
+        let p = plan_week(Some("Dan.EXE"), mails, PAYLOAD_LIMIT).unwrap();
+        assert_eq!(names(&p.discs[0]), ["File1FromDan.EXE.bin", "PDF1FromDan.EXE.pdf"]);
     }
 
     #[test]

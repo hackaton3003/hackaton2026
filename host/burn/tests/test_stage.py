@@ -476,6 +476,16 @@ class PlanTest(unittest.TestCase):
         a = {"type_group": "File", "name": f"File1From{NAME}.pdf.bin", "src": self.src("b2"), "size": 10}
         self.bad(self.plan(mails=[dict(MAILS[1], attachments=[a])]), "should be")
 
+    def test_a_person_name_ending_in_a_windows_extension_needs_bin_too(self):
+        # "Dan.exe" is a valid name; an attachment with no extension of its own would end in ".exe"
+        person = "Dan.EXE"
+        for good, bad in ((f"File1From{person}.bin", f"File1From{person}"), (f"File1From{person}.pdf", None)):
+            a = {"type_group": "File", "name": good, "src": self.src("b2"), "size": 10}
+            stage.validate(self.plan(mails=[dict(MAILS[1], attachments=[a])], person_name=person), self.data)
+            if bad:
+                b = {"type_group": "File", "name": bad, "src": self.src("b2"), "size": 10}
+                self.bad(self.plan(mails=[dict(MAILS[1], attachments=[b])], person_name=person), "should be")
+
     def test_the_bin_name_is_the_one_on_the_txt_line(self):
         a = {"type_group": "File", "name": f"File1From{NAME}.url.bin", "src": self.src("b2"), "size": 10}
         mail = dict(MAILS[1], attachments=[a])

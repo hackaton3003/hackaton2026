@@ -221,14 +221,18 @@ fn write_plan(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Is a `burn.sh` still running on this plan? An app that crashed leaves its burn.sh running (it has its
 /// own process group), and that burn.sh is still writing a disc from this plan and work dir. burn.sh is
-/// started as `bash burn.sh <plan>`, so any process with the plan's path as an argument is it.
+/// started as `bash burn.sh <plan>`: a process whose argument just before the plan is a `burn.sh` is it
+/// (a `tail -f` or an editor on the plan file is not).
 pub fn plan_in_use(plan: &Path) -> bool {
     let want = plan.as_os_str().as_encoded_bytes();
     let Ok(procs) = std::fs::read_dir("/proc") else { return false };
     procs.flatten().any(|p| {
         p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
             && std::fs::read(p.path().join("cmdline"))
-                .is_ok_and(|c| c.split(|b| *b == 0).skip(1).any(|arg| arg == want))
+                .is_ok_and(|c| {
+                    let args: Vec<&[u8]> = c.split(|b| *b == 0).collect();
+                    args.windows(2).any(|w| w[1] == want && w[0].ends_with(b"burn.sh"))
+                })
     })
 }
 
@@ -483,12 +487,11 @@ impl Burner {
             return Err("busy: another burn.sh is still running".into());
         }
 
-        // A normal start burns a new disc: a written disc that still waits for its read-back (reinsert_disc)
-        // is let go, and only `verify` ever reads it back.
-        if let Some(p) = inner.pending.take() {
-            remove_plan(&p.plan);
-        }
-        clean_stale(&dir, None);
+        // The written disc that waits for its read-back (reinsert_disc) is kept until this start has a plan
+        // and is about to run: a start that fails first (a re-burn to confirm, an unknown week) must not
+        // cost the operator the disc.
+        let waiting = inner.pending.as_ref().map(|p| p.plan.clone());
+        clean_stale(&dir, waiting.as_deref());
 
         let (started, plan_path, mail_ids) = {
             let conn = db(env)?;
@@ -520,6 +523,10 @@ impl Burner {
             inner.session = Some(Session { email: email.into(), week_start: week_start.into(), since, reburn, at: Instant::now() });
             (started, path, mail_ids)
         };
+        // A normal start burns a new disc: the waiting disc is let go, and only `verify` ever reads it back.
+        if let Some(p) = inner.pending.take() {
+            remove_plan(&p.plan);
+        }
         self.launch(env, &mut inner, plan_path, email, week_start, label, mail_ids, started, None)
     }
 
@@ -989,6 +996,30 @@ mod tests {
         assert!(!r.env.data.join(format!("app/burn/{}.json", first.plan_id)).exists());
         done(&r);
         assert!(r.burner.verify(&r.env, "noa@example.com", "2026-12-13", "W").unwrap_err().starts_with("nothing_pending"));
+    }
+
+    #[test]
+    fn a_start_that_fails_before_it_runs_keeps_the_waiting_disc() {
+        let r = rig("echo 'RESULT bad reinsert_disc'; exit 1");
+        let first = r.burner.start(&r.env, "noa@example.com", "2026-12-13", "W", false).unwrap();
+        done(&r);
+        // a week with no mail: refused before anything runs
+        assert!(r.burner.start(&r.env, "noa@example.com", "2026-01-04", "W", false).unwrap_err().starts_with("unknown_week"));
+        let kept = r.env.data.join(format!("app/burn/{}.json", first.plan_id));
+        assert!(kept.exists(), "the waiting plan survived the failed start");
+        let again = r.burner.verify(&r.env, "noa@example.com", "2026-12-13", "W").unwrap();
+        assert_eq!(again.plan_id, first.plan_id);
+    }
+
+    #[test]
+    fn only_a_burn_sh_counts_as_using_a_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = tmp.path().join("20261221T101500Z-1.json");
+        std::fs::write(&plan, "{}").unwrap();
+        let mut tail = Command::new("/usr/bin/tail").args(["-f"]).arg(&plan).spawn().unwrap();
+        assert!(!plan_in_use(&plan), "tail -f on the plan is not a burn");
+        tail.kill().unwrap();
+        tail.wait().unwrap();
     }
 
     #[test]
