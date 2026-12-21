@@ -377,4 +377,4 @@ $DATA/vault/
   - a link to `[[Areas/...]]`.
 - **Flag note:** date, person link, area link, the signals table, and the distress score. The model's `distress_reason_he` goes **inside a fenced code block only**.
 - **Never write** subjects, body text, attachment names, URLs, display-name hints, or any other text that comes from mail, except the model's reason inside a code block.
-- `rebuild` is idempotent: it writes into a temp dir, then swaps it in atomically.
+- `rebuild` is idempotent: it builds into `$DATA/vault/.staging-<n>/`, then renames each top-level entry (`Index.md`, `People/`, `Areas/`, `Flags/`) into place and removes the old ones. `$DATA/vault` itself stays a stable real directory (the operator can write it, but not `$DATA`, and Obsidian keeps it open), and `.obsidian/` stays in place. (Coordinator, 2026-12-21.)
