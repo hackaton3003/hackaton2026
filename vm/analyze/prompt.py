@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 # reply (num_predict). Budgeted in UTF-8 bytes, a safe upper bound on tokens whatever the script (Hebrew,
 # Arabic, emoji, CJK), so Ollama never has to cut the front of the prompt (rules, context, opening fence).
 MAX_CONTENT_BYTES = 6_000
-PART_MAX_CHARS = 2 * MAX_CONTENT_BYTES  # each raw part is cut to this before cleaning: bounds the work
+PART_MAX_CHARS = 2 * MAX_CONTENT_BYTES  # each part is cut to this before AND after NFKC: bounds the work
 META_ATTACHMENTS_MAX = 20
 NAME_MAX = 40
 
@@ -73,20 +73,28 @@ _MARKER = re.compile(
 )
 _LT_RUN = re.compile(r"<{3,}")
 _GT_RUN = re.compile(r">{3,}")
-_CUT = "\n[...]\n"
+# A marker is REPLACED by this, not deleted: the letter x can't be part of a separator ([\W_]) or of the start of
+# a marker word, so the text left around it can't join into a new marker. One linear pass, no until-stable loop
+# (which took one pass per nesting level: minutes for one hostile mail).
+_MARKER_PLACEHOLDER = "[x]"
+# The cut token has letters for the same reason: "[...]" is all separators, so "email" + cut + "content" would
+# form a marker across the cut.
+_CUT = "\n[cut]\n"
+
+
+def _normalize(s: str) -> str:
+    """NFKC, newlines unified, invisible format/control characters dropped (no marker handling)."""
+    return unicodedata.normalize("NFKC", s).replace("\r\n", "\n").replace("\r", "\n").translate(_TABLE)
+
+
+def _strip_markers(s: str) -> str:
+    """Every fence marker -> placeholder, then <<< / >>> runs shortened. One linear pass; s must be normalized."""
+    return _GT_RUN.sub(">>", _LT_RUN.sub("<<", _MARKER.sub(_MARKER_PLACEHOLDER, s)))
 
 
 def clean_mail_text(s: str) -> str:
-    """Untrusted text -> safe to put inside a fence (or the metadata JSON).
-
-    Marker removal repeats until nothing changes, so removing an inner marker can't rebuild an outer one.
-    """
-    s = unicodedata.normalize("NFKC", s).replace("\r\n", "\n").replace("\r", "\n").translate(_TABLE)
-    while True:
-        t = _GT_RUN.sub(">>", _LT_RUN.sub("<<", _MARKER.sub("", s)))
-        if t == s:
-            return s
-        s = t
+    """Untrusted text -> safe to put inside a fence (or the metadata JSON). Cap s first: NFKC can expand it 18x."""
+    return _strip_markers(_normalize(s))
 
 
 def _nonce() -> str:
@@ -118,11 +126,16 @@ def _content(mail: MailForAnalysis) -> tuple[str, bool]:
     truncated = False
     parts = []
     for label, text in raw:
-        text, cut = _cap_chars(text, PART_MAX_CHARS)
-        truncated |= cut
-        parts.append(label + text)
-    text, cut = _cap_bytes(clean_mail_text("".join(parts)), MAX_CONTENT_BYTES)
-    return text, truncated or cut
+        # Cap, normalize, cap again: NFKC can expand a character up to 18x (U+FDFA), so the second cap bounds
+        # what the marker pass and the byte cap see to PART_MAX_CHARS per part whatever the input.
+        text, cut1 = _cap_chars(text, PART_MAX_CHARS)
+        text, cut2 = _cap_chars(_normalize(text), PART_MAX_CHARS)
+        truncated |= cut1 or cut2
+        parts.append(_normalize(label) + text)
+    # Markers are stripped once over the joined text (a marker split across a label and its part is caught), then
+    # again after the byte cut, which only removes text and joins head and tail through the lettered cut token.
+    text, cut = _cap_bytes(_strip_markers("".join(parts)), MAX_CONTENT_BYTES)
+    return _strip_markers(text), truncated or cut
 
 
 def _name(s: str) -> str:
