@@ -1,7 +1,8 @@
 // Shared IPC types (CONTRACT §7). Owned by track B. Mirrors the serde structs in src-tauri/src.
 // Each feature keeps its own types in features/<x>/types.ts; this file only re-exports them.
 
-export type TriggerType = "threat" | "urgency" | "keyword" | "distress" | "style";
+/** `injection` (INJ, PRD §12.7): keyword holds the family id, reason_he the app's fixed text. */
+export type TriggerType = "threat" | "urgency" | "keyword" | "distress" | "style" | "injection";
 export type AnalysisState = "analyzed" | "pending_analysis" | "failed";
 
 export interface Trigger {
@@ -121,6 +122,20 @@ export interface SchedulerStatus {
   last_started_at: string | null;
   next_run_at: string | null;
   request_pending: boolean;
+  /** SCHED-7: the host's reachability check before a run. */
+  last_check: LastCheck | null;
+  last_attempt_at: string | null;
+  /** running was set but is older than the VM limit plus a margin (host crashed). */
+  stale_running: boolean;
+  /** A request waited ~3 minutes with no host action (service stopped?); "run now" is allowed. */
+  request_stale: boolean;
+}
+
+export interface LastCheck {
+  ok: boolean;
+  /** NET_DNS, GMAIL_UNREACHABLE, OLLAMA_DOWN or MODEL_MISSING when ok is false. */
+  code: string | null;
+  at: string | null;
 }
 
 export type Settings = Record<string, string>;
