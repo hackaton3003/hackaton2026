@@ -1,0 +1,5 @@
+# Track C's burn code keeps its own lint settings: ruff's defaults (E4, E7, E9, F). host/ruff.toml
+# (track A's stricter rules) leaves host/burn out, and this file also holds when the folder is passed
+# to ruff by name (ruff check host/burn).
+[lint]
+select = ["E4", "E7", "E9", "F"]
