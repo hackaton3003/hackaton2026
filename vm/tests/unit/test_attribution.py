@@ -132,7 +132,7 @@ def test_apple_inline_forward():
     assert (a.method, a.person_email, a.body_text) == ("inline", "rami@x.example", "Apple text.")
 
 
-def test_hebrew_outlook_labels():
+def test_hebrew_outlook_forward():
     body = "\n-----ההודעה המקורית-----\nמאת: דנה <dana@x.example>\nנשלח: garbage\nנושא: x\n\nטקסט מקורי\n"
     ms = int(datetime(2026, 12, 18, 10, 0, tzinfo=UTC).timestamp() * 1000)
     a = attribute(_mail(sender="f@example.com", body=body), internal_date_ms=ms, tz=IL)
