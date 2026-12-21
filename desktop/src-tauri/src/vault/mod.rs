@@ -381,7 +381,7 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
     }
 
     let mut idx = String::new();
-    let _ = writeln!(idx, "# Mail Sentinel\n\nעודכן: {}\n\n## אנשים\n", now.format("%Y-%m-%d %H:%M"));
+    let _ = writeln!(idx, "# Talos\n\nעודכן: {}\n\n## אנשים\n", now.format("%Y-%m-%d %H:%M"));
     for p in &people {
         let _ = writeln!(idx, "- [[People/{}]]", p.file);
     }

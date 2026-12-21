@@ -102,7 +102,7 @@ fn layout_and_no_plugins() {
     let (_d, v) = build(&c);
     assert_eq!(fs::read_to_string(v.join(".obsidian/community-plugins.json")).unwrap(), "[]");
     assert!(!v.join(".obsidian/plugins").exists());
-    assert!(v.join("Index.md").exists());
+    assert!(fs::read_to_string(v.join("Index.md")).unwrap().starts_with("# Talos\n"), "operator-facing name (PO)");
     assert!(v.join("People/נועה.md").exists());
     assert!(v.join("Areas/אתר צפון.md").exists());
     let flags: Vec<_> = fs::read_dir(v.join("Flags")).unwrap().collect();
