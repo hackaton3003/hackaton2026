@@ -163,7 +163,9 @@ elif ask "Create service user mailsentinel and $DATA/{config,secrets,state,runs,
   id mailsentinel >/dev/null 2>&1 || sudo useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin mailsentinel
   sudo install -d -o mailsentinel -g mailsentinel -m 0755 "$DATA" "$DATA/state" "$DATA/runs"
   sudo install -d -o mailsentinel -g mailsentinel -m 0700 "$DATA/secrets"
-  sudo install -d -o "$USER" -g mailsentinel -m 0775 "$DATA/config" "$DATA/app"
+  # Same modes as host/setup-host.sh (CONTRACT §2): the service group may read config/, but write nothing.
+  sudo install -d -o "$USER" -g mailsentinel -m 2750 "$DATA/config"
+  sudo install -d -o "$USER" -g mailsentinel -m 0750 "$DATA/app"
   # The vault is app-only (CONTRACT §8) and must not be group-writable, or vault crash recovery is skipped.
   sudo install -d -o "$USER" -g mailsentinel -m 0750 "$DATA/vault"
   sudo usermod -aG mailsentinel "$USER"
