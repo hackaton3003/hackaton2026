@@ -31,7 +31,7 @@ Load the `ui-ux-pro-max:ui-ux-pro-max` skill (and `ui-ux-pro-max:ui-styling` for
 5. **Burn flow:**
    - one person and one Sunday–Saturday week per disc is enforced visibly (person first, then week)
    - unnamed people can't be burned, and the UI says why and links to naming them
-   - the label field validates `A-Z a-z 0-9 _` (at most 32 characters) with a Hebrew error
+   - the label field validates `A-Z a-z 0-9 _` (at most 16 characters, BRN-3) with a Hebrew error
    - a single re-burn confirmation appears when some mails are already burned
    - the disc count and size are shown before burning
    - progress, the verify step, success and failure with retry

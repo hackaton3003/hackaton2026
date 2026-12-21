@@ -14,6 +14,7 @@ const badgeVariants = cva(
         keyword: "border-keyword/40 bg-keyword/15 text-keyword",
         distress: "border-distress/40 bg-distress/15 text-distress",
         style: "border-style/40 bg-style/15 text-style",
+        injection: "border-injection/40 bg-injection/15 text-injection",
         ok: "border-ok/40 bg-ok/15 text-ok",
         warn: "border-urgency/40 bg-urgency/10 text-urgency",
       },

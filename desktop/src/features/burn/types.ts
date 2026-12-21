@@ -1,10 +1,31 @@
-// Track C (burn). Mirrors src-tauri/src/burn.
+// Track C (burn). Mirrors src-tauri/src/burn (spec docs/specs/track-C.md §5).
+
+/** One week of one person's mail (spec §5.2). */
 export interface WeekSummary {
+  /** The Sunday, YYYY-MM-DD (BRN-2). */
   week_start: string;
   mail_count: number;
-  bytes: number;
+  unburned_count: number;
   already_burned: number;
+  /** Upper bound of the unburned mails' payload: attachments plus the estimated .txt. */
+  unburned_bytes: number;
+  /** Discs the unburned mails need (BRN-6); 0 when everything is burned. */
+  discs_needed: number;
+  /** Set when the unburned mails can't be planned, e.g. "mail_too_large:<gmail_id>: ...". */
+  plan_error: string | null;
 }
+
+/** What start_burn returns once burn.sh is running (spec §5.4). */
+export interface BurnStarted {
+  plan_id: string;
+  /** 1-based: which disc of the week this is. */
+  disc_no: number;
+  discs_total: number;
+  mail_count: number;
+  bytes: number;
+}
+
+/** One burned disc, ok or bad (spec §5.6). */
 export interface DiscRow {
   id: number;
   label: string;
@@ -12,6 +33,12 @@ export interface DiscRow {
   status: "ok" | "bad";
   burned_at: string;
   error: string | null;
+  iso_sha256: string | null;
+  mail_count: number;
 }
-export interface BurnProgressEvent { phase: "staging" | "iso" | "burn" | "verify"; percent: number }
+
+export type BurnPhase = "staging" | "iso" | "burn" | "verify";
+export const BURN_PHASES: readonly BurnPhase[] = ["staging", "iso", "burn", "verify"];
+
+export interface BurnProgressEvent { phase: BurnPhase; percent: number }
 export interface BurnDoneEvent { ok: boolean; disc_id: number | null; error: string | null }

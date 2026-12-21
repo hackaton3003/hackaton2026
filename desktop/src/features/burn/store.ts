@@ -1,0 +1,101 @@
+// Track C: the one burn flow, shared by every BurnPanel (one burner, BRN-3). It lives outside React,
+// so a burn keeps its state when the operator leaves the People screen and comes back, and Retry
+// works from what the store holds, not from a component's local state.
+//
+//   idle -> starting -> running -> done
+//              |  \-> confirm (BRN-5: start_burn asked for the one re-burn confirmation)
+//              \----> refused (start_burn said no; nothing runs)
+import { useSyncExternalStore } from "react";
+import { errText } from "@/api";
+import { burnApi, burnEvents, reburnCount } from "./api";
+import type { BurnDoneEvent, BurnPhase, BurnStarted } from "./types";
+
+export type BurnStatus = "idle" | "starting" | "confirm" | "refused" | "running" | "done";
+
+export interface BurnState {
+  status: BurnStatus;
+  email: string | null;
+  week_start: string | null;
+  label: string;
+  confirm_reburn: boolean;
+  /** status "confirm": how many of the mails are already burned. */
+  reburn_n: number;
+  /** status "refused": start_burn's error. */
+  error: string | null;
+  started: BurnStarted | null;
+  phase: BurnPhase | null;
+  percent: number;
+  result: BurnDoneEvent | null;
+  /** Counts finished burns, so lists reload once per burn. */
+  finished: number;
+}
+
+const IDLE: Omit<BurnState, "finished"> = {
+  status: "idle", email: null, week_start: null, label: "", confirm_reburn: false, reburn_n: 0, error: null,
+  started: null, phase: null, percent: 0, result: null,
+};
+
+let state: BurnState = { ...IDLE, finished: 0 };
+const subscribers = new Set<() => void>();
+let listening = false;
+// Each start() call gets a generation: answers to an older call are dropped. burn://progress and
+// burn://done carry no plan_id yet (a CONTRACT §7 question), so events are only taken while the
+// current call is in flight, and start_burn's refusal always wins over events that arrived meanwhile.
+let generation = 0;
+
+function set(next: Partial<BurnState>) {
+  state = { ...state, ...next };
+  subscribers.forEach((f) => f());
+}
+
+const active = () => state.status === "starting" || state.status === "running";
+
+function listenOnce() {
+  if (listening) return;
+  listening = true;
+  // burn.sh may report before start_burn's answer arrives, so "starting" takes events too.
+  void burnEvents.onProgress((e) => {
+    if (active()) set({ status: "running", phase: e.phase, percent: Math.max(0, Math.min(100, Math.round(e.percent))) });
+  });
+  void burnEvents.onDone((e) => {
+    if (active()) set({ status: "done", result: e, finished: state.finished + 1 });
+  });
+}
+
+export const burnStore = {
+  get: () => state,
+  subscribe(f: () => void) {
+    listenOnce();
+    subscribers.add(f);
+    return () => {
+      subscribers.delete(f);
+    };
+  },
+  async start(email: string, week_start: string, label: string, confirm_reburn: boolean) {
+    if (active()) return;
+    const gen = ++generation;
+    const current = () => gen === generation && state.email === email && state.week_start === week_start;
+    set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn });
+    try {
+      const s = await burnApi.startBurn(email, week_start, label, confirm_reburn);
+      if (current()) set({ started: s, status: state.status === "starting" ? "running" : state.status });
+    } catch (e) {
+      if (!current()) return;
+      const err = errText(e);
+      const n = reburnCount(err);
+      if (n !== null && !confirm_reburn) set({ status: "confirm", reburn_n: n });
+      else set({ status: "refused", error: err });
+    }
+  },
+  /** Back to idle: the operator closed the result, or said no to the re-burn question. */
+  dismiss() {
+    if (!active()) {
+      generation++;
+      set({ ...IDLE });
+    }
+  },
+};
+
+export function useBurnState(): BurnState {
+  return useSyncExternalStore(burnStore.subscribe, burnStore.get);
+}

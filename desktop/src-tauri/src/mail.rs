@@ -122,8 +122,8 @@ pub fn triggers_for(conn: &Connection, gmail_id: &str) -> rusqlite::Result<Vec<T
     let mut st = conn.prepare_cached(
         "SELECT type, score, keyword, reason_he, signals_json FROM important_trigger
          WHERE mail_gmail_id = ?1
-         ORDER BY CASE type WHEN 'threat' THEN 0 WHEN 'distress' THEN 1 WHEN 'style' THEN 2
-                  WHEN 'urgency' THEN 3 ELSE 4 END, keyword",
+         ORDER BY CASE type WHEN 'threat' THEN 0 WHEN 'injection' THEN 1 WHEN 'distress' THEN 2
+                  WHEN 'style' THEN 3 WHEN 'urgency' THEN 4 ELSE 5 END, keyword",
     )?;
     let rows = st.query_map([gmail_id], |r| {
         Ok(Trigger {
