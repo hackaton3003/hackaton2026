@@ -251,7 +251,8 @@ def test_crlf_equals_lf_huge():
 
 
 def test_signoff_in_last_lines_only():
-    assert style("thanks for the help yesterday.\nthe report is attached and ready.\nmore later today.\nok")["has_signoff"] == 0.0
+    text = "thanks for the help yesterday.\nthe report is attached and ready.\nmore later today.\nok"
+    assert style(text)["has_signoff"] == 0.0
     assert style("the report is ready.\nThanks,\nDan")["has_signoff"] == 1.0
     assert style("הדוח מוכן.\nתודה")["has_signoff"] == 1.0
 
