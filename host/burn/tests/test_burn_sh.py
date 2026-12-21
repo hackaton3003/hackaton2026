@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -86,7 +87,9 @@ class BurnShTest(unittest.TestCase):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         for tool in TOOLS:
-            real = shutil.which(tool)
+            # The interpreter running these tests, not whatever `python3` is first on PATH: that can be a
+            # pyenv shim (a shell script that needs pyenv itself), which is not a Python.
+            real = os.path.realpath(sys.executable) if tool == "python3" else shutil.which(tool)
             self.assertIsNotNone(real, tool)
             (self.bin / tool).symlink_to(real)
         for name in ("xorriso", "growisofs"):  # never the real tools

@@ -163,10 +163,17 @@ elif ask "Create service user mailsentinel and $DATA/{config,secrets,state,runs,
   id mailsentinel >/dev/null 2>&1 || sudo useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin mailsentinel
   sudo install -d -o mailsentinel -g mailsentinel -m 0755 "$DATA" "$DATA/state" "$DATA/runs"
   sudo install -d -o mailsentinel -g mailsentinel -m 0700 "$DATA/secrets"
-  sudo install -d -o "$USER" -g mailsentinel -m 0775 "$DATA/config" "$DATA/app" "$DATA/vault"
+  sudo install -d -o "$USER" -g mailsentinel -m 0775 "$DATA/config" "$DATA/app"
+  # The vault is app-only (CONTRACT §8) and must not be group-writable, or vault crash recovery is skipped.
+  sudo install -d -o "$USER" -g mailsentinel -m 0750 "$DATA/vault"
   sudo usermod -aG mailsentinel "$USER"
   ok "user mailsentinel + $DATA (log out/in for group)"
 else bad "\$DATA skeleton" "re-run without --check"; fi
+# An earlier version of this script created the vault 0775; tighten it.
+if [[ -d $DATA/vault ]] && [[ $(stat -c %a "$DATA/vault") != 750 ]]; then
+  if [[ $CHECK == 1 ]]; then bad "\$DATA/vault mode" "re-run without --check (want 0750)"
+  else chmod 0750 "$DATA/vault" 2>/dev/null || sudo chmod 0750 "$DATA/vault"; ok "\$DATA/vault set to 0750"; fi
+fi
 # Name only, never contents: never print or copy the secret here.
 sudo test -s "$DATA/secrets/client_secret.json" && ok "client_secret.json in place" \
   || bad "client_secret.json" "see docs/TONIGHT.md step 2: sudo install -o mailsentinel -m 0600 <download> $DATA/secrets/client_secret.json"

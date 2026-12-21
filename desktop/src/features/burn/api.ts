@@ -6,8 +6,9 @@ import type { BurnDoneEvent, BurnProgressEvent, BurnStarted, DiscRow, WeekSummar
 
 export const burnApi = {
   listWeeks: (email: string) => invoke<WeekSummary[]>("list_weeks", { email }),
-  startBurn: (email: string, week_start: string, label: string, confirm_reburn: boolean) =>
-    invoke<BurnStarted>("start_burn", { email, week_start, label, confirm_reburn }),
+  /** `verify_only`: the retry after reinsert_disc; the backend refuses it when no written disc waits. */
+  startBurn: (email: string, week_start: string, label: string, confirm_reburn: boolean, verify_only = false) =>
+    invoke<BurnStarted>("start_burn", { email, week_start, label, confirm_reburn, verify_only }),
   cancelBurn: () => invoke<void>("cancel_burn"),
   listDiscs: (email: string) => invoke<DiscRow[]>("list_discs", { email }),
 };

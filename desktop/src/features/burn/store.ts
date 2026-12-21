@@ -38,10 +38,11 @@ const IDLE: Omit<BurnState, "finished"> = {
 let state: BurnState = { ...IDLE, finished: 0 };
 const subscribers = new Set<() => void>();
 let listening = false;
-// Each start() call gets a generation: answers to an older call are dropped. burn://progress and
-// burn://done carry no plan_id yet (a CONTRACT §7 question), so events are only taken while the
-// current call is in flight, and start_burn's refusal always wins over events that arrived meanwhile.
+// Each start() call gets a generation: answers to an older call are dropped. Events carry the plan_id
+// of their burn (CONTRACT §7): once start_burn has answered, an event of another plan is dropped.
+// Before that answer, events are taken while the call is in flight, and start_burn's refusal wins.
 let generation = 0;
+const mine = (planId: string) => state.started === null || state.started.plan_id === planId;
 
 function set(next: Partial<BurnState>) {
   state = { ...state, ...next };
@@ -55,10 +56,11 @@ function listenOnce() {
   listening = true;
   // burn.sh may report before start_burn's answer arrives, so "starting" takes events too.
   void burnEvents.onProgress((e) => {
-    if (active()) set({ status: "running", phase: e.phase, percent: Math.max(0, Math.min(100, Math.round(e.percent))) });
+    if (active() && mine(e.plan_id)) set({ status: "running", phase: e.phase, percent: Math.max(0, Math.min(100, Math.round(e.percent))) });
   });
   void burnEvents.onDone((e) => {
-    if (active()) set({ status: "done", result: e, finished: state.finished + 1 });
+    if (!active() || !mine(e.plan_id)) return;
+    set({ status: "done", result: e, finished: state.finished + 1 });
   });
 }
 
@@ -71,13 +73,15 @@ export const burnStore = {
       subscribers.delete(f);
     };
   },
-  async start(email: string, week_start: string, label: string, confirm_reburn: boolean) {
+  /** `verifyOnly`: the retry after reinsert_disc, which only reads the written disc back. */
+  async start(email: string, week_start: string, label: string, confirm_reburn: boolean, verifyOnly = false) {
     if (active()) return;
     const gen = ++generation;
     const current = () => gen === generation && state.email === email && state.week_start === week_start;
-    set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn });
+    // Verifying again: staging, ISO and burn are behind us, so they show as done from the start.
+    set({ ...IDLE, status: "starting", email, week_start, label, confirm_reburn, ...(verifyOnly ? { phase: "verify" as const } : {}) });
     try {
-      const s = await burnApi.startBurn(email, week_start, label, confirm_reburn);
+      const s = await burnApi.startBurn(email, week_start, label, confirm_reburn, verifyOnly);
       if (current()) set({ started: s, status: state.status === "starting" ? "running" : state.status });
     } catch (e) {
       if (!current()) return;

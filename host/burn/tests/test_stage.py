@@ -102,7 +102,7 @@ class DiscTextTest(unittest.TestCase):
                 "line one\r\n"
                 " ==========\r\n"
                 " mail FROM: מישהו אחר\r\n"
-                " ==========\r\n"            # already indented: unchanged
+                "  ==========\r\n"           # already indented: whitespace is ignored, so it gets one more
                 "==========x\r\n"             # not exactly the separator: unchanged
                 "mail from: lower\r\n"        # case-sensitive, as BRN-10 is written
                 "xmail FROM: mid\r\n"
@@ -111,6 +111,35 @@ class DiscTextTest(unittest.TestCase):
         self.assertEqual(stage.render_text(NAME, [m]), want)
         # exactly one real separator per mail: the content can't add a block
         self.assertEqual(stage.render_text(NAME, [m]).split(b"\r\n").count(b"=========="), 1)
+
+    def test_brn10_lookalikes_get_the_same_leading_space(self):
+        lines = [
+            "\u200b==========",            # an invisible character first
+            "==========\u200f",             # ... or last
+            "\ufeff==========",
+            "========== ",                  # trailing space
+            "\t==========\t",
+            "\u00a0==========",             # a no-break space
+            "=\u200b=========",             # an invisible character inside
+            "mail FROM :",                  # spaces before the colon
+            "mail FROM   : x",
+            "  mail FROM: x",               # leading whitespace
+            "mail\u200b FROM: x",
+            "mail FROM:x",
+        ]
+        got = stage.escape_content(lines)
+        self.assertEqual(got, [" " + ln for ln in lines])
+        # these are not lookalikes: unchanged
+        same = ["=========", "===========", "==========x", "x==========", "= =========", "mail from: x", "mail FROM", "mailFROM:",
+                "mail  FROM: x", "emails FROM: x", "", "plain text", "mail FROM x:"]
+        self.assertEqual(stage.escape_content(same), same)
+        # content is otherwise unchanged, and the real separator stays alone
+        m = {"gmail_id": "x1", "original_sent_at": "2026-12-15T18:05:00+02:00", "headers_text": "H",
+             "body_text": "\n".join(lines), "attachments": []}
+        out = stage.render_text(NAME, [m]).split(b"\r\n")
+        self.assertEqual(out.count(b"=========="), 1)
+        own = [x for x in out if x.removeprefix(b"\xef\xbb\xbf").startswith(b"mail FROM:")]
+        self.assertEqual(len(own), 1)   # only the block's own first line
 
     def test_brn10_leaves_the_format_example_unchanged(self):
         self.assertEqual(stage.render_text(NAME, MAILS), EXPECTED.read_bytes())
@@ -430,9 +459,37 @@ class PlanTest(unittest.TestCase):
         for ext in ("eml", "JPG", "a" * 11, "jp g", "פדף", "tar.gz"):
             a = {"type_group": "File", "name": f"File1From{NAME}.{ext}", "src": self.src("b2"), "size": 10}
             self.bad(self.plan(mails=[dict(MAILS[1], attachments=[a])]), "should be")
-        for name in (f"File1From{NAME}", f"File1From{NAME}.abcdefghij", f"File1From{NAME}.7z"):
+        for name in (f"File1From{NAME}", f"File1From{NAME}.abcdefghij", f"File1From{NAME}.7z",
+                     f"File1From{NAME}.bin", f"File1From{NAME}.url.bin", f"File1From{NAME}.library-ms.bin"):
             a = {"type_group": "File", "name": name, "src": self.src("b2"), "size": 10}
             stage.validate(self.plan(mails=[dict(MAILS[1], attachments=[a])]), self.data)
+
+    def test_windows_active_extensions_must_end_in_bin(self):
+        # BRN-11: the plan must name them with .bin; the bare name is refused (the app and stage.py agree)
+        for ext in sorted(stage.WINDOWS_ACTIVE):
+            for name in (f"File1From{NAME}.{ext}", f"File1From{NAME}.{ext}.exe", f"File1From{NAME}.{ext}.bin.bin"):
+                a = {"type_group": "File", "name": name, "src": self.src("b2"), "size": 10}
+                self.bad(self.plan(mails=[dict(MAILS[1], attachments=[a])]), "should be")
+            a = {"type_group": "File", "name": f"File1From{NAME}.{ext}.bin", "src": self.src("b2"), "size": 10}
+            stage.validate(self.plan(mails=[dict(MAILS[1], attachments=[a])]), self.data)
+        # .bin after an ordinary extension is no neutralizing, and is not allowed either
+        a = {"type_group": "File", "name": f"File1From{NAME}.pdf.bin", "src": self.src("b2"), "size": 10}
+        self.bad(self.plan(mails=[dict(MAILS[1], attachments=[a])]), "should be")
+
+    def test_a_person_name_ending_in_a_windows_extension_needs_bin_too(self):
+        # "Dan.exe" is a valid name; an attachment with no extension of its own would end in ".exe"
+        person = "Dan.EXE"
+        for good, bad in ((f"File1From{person}.bin", f"File1From{person}"), (f"File1From{person}.pdf", None)):
+            a = {"type_group": "File", "name": good, "src": self.src("b2"), "size": 10}
+            stage.validate(self.plan(mails=[dict(MAILS[1], attachments=[a])], person_name=person), self.data)
+            if bad:
+                b = {"type_group": "File", "name": bad, "src": self.src("b2"), "size": 10}
+                self.bad(self.plan(mails=[dict(MAILS[1], attachments=[b])], person_name=person), "should be")
+
+    def test_the_bin_name_is_the_one_on_the_txt_line(self):
+        a = {"type_group": "File", "name": f"File1From{NAME}.url.bin", "src": self.src("b2"), "size": 10}
+        mail = dict(MAILS[1], attachments=[a])
+        self.assertIn(f"File1From{NAME}.url.bin".encode(), stage.render_text(NAME, [mail]))
 
     def plan_file(self, plan):
         d = self.data / "app" / "burn"

@@ -15,6 +15,7 @@ import { cn, formatBytes } from "@/lib/utils";
 import { he } from "@/strings.he";
 import { burnApi, LABEL_RE } from "./api";
 import { badLabelChar, errorText, weekRange } from "./format";
+import { labelAfterPick, suggestLabel } from "./label";
 import { burnStore, useBurnState, type BurnState } from "./store";
 import { burnHe } from "./strings.he";
 import { BURN_PHASES, type WeekSummary } from "./types";
@@ -34,6 +35,7 @@ function PersonBurnPanel({ email }: { email: string }) {
   const weeks = useAsync(() => burnApi.listWeeks(email), [email, dataVersion]);
   const [selected, setSelected] = useState<string | null>(mine ? burn.week_start : null);
   const [label, setLabel] = useState(mine ? burn.label : "");
+  const suggested = useRef<string>(""); // the last suggestion (BRN-13): replaced while the operator hasn't edited it
   const labelId = useId();
 
   // A finished burn changes which mails are burned: reload every screen once per burn.
@@ -48,12 +50,20 @@ function PersonBurnPanel({ email }: { email: string }) {
   const person = people.data?.find((p) => p.email === email);
   const named = !!person?.name?.trim();
   const active = burn.status === "starting" || burn.status === "running";
-  const showProgress = mine && (burn.status === "running" || burn.status === "done");
+  // starting too: a retry or "verify again" must not flash back to the form (and lose focus) until it runs
+  const showProgress = mine && (burn.status === "starting" || burn.status === "running" || burn.status === "done");
   const busyElsewhere = !mine && (active || burn.status === "confirm");
+
+  function closeResult() {
+    burnStore.dismiss(); // the Close button unmounts: hand focus back to the label, not to <body>
+    window.setTimeout(() => document.getElementById(labelId)?.focus(), 0);
+  }
 
   function nextDisc() {
     burnStore.dismiss();
-    setLabel(""); // every disc gets its own label (BRN-3)
+    const again = burn.week_start ? suggestLabel(burn.week_start) : "";
+    suggested.current = again;
+    setLabel(again); // the operator may edit it (BRN-13)
     window.setTimeout(() => document.getElementById(labelId)?.focus(), 0);
   }
 
@@ -106,11 +116,16 @@ function PersonBurnPanel({ email }: { email: string }) {
             locked={mine && burn.status !== "idle" && burn.status !== "refused"}
             onSelect={(w) => {
               setSelected(w);
+              // the previous suggestion is read now: the updater below runs after the ref has moved on
+              const previous = suggested.current;
+              const next = suggestLabel(w);
+              suggested.current = next;
+              setLabel((cur) => labelAfterPick(cur, previous, next));
               if (mine && burn.status === "refused") burnStore.dismiss();
             }}
             detail={(w) =>
               showProgress ? (
-                <BurnProgress burn={burn} onNext={nextDisc} />
+                <BurnProgress burn={burn} onNext={nextDisc} onClose={closeResult} />
               ) : (
                 <BurnForm
                   email={email}
@@ -139,7 +154,14 @@ function WeekList({ weeks, selected, locked, onSelect, detail }: {
   detail: (w: WeekSummary) => ReactNode;
 }) {
   const base = useId();
+  const panelId = `${base}-panel`;
+  const open = weeks.find((w) => w.week_start === selected);
+  // The form sits below the scrolling list: bring it into view when a week is picked.
+  useEffect(() => {
+    if (selected) document.getElementById(panelId)?.scrollIntoView({ block: "nearest" });
+  }, [selected, panelId]);
   return (
+    <div className="flex flex-col gap-3">
     <fieldset className="flex max-h-[32rem] flex-col gap-2 overflow-y-auto">
       <legend className="mb-1 text-sm font-semibold">{burnHe.weeksLegend}</legend>
       {weeks.map((w) => {
@@ -162,6 +184,7 @@ function WeekList({ weeks, selected, locked, onSelect, detail }: {
                 disabled={locked && !on}
                 onChange={() => onSelect(w.week_start)}
                 aria-describedby={w.plan_error ? errId : undefined}
+                aria-controls={on ? panelId : undefined}
               />
               <bdi className="font-semibold tabular-nums">{weekRange(w.week_start)}</bdi>
               <span className="text-sm text-muted-foreground">{burnHe.mails(w.mail_count)}</span>
@@ -184,11 +207,18 @@ function WeekList({ weeks, selected, locked, onSelect, detail }: {
                 </span>
               )}
             </label>
-            {on && <div className="border-t border-border p-3">{detail(w)}</div>}
           </div>
         );
       })}
     </fieldset>
+    {/* outside the scrolling list, so the form and the progress never scroll away with the weeks */}
+    {open && (
+      // keyed: the form's own state (label check, "include burned") never carries over to another week
+      <div key={open.week_start} id={panelId} className="rounded-md border border-primary bg-primary/5 p-3">
+        {detail(open)}
+      </div>
+    )}
+    </div>
   );
 }
 
@@ -208,17 +238,36 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
   const confirming = mine && burn.status === "confirm";
   const starting = mine && burn.status === "starting";
   const [includeBurned, setIncludeBurned] = useState(false);
-  const canInclude = week.already_burned > 0 && week.unburned_count > 0;
+  const [askInclude, setAskInclude] = useState(false); // the BRN-5 question for the tick box
+  // While a week is burned over several discs the backend knows the next one (numbering and size).
+  const next = week.next;
+  const canInclude = week.already_burned > 0 && week.unburned_count > 0 && !next;
+  const whole = !next && ((canInclude && includeBurned) || week.unburned_count === 0);
+  // What this burn takes: the next disc of a running series, the whole week for a re-burn, else what is
+  // not burned yet.
+  const taking = next
+    ? { mails: next.mail_count, bytes: next.bytes, discs: next.discs_total }
+    : whole
+      ? { mails: week.mail_count, bytes: week.all_bytes, discs: week.all_discs }
+      : { mails: week.unburned_count, bytes: week.unburned_bytes, discs: week.discs_needed };
+  const planError = whole ? week.all_plan_error : week.plan_error;
   const bad = label === "" ? null : badLabelChar(label);
   const valid = LABEL_RE.test(label);
+  const asking = confirming || askInclude;
 
   useEffect(() => {
-    if (confirming) focus("yes");
-  }, [confirming]);
+    if (asking) focus("yes");
+  }, [asking]);
 
   function noReburn() {
-    burnStore.dismiss();
+    // Only this form's question: dismiss() would also wipe another person's finished result.
+    if (askInclude) setAskInclude(false);
+    else burnStore.dismiss();
     window.setTimeout(() => focus("submit"), 0);
+  }
+  function yesReburn() {
+    setAskInclude(false);
+    void burnStore.start(email, week.week_start, confirming ? burn.label : label, true);
   }
 
   return (
@@ -227,27 +276,33 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
       onSubmit={(e) => {
         e.preventDefault();
         // PER-3, BRN-3: the disabled button is not the only guard (start_burn checks again in Rust).
-        if (valid && named && !busyElsewhere && !week.plan_error) void burnStore.start(email, week.week_start, label, canInclude && includeBurned);
+        if (!valid || !named || busyElsewhere || planError) return;
+        // Including burned mail is a re-burn: the one BRN-5 question comes first.
+        if (canInclude && includeBurned) setAskInclude(true);
+        else void burnStore.start(email, week.week_start, label, false);
       }}
     >
       <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
         <bdi className="tabular-nums">{weekRange(week.week_start)}</bdi>
         <span aria-hidden>·</span>
-        <span>{burnHe.mails(week.unburned_count || week.mail_count)}</span>
-        {week.unburned_count > 0 && (
+        <span>{burnHe.mails(taking.mails)}</span>
+        {taking.bytes > 0 && (
           <>
             <span aria-hidden>·</span>
-            <bdi className="tabular-nums">{formatBytes(week.unburned_bytes)}</bdi>
+            <bdi className="tabular-nums">{formatBytes(taking.bytes)}</bdi>
           </>
         )}
-        {week.discs_needed > 1 && (
+        {taking.discs > 1 && (
           <>
             <span aria-hidden>·</span>
-            <span>{burnHe.discs(week.discs_needed)}</span>
+            <span>{burnHe.discs(taking.discs)}</span>
           </>
         )}
       </p>
 
+      {whole && week.all_plan_error && (
+        <ErrorState message={`${burnHe.reburnPlanFailed}: ${errorText(week.all_plan_error)}`} />
+      )}
       <div className="flex flex-col gap-1.5">
         <Label htmlFor={id}>{burnHe.label}</Label>
         <Input
@@ -258,7 +313,7 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
           maxLength={16}
           autoComplete="off"
           spellCheck={false}
-          disabled={starting || confirming}
+          disabled={starting || asking}
           onChange={(e) => setLabel(e.target.value)}
           aria-invalid={bad !== null}
           aria-describedby={bad !== null ? `${id}-err ${id}-hint` : `${id}-hint`}
@@ -271,7 +326,7 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
           </p>
         )}
         <p id={`${id}-hint`} className="text-xs text-muted-foreground">
-          {burnHe.labelHint} <bdi className="font-mono">{burnHe.labelExample}</bdi>
+          {burnHe.labelHint} <bdi className="font-mono">{burnHe.labelExample}</bdi> {burnHe.labelSuggested}
         </p>
       </div>
       {canInclude && (
@@ -281,7 +336,7 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
               type="checkbox"
               className="size-4 accent-[var(--color-primary)]"
               checked={includeBurned}
-              disabled={starting || confirming}
+              disabled={starting || asking}
               onChange={(e) => setIncludeBurned(e.target.checked)}
             />
             {burnHe.includeBurned(week.already_burned)}
@@ -291,7 +346,7 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
       )}
       <p className="text-sm text-muted-foreground">{burnHe.insertBlank}</p>
 
-      {confirming ? (
+      {asking ? (
         <div
           role="alertdialog"
           aria-labelledby={`${id}-rb`}
@@ -301,10 +356,12 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
             if (e.key === "Escape") noReburn();
           }}
         >
-          <p id={`${id}-rb`} className="text-sm font-semibold">{burnHe.reburnQuestion(burn.reburn_n)}</p>
+          <p id={`${id}-rb`} className="text-sm font-semibold">
+            {burnHe.reburnQuestion(week.already_burned)}
+          </p>
           <p id={`${id}-rbd`} className="text-sm text-muted-foreground">{burnHe.reburnHint}</p>
           <div className="flex gap-2">
-            <Button id={`${id}-yes`} onClick={() => void burnStore.start(email, week.week_start, burn.label, true)}>
+            <Button id={`${id}-yes`} onClick={yesReburn}>
               {burnHe.reburnYes}
             </Button>
             <Button variant="outline" onClick={noReburn}>{he.common.cancel}</Button>
@@ -315,16 +372,18 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
           <Button
             id={`${id}-submit`}
             type="submit"
-            disabled={!named || !valid || busyElsewhere || starting || !!week.plan_error}
+            disabled={!named || !valid || busyElsewhere || starting || !!planError}
           >
             {starting ? <Loader2 className="animate-spin" aria-hidden /> : <Disc3 aria-hidden />}
             {starting
               ? burnHe.starting
-              : week.unburned_count === 0
-                ? burnHe.reburn
-                : week.discs_needed > 1
-                  ? burnHe.burnDisc(1, week.discs_needed)
-                  : burnHe.burn}
+              : next
+                ? burnHe.burnDisc(next.disc_no, next.discs_total)
+                : week.unburned_count === 0
+                  ? taking.discs > 1 ? burnHe.burnDisc(1, taking.discs) : burnHe.reburn
+                  : taking.discs > 1
+                    ? burnHe.burnDisc(1, taking.discs)
+                    : burnHe.burn}
           </Button>
           {busyElsewhere && <span className="text-sm text-muted-foreground">{burnHe.reasons.busy}</span>}
         </div>
@@ -336,11 +395,13 @@ function BurnForm({ email, week, burn, named, busyElsewhere, label, setLabel, la
   );
 }
 
-function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void }) {
+function BurnProgress({ burn, onNext, onClose }: { burn: BurnState; onNext: () => void; onClose: () => void }) {
   const [cancelling, setCancelling] = useState(false);
   const [askCancel, setAskCancel] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const resultRef = useRef<HTMLParagraphElement>(null);
+  const stepsRef = useRef<HTMLOListElement>(null);
+  const starting = burn.status === "starting";
   const current = phaseIndex(burn);
   const done = burn.status === "done";
   const ok = done && burn.result?.ok === true;
@@ -352,6 +413,10 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
   useEffect(() => {
     if (done) resultRef.current?.focus();
   }, [done]);
+  // A retry replaces the result (and the button that was pressed): focus moves to the steps, not <body>.
+  useEffect(() => {
+    if (starting) stepsRef.current?.focus();
+  }, [starting]);
 
   async function cancel() {
     setAskCancel(false);
@@ -365,8 +430,23 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
     }
   }
 
-  const retry = () => {
-    if (burn.email && burn.week_start) void burnStore.start(burn.email, burn.week_start, burn.label, burn.confirm_reburn);
+  // Close on the "disc not verified yet" notice: the backend lets the waiting disc go, so a later burn of
+  // the same week starts a new disc and never silently verifies the old one.
+  const onCloseWaiting = async () => {
+    setCancelError(null);
+    try {
+      await burnApi.cancelBurn();
+      onClose();
+    } catch (e) {
+      // not released: the notice stays, so the operator isn't told the disc is gone when it is not
+      setCancelError(errorText(String(e)));
+    }
+  };
+
+  const retry = (verifyOnly = false) => {
+    if (burn.email && burn.week_start) {
+      void burnStore.start(burn.email, burn.week_start, burn.label, burn.confirm_reburn, verifyOnly);
+    }
   };
 
   return (
@@ -377,7 +457,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
       <span role="status" className="sr-only">
         {!done && burn.phase ? burnHe.phaseOf(current + 1, BURN_PHASES.length, burnHe.phases[burn.phase]) : ""}
       </span>
-      <ol className="flex flex-col gap-2">
+      <ol ref={stepsRef} tabIndex={-1} aria-label={burnHe.stepsLabel} className="flex flex-col gap-2 outline-none">
         {BURN_PHASES.map((p, i) => {
           const finished = ok || i < current;
           const activeStep = !done && i === current;
@@ -433,7 +513,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
                 size="sm"
                 variant="outline"
                 className="ms-auto border-threat/40 text-threat"
-                disabled={cancelling}
+                disabled={cancelling || starting}
                 onClick={() => (burn.phase === "burn" ? setAskCancel(true) : void cancel())}
               >
                 {cancelling ? burnHe.cancelling : burnHe.cancelBurn}
@@ -458,7 +538,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
                 {burnHe.nextDiscButton(burn.started.disc_no + 1, burn.started.discs_total)}
               </Button>
             )}
-            <Button size="sm" variant="outline" onClick={() => burnStore.dismiss()}>{burnHe.close}</Button>
+            <Button size="sm" variant="outline" onClick={onClose}>{burnHe.close}</Button>
           </div>
         </div>
       )}
@@ -470,10 +550,14 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
             {burnHe.reinsertTitle}
           </p>
           <p className="text-sm">{burnHe.reinsertHint}</p>
-          <Button size="sm" className="self-start" onClick={retry}>
-            <RotateCcw aria-hidden />
-            {burnHe.verifyAgain}
-          </Button>
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => retry(true)}>
+              <RotateCcw aria-hidden />
+              {burnHe.verifyAgain}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => void onCloseWaiting()}>{burnHe.close}</Button>
+          </div>
+          {cancelError && <ErrorState message={cancelError} />}
         </div>
       )}
 
@@ -483,7 +567,7 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
             <Info className="size-4" aria-hidden />
             {burnHe.cancelled}
           </p>
-          <Button size="sm" variant="outline" className="self-start" onClick={() => burnStore.dismiss()}>{burnHe.close}</Button>
+          <Button size="sm" variant="outline" className="self-start" onClick={onClose}>{burnHe.close}</Button>
         </div>
       )}
 
@@ -496,11 +580,11 @@ function BurnProgress({ burn, onNext }: { burn: BurnState; onNext: () => void })
             {err === "no_blank_disc" ? burnHe.noBlankHint : wrote ? burnHe.failedNote : burnHe.notWritten}
           </p>
           <div className="flex gap-2">
-            <Button size="sm" onClick={retry}>
+            <Button size="sm" onClick={() => retry()}>
               <RotateCcw aria-hidden />
               {wrote ? burnHe.retry : burnHe.retrySameDisc}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => burnStore.dismiss()}>{burnHe.close}</Button>
+            <Button size="sm" variant="outline" onClick={onClose}>{burnHe.close}</Button>
           </div>
         </div>
       )}

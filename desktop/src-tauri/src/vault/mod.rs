@@ -140,12 +140,35 @@ struct MailRow {
     person: String,
     sent_raw: String,
     sent: Option<DateTime<FixedOffset>>,
+    /// AREA-3 time base (area::received_at): area levels use this, never `sent`.
+    received: Option<DateTime<FixedOffset>>,
     threat: Option<i64>,
     distress: Option<i64>,
     distress_reason: Option<String>,
     distress_trigger: bool,
     style_signals: Option<Vec<SignalJson>>,
     areas: Vec<String>, // area ids from area_hit
+    /// INJ-4: family ids of `injection` triggers, from INJ_FAMILIES only (never matched text).
+    injection: Vec<&'static str>,
+}
+
+/// INJ-1 families (CONTRACT: `keyword` = family id) and their fixed Hebrew names. The DB value
+/// comes from the VM's run: only these ids are written, anything else becomes "other".
+const INJ_FAMILIES: [(&str, &str); 5] = [
+    ("override", "הוראה לעקוף או להתעלם מהכללים"),
+    ("score", "הוראה לגבי ציונים או חשיבות"),
+    ("role", "התחזות להוראות מערכת או לתפקיד"),
+    ("fence", "סימוני גבול או הקשר מזויפים"),
+    ("hidden", "טקסט מוסתר או תווי היפוך כיוון"),
+];
+const INJ_OTHER: (&str, &str) = ("other", "אחר");
+
+fn inj_family(db_value: Option<&str>) -> &'static str {
+    INJ_FAMILIES.iter().find(|(id, _)| Some(*id) == db_value).map_or(INJ_OTHER.0, |(id, _)| id)
+}
+
+fn inj_label(id: &str) -> &'static str {
+    INJ_FAMILIES.iter().find(|(f, _)| *f == id).map_or(INJ_OTHER.1, |(_, he)| he)
 }
 
 #[derive(Debug, Default)]
@@ -173,7 +196,7 @@ fn unique(base: String, used: &mut HashSet<String>) -> String {
     unreachable!()
 }
 
-fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<MailRow>)> {
+fn load(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<MailRow>)> {
     let mut used = HashSet::new();
     let mut st = conn.prepare("SELECT email, name, current_area_id, notes_he FROM person ORDER BY email")?;
     let people: Vec<Person> = st
@@ -208,7 +231,7 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
     let mut st = conn.prepare(
         "SELECT m.gmail_id, m.person_email, m.original_sent_at, a.threat, a.distress, a.distress_reason_he,
                 EXISTS(SELECT 1 FROM important_trigger t WHERE t.mail_gmail_id = m.gmail_id AND t.type = 'distress'),
-                f.signals_json, m.internal_date
+                f.signals_json, m.internal_date, m.ingested_at
          FROM mail m LEFT JOIN analysis a ON a.mail_gmail_id = m.gmail_id
          LEFT JOIN style_flag f ON f.mail_gmail_id = m.gmail_id",
     )?;
@@ -220,6 +243,7 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
                 id: r.get(0)?,
                 person: r.get(1)?,
                 sent: sty::mail_instant(&sent_raw, r.get(8)?),
+                received: crate::area::received_at(r.get(8)?, &sent_raw, &r.get::<_, String>(9)?, now),
                 sent_raw,
                 threat: r.get(3)?,
                 distress: r.get(4)?,
@@ -227,11 +251,24 @@ fn load(conn: &Connection) -> rusqlite::Result<(Vec<Person>, Vec<Area>, Vec<Mail
                 distress_trigger: r.get(6)?,
                 style_signals: sig.map(|s| serde_json::from_str(&s).unwrap_or_default()),
                 areas: Vec::new(),
+                injection: Vec::new(),
             })
         })?
         .collect::<Result<_, _>>()?;
+    let mut inj: HashMap<String, Vec<&'static str>> = HashMap::new();
+    let mut st = conn.prepare("SELECT mail_gmail_id, keyword FROM important_trigger WHERE type = 'injection'")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))? {
+        let (m, k) = row?;
+        let f = inj_family(k.as_deref());
+        let v = inj.entry(m).or_default();
+        if !v.contains(&f) {
+            v.push(f);
+        }
+    }
     for m in &mut mails {
         m.areas = hits.remove(&m.id).unwrap_or_default();
+        m.injection = inj.remove(&m.id).unwrap_or_default();
+        m.injection.sort_by_key(|f| INJ_FAMILIES.iter().position(|(id, _)| id == f).unwrap_or(usize::MAX));
     }
     // Newest first: the reverse of STY's order (sty::chrono_key), so undated mails come first.
     mails.sort_by_cached_key(|m| std::cmp::Reverse(sty::chrono_key(m.sent, &m.sent_raw, &m.id)));
@@ -244,7 +281,7 @@ fn local_stamp(m: &MailRow, fmt: &str) -> String {
 
 /// Render the whole vault in memory: relative path -> content.
 fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap<PathBuf, String>, Stats)> {
-    let (people, areas, mails) = load(conn)?;
+    let (people, areas, mails) = load(conn, now)?;
     let window_h: i64 = sty::setting(conn, "area_window_h", 24i64).clamp(1, 24 * 365);
     let since = now - Duration::hours(window_h);
     let area_by_id: HashMap<&str, &Area> = areas.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -252,19 +289,33 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
     let mut files = BTreeMap::new();
     let mut stats = Stats { people: people.len(), areas: areas.len(), flags: 0 };
 
-    // Flag notes: one per mail with a style flag or a distress trigger.
+    // Flag notes: one per mail with a style flag, a distress trigger or an injection trigger.
     let mut flag_file: HashMap<&str, String> = HashMap::new();
     let mut used = HashSet::new();
     for m in mails.iter().rev() {
-        if m.style_signals.is_none() && !m.distress_trigger {
+        if m.style_signals.is_none() && !m.distress_trigger && m.injection.is_empty() {
             continue;
         }
         let Some(p) = person_by_email.get(m.person.as_str()) else { continue };
         let base = sanitize_file(&format!("{} {}", local_stamp(m, "%Y-%m-%d %H%M"), p.file));
         let file = unique(base, &mut used);
         let mut s = String::new();
-        let _ = writeln!(s, "---\ntype: flag\ndate: {}\nperson: {}\ndistress: {}\n---\n", yaml_str(&local_stamp(m, "%Y-%m-%d %H:%M")), yaml_str(&p.file), m.distress.map_or("null".into(), |d| d.to_string()));
-        let _ = writeln!(s, "# {} {}\n", if m.style_signals.is_some() { "שינוי בדפוס כתיבה" } else { "מצוקה" }, local_stamp(m, "%Y-%m-%d %H:%M"));
+        let _ = writeln!(
+            s,
+            "---\ntype: flag\ndate: {}\nperson: {}\ndistress: {}\ninjection: [{}]\n---\n",
+            yaml_str(&local_stamp(m, "%Y-%m-%d %H:%M")),
+            yaml_str(&p.file),
+            m.distress.map_or("null".into(), |d| d.to_string()),
+            m.injection.join(", ")
+        );
+        let title = if m.style_signals.is_some() {
+            "שינוי בדפוס כתיבה"
+        } else if m.distress_trigger {
+            "מצוקה"
+        } else {
+            "ניסיון הטעיה"
+        };
+        let _ = writeln!(s, "# {} {}\n", title, local_stamp(m, "%Y-%m-%d %H:%M"));
         let _ = writeln!(s, "- אדם: [[People/{}]]", p.file);
         let mail_areas: Vec<&Area> = if m.areas.is_empty() {
             p.area_id.as_deref().and_then(|a| area_by_id.get(a)).copied().into_iter().collect()
@@ -276,6 +327,10 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
         }
         if let Some(d) = m.distress {
             let _ = writeln!(s, "- מצוקה: {d}/10");
+        }
+        // INJ-4: only that the trigger fired and its family, never the matched text.
+        for f in &m.injection {
+            let _ = writeln!(s, "- ניסיון הטעיה: {}", inj_label(f));
         }
         if let Some(sig) = &m.style_signals {
             s.push_str("\n## אותות\n\n| מאפיין | ערך | ערך רגיל | z |\n|---|---|---|---|\n");
@@ -333,7 +388,7 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
             }
             s.push('\n');
         }
-        s.push_str("## מיילים אחרונים\n\n| תאריך | מצוקה | אותות | דגל |\n|---|---|---|---|\n");
+        s.push_str("## מיילים אחרונים\n\n| תאריך | מצוקה | אותות | ניסיון הטעיה | דגל |\n|---|---|---|---|---|\n");
         for m in mails.iter().filter(|m| m.person == p.email).take(RECENT_MAILS) {
             let signals = m
                 .style_signals
@@ -341,7 +396,8 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
                 .map(|v| v.iter().filter(|g| g.z.is_some()).map(|g| feature_he(&g.feature)).collect::<Vec<_>>().join(", "))
                 .unwrap_or_default();
             let link = flag_file.get(m.id.as_str()).map(|f| format!("[[Flags/{f}]]")).unwrap_or_default();
-            let _ = writeln!(s, "| {} | {} | {} | {} |", local_stamp(m, "%Y-%m-%d %H:%M"), m.distress.map_or("".into(), |d| format!("{d}/10")), signals, link);
+            let inj = m.injection.iter().map(|f| inj_label(f)).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(s, "| {} | {} | {} | {} | {} |", local_stamp(m, "%Y-%m-%d %H:%M"), m.distress.map_or("".into(), |d| format!("{d}/10")), signals, inj, link);
         }
         files.insert(PathBuf::from(format!("People/{}.md", p.file)), s);
     }
@@ -357,7 +413,7 @@ fn render(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<(BTreeMap
             if !(from_mail || from_profile) {
                 continue;
             }
-            if m.sent.is_some_and(|d| d >= since) {
+            if m.received.is_some_and(|d| d >= since) {
                 count += 1;
                 level = level.max(m.threat.unwrap_or(0));
             }
@@ -446,6 +502,19 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
 }
 
+/// A real directory (not a link) owned by the user running the app that neither group nor
+/// others can write: only we (or root) can change its entries.
+fn private_dir(m: &fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    m.file_type().is_dir() && m.permissions().mode() & 0o022 == 0 && Some(m.uid()) == effective_uid()
+}
+
+/// Our effective uid: Linux gives /proc/self the process's euid (std has no geteuid).
+fn effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
 fn remove_any(p: &Path) {
     match fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_dir() => {
@@ -481,11 +550,25 @@ thread_local! {
 
 /// Clean up after a crash. A `.old-*` dir holds entries that were moved aside: any whose
 /// name is missing from the vault is put back first (the swap died between the two renames).
+///
+/// The restore renames by path (std has no renameat). That is safe because it only runs when
+/// both the vault dir and the `.old-*` dir are real dirs owned by the user running the app and
+/// not writable by group or others: then only that same user could swap a path between the
+/// check and the rename. Otherwise leftovers are only deleted (`remove_dir_all` doesn't follow
+/// symlinks) and the next rebuild writes fresh entries.
 fn recover_leftovers(target: &Path) {
     let Ok(rd) = fs::read_dir(target) else { return };
+    let owner = fs::symlink_metadata(target).ok().filter(private_dir).map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.uid()
+    });
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
-        if n.starts_with(OLD_PREFIX) && is_real_dir(&e.path()) {
+        let restorable = owner.is_some_and(|uid| {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(e.path()).is_ok_and(|m| private_dir(&m) && m.uid() == uid)
+        });
+        if n.starts_with(OLD_PREFIX) && restorable {
             for name in ENTRIES {
                 let (aside, dst) = (e.path().join(name), target.join(name));
                 if fs::symlink_metadata(&aside).is_ok() && fs::symlink_metadata(&dst).is_err() {
