@@ -7,7 +7,7 @@ Spec: `docs/PRD.md` (wins), interfaces: `docs/CONTRACT.md` §2 run dir, §3 conf
 Track A has two sessions: **flow 1** = pipeline (fetch, forensics, extract, runout, main), **flow 2** = rules, analyze, host/.
 
 ## Read next
-- `vm/docs/STATUS.md`: branch stacks of both flows, PRs, reviews, open items (dated; update it each session). **Read first.**
+- `vm/docs/STATUS.md` (flow 1) and `vm/docs/STATUS-flow2.md` (flow 2, once it exists): branches, PRs, reviews, open items, dated. **Read first.**
 - `vm/docs/PIPELINE.md`: data flow, time budgets, mail outcomes, run results
 - `vm/docs/DECISIONS.md`: choices the PRD doesn't spell out (attribution, limits, Gmail, failures, keywords, prompt, LLM errors, host firewall)
 
@@ -52,6 +52,13 @@ code is `track-a-analyze` @ 670c44d (adds `deadline`, `BudgetExhausted`, new err
 8. **Logs never carry mail text:** only `log(what, exc, gmail_id)`, which prints the exception type and id.
 9. **Schema is frozen:** `runout/schema.py` equals CONTRACT §4. Change the CONTRACT first, through the coordinator.
 10. **One mail never sinks a run:** a mail that raises gets a minimal `failed` row and goes to `seen_ids`. **`RunTimeout` is a `BaseException`**, so no `except Exception` can swallow the host's SIGTERM.
+
+## Keep the docs current (every session, as you go)
+- **Same commit as the code:** a change to behaviour, a limit, an interface or an error mapping updates `vm/docs` in that commit (a D-entry in DECISIONS.md, the item in your STATUS file). No "docs later".
+- **After each task:** update your STATUS file (date + time, branch tips, test count, open items).
+- **Ownership, so merges don't conflict:** flow 1 owns this file, `STATUS.md`, `PIPELINE.md` and the DECISIONS sections Attribution → Ownership. Flow 2 owns `STATUS-flow2.md` and the DECISIONS sections Rules, Analysis, Host. Edit only your own.
+- **D-numbers:** flow 1 uses D51–D99, flow 2 uses D100+. Never rewrite an entry: mark it "superseded by Dn".
+- Check each doc claim against the code; cite PRD/CONTRACT IDs and `file:function`, never copy spec text.
 
 ## Conventions
 - Cite PRD/CONTRACT IDs in docstrings and commits (`vm: ... (IN-7)`). Commit messages carry the detail; read `git log` for history.
