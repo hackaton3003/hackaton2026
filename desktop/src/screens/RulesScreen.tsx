@@ -1,6 +1,6 @@
 import { AlertTriangle, Loader2, Play, Plus, Send, X } from "lucide-react";
-import QRCode from "qrcode";
-import { useEffect, useState, type ReactNode } from "react";
+import { encode } from "uqr";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, errText } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -412,24 +412,30 @@ function RunStatusCard() {
 
 const TOPIC_RE = /^[a-z0-9_-]{16,64}$/;
 
+/** QR code drawn locally as SVG from uqr's module matrix: no remote service, no HTML strings. */
+function TopicQr({ text }: { text: string }) {
+  const path = useMemo(() => {
+    const { data, size } = encode(text, { border: 2 });
+    let d = "";
+    data.forEach((row, y) => row.forEach((on, x) => on && (d += `M${x} ${y}h1v1h-1z`)));
+    return { d, size };
+  }, [text]);
+  return (
+    <svg role="img" aria-label={he.rules.pushQrAlt} viewBox={`0 0 ${path.size} ${path.size}`} width={176} height={176} className="rounded" shapeRendering="crispEdges">
+      <rect width={path.size} height={path.size} fill="#ffffff" />
+      <path d={path.d} fill="#003333" />
+    </svg>
+  );
+}
+
 /** PUSH-3: the ntfy topic (editable, so an existing phone subscription can be reused), its QR
  *  code made locally (no remote service), and a test push. */
 function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Settings) => void }) {
   const { refresh } = useAppStatus();
   const saved = settings.ntfy_topic ?? "";
-  const [qr, setQr] = useState<string | null>(null);
+  const valid = TOPIC_RE.test(saved);
   const [msg, setMsg] = useState<Msg>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    let live = true;
-    if (!TOPIC_RE.test(saved)) return setQr(null);
-    QRCode.toDataURL(`https://ntfy.sh/${saved}`, { margin: 2, width: 176, color: { dark: "#003333", light: "#ffffff" } })
-      .then((u) => live && setQr(u))
-      .catch(() => live && setQr(null));
-    return () => {
-      live = false;
-    };
-  }, [saved]);
 
   async function test() {
     setBusy(true);
@@ -456,16 +462,16 @@ function PushCard({ settings, onSaved }: { settings: Settings; onSaved: (s: Sett
         keys={[{ key: "ntfy_topic", label: he.rules.pushTopic, text: true }]}
       >
         <div className="flex flex-wrap items-center gap-3">
-          <Button type="button" variant="secondary" onClick={() => void test()} disabled={busy || !TOPIC_RE.test(saved)}>
+          <Button type="button" variant="secondary" onClick={() => void test()} disabled={busy || !valid}>
             {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Send aria-hidden />}
             {he.rules.pushTest}
           </Button>
           <StatusLine msg={msg} />
         </div>
       </SettingsCard>
-      {qr && (
+      {valid && (
         <figure className="flex flex-col items-center gap-2 rounded-lg border border-border bg-card p-4">
-          <img src={qr} width={176} height={176} alt={he.rules.pushQrAlt} className="rounded" />
+          <TopicQr text={`https://ntfy.sh/${saved}`} />
           <figcaption className="max-w-44 text-center text-xs text-muted-foreground">{he.rules.pushQr}</figcaption>
         </figure>
       )}
