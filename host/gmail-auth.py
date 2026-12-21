@@ -29,7 +29,7 @@ import re
 import secrets
 import stat
 import sys
-import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,45 +60,51 @@ class AuthError(Exception):
 
 # ---- files -------------------------------------------------------------------------------------------------------
 
-def check_secrets_dir(d: Path, uid: int) -> None:
-    """The service's secrets dir: a real dir (no symlink), owned by the service user, mode 0700."""
+def open_secrets_dir(d: Path, uid: int) -> int:
+    """Open the service's secrets dir once (no symlink) and check the open dir: owned by the service user, mode
+    0700. Every later read, write and rename goes through this fd (dir_fd=), so swapping the path for a symlink
+    while the script waits for the browser can't move the token elsewhere (code review + security L2, D118)."""
     try:
-        st = os.lstat(d)
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         raise AuthError(f"{d} is missing: run host/setup-host.sh first") from None
-    if not stat.S_ISDIR(st.st_mode):
-        raise AuthError(f"{d} is not a directory (or is a symlink): run host/setup-host.sh")
+    except OSError:
+        raise AuthError(f"{d} is not a directory (or is a symlink): run host/setup-host.sh") from None
+    st = os.fstat(dfd)
     if st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o700:
+        os.close(dfd)
         raise AuthError(f"{d} must be owned by {SVC_USER} with mode 0700: run host/setup-host.sh")
+    return dfd
 
 
-def load_client(path: Path) -> tuple[str, str]:
+def load_client(dfd: int) -> tuple[str, str]:
     """client_id and client_secret of a Desktop-app OAuth client ("installed"), read without following links."""
+    name = CLIENT_FILE
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
     except FileNotFoundError:
-        raise AuthError(f"{path} is missing: install it as in docs/TONIGHT.md §2") from None
+        raise AuthError(f"{name} is missing: install it as in docs/TONIGHT.md §2") from None
     except OSError as e:
-        raise AuthError(f"cannot open {path} ({type(e).__name__}); a symlink is refused") from None
+        raise AuthError(f"cannot open {name} ({type(e).__name__}); a symlink is refused") from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CLIENT_BYTES:
-            raise AuthError(f"{path} is not a regular file of at most 64 KB")
+            raise AuthError(f"{name} is not a regular file of at most 64 KB")
         raw = os.read(fd, MAX_CLIENT_BYTES + 1)
     finally:
         os.close(fd)
     try:
         info = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        raise AuthError(f"{path} is not valid JSON") from None
+        raise AuthError(f"{name} is not valid JSON") from None
     inst = info.get("installed") if isinstance(info, dict) else None
     if not isinstance(inst, dict):
-        raise AuthError(f"{path} is not a Desktop-app client (no \"installed\" key): create a Desktop app client ID")
+        raise AuthError(f"{name} is not a Desktop-app client (no \"installed\" key): create a Desktop app client ID")
     cid, csec = inst.get("client_id"), inst.get("client_secret")
     if not (isinstance(cid, str) and CLIENT_ID.match(cid)):
-        raise AuthError(f"{path}: client_id is missing or malformed")
+        raise AuthError(f"{name}: client_id is missing or malformed")
     if not (isinstance(csec, str) and PLAIN.match(csec)):
-        raise AuthError(f"{path}: client_secret is missing or malformed")
+        raise AuthError(f"{name}: client_secret is missing or malformed")
     return cid, csec
 
 
@@ -109,12 +115,12 @@ def token_document(client_id: str, client_secret: str, refresh_token: str) -> by
     return (json.dumps(doc, indent=1) + "\n").encode("utf-8")
 
 
-def write_token(d: Path, data: bytes, uid: int, gid: int) -> Path:
-    """Atomically replace d/TOKEN_FILE: a new file created 0600 (O_EXCL, no symlink), chowned before any byte is
-    written, fsynced, renamed over the old one, and the dir fsynced. A crash leaves the old token or the new one."""
-    final = d / TOKEN_FILE
-    tmp = d / f".{TOKEN_FILE}.{secrets.token_hex(8)}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def write_token(dfd: int, data: bytes, uid: int, gid: int) -> None:
+    """Atomically replace TOKEN_FILE in the open dir: a new file created 0600 (O_EXCL, no symlink), chowned before
+    any byte is written, fsynced, renamed over the old one, and the dir fsynced. A crash leaves the old token or the
+    new one. A symlink in the token's place is replaced, never followed."""
+    tmp = f".{TOKEN_FILE}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
     try:
         try:
             os.fchown(fd, uid, gid)
@@ -125,16 +131,14 @@ def write_token(d: Path, data: bytes, uid: int, gid: int) -> Path:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp, final)
+        os.replace(tmp, TOKEN_FILE, src_dir_fd=dfd, dst_dir_fd=dfd)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
         raise
-    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
-    return final
+    os.fsync(dfd)
 
 
 # ---- OAuth (installed-app loopback flow with PKCE) ----------------------------------------------------------------
@@ -152,13 +156,26 @@ def auth_url(client_id: str, redirect_uri: str, state: str, challenge: str) -> s
     return f"{AUTH_ENDPOINT}?{urllib.parse.urlencode(q)}"
 
 
-class _Listener(http.server.HTTPServer):
-    """One-shot loopback listener: keeps answering until a request carries the right state."""
+class _Listener(http.server.ThreadingHTTPServer):
+    """Loopback listener: answers until a request carries the right state. Each connection has its own daemon
+    thread, so a local user holding one open can't delay the browser's redirect or the deadline (security L1, D118).
+    """
+
+    daemon_threads = True
+    block_on_close = False
 
     def __init__(self, state: str) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.expected_state = state
-        self.result: tuple[str, str] | None = None  # ("code", value) or ("error", reason)
+        self.result: tuple[str, str] | None = None  # ("code", value) or ("error", reason); the first one wins
+        self.done = threading.Event()
+        self._lock = threading.Lock()
+
+    def settle(self, kind: str, value: str) -> None:
+        with self._lock:
+            if self.result is None:
+                self.result = (kind, value)
+                self.done.set()
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -174,14 +191,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
         if "error" in q:
             reason = re.sub(r"[^a-z_]", "", q["error"][0])[:40] or "unknown"
-            self.server.result = ("error", reason)
+            self.server.settle("error", reason)
             self._reply(200, "Google refused the authorization. You can close this tab.")
             return
         code = q.get("code", [""])[0]
         if not PLAIN.match(code):
             self._reply(400, "No authorization code in the request.")
             return
-        self.server.result = ("code", code)
+        self.server.settle("code", code)
         self._reply(200, "Mail Sentinel is authorized. You can close this tab and return to the terminal.")
 
     def _reply(self, status: int, text: str) -> None:
@@ -198,13 +215,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 def wait_for_code(srv: _Listener, wait_s: float = WAIT_S) -> str:
-    deadline = time.monotonic() + wait_s
-    while srv.result is None:
-        left = deadline - time.monotonic()
-        if left <= 0:
+    """Serve in a background thread until a valid answer or the absolute deadline, then stop listening."""
+    loop = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+    loop.start()
+    try:
+        if not srv.done.wait(wait_s):
             raise AuthError(f"no answer from the browser within {int(wait_s)} s; run the script again")
-        srv.timeout = min(left, 1.0)
-        srv.handle_request()
+    finally:
+        srv.shutdown()
+    assert srv.result is not None
     kind, value = srv.result
     if kind == "error":
         raise AuthError(f"Google refused the authorization: {value}")
@@ -222,6 +241,8 @@ def http_json(url: str, form: dict[str, str] | None = None, headers: dict[str, s
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as r:  # noqa: S310 - https checked above
             raw = r.read(MAX_REPLY_BYTES + 1)
+        if not raw.strip():
+            return {}  # e.g. /revoke answers 200 with an empty body
     except urllib.error.HTTPError as e:
         try:
             err = json.loads(e.read(MAX_REPLY_BYTES).decode("utf-8")).get("error")
@@ -287,8 +308,17 @@ def account(reply: dict[str, Any], get: Callable[..., dict[str, Any]] = http_jso
 def authorize(data_dir: Path, uid: int, gid: int, *, post: Callable[..., dict[str, Any]] = http_json,
               wait_s: float = WAIT_S, on_url: Callable[[str], None] | None = None) -> tuple[Path, str | None]:
     sdir = data_dir / "secrets"
-    check_secrets_dir(sdir, uid)
-    client_id, client_secret = load_client(sdir / CLIENT_FILE)
+    dfd = open_secrets_dir(sdir, uid)
+    try:
+        who = _authorize(dfd, uid, gid, post=post, wait_s=wait_s, on_url=on_url)
+    finally:
+        os.close(dfd)
+    return sdir / TOKEN_FILE, who
+
+
+def _authorize(dfd: int, uid: int, gid: int, *, post: Callable[..., dict[str, Any]], wait_s: float,
+               on_url: Callable[[str], None] | None) -> str | None:
+    client_id, client_secret = load_client(dfd)
     verifier, challenge = pkce_pair()
     state = secrets.token_urlsafe(32)
     srv = _Listener(state)
@@ -305,8 +335,8 @@ def authorize(data_dir: Path, uid: int, gid: int, *, post: Callable[..., dict[st
         revoke(reply, post)
         raise
     who = account(reply, post)
-    path = write_token(sdir, token_document(client_id, client_secret, refresh_token), uid, gid)
-    return path, who
+    write_token(dfd, token_document(client_id, client_secret, refresh_token), uid, gid)
+    return who
 
 
 def _show_url(url: str) -> None:

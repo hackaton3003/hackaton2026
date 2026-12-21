@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import socket
 import stat
 import sys
 import threading
@@ -43,45 +44,52 @@ def token_path(data):
 
 # ---- secrets dir and client file ---------------------------------------------------------------------------------
 
+@pytest.fixture
+def sfd(data):
+    fd = ga.open_secrets_dir(data / "secrets", UID)
+    yield fd
+    os.close(fd)
+
+
 def test_secrets_dir_must_be_owned_0700_and_real(tmp_path):
     d = tmp_path / "s"
     with pytest.raises(ga.AuthError, match="missing"):
-        ga.check_secrets_dir(d, UID)
+        ga.open_secrets_dir(d, UID)
     d.mkdir()
     d.chmod(0o755)
     with pytest.raises(ga.AuthError, match="0700"):
-        ga.check_secrets_dir(d, UID)
+        ga.open_secrets_dir(d, UID)
     d.chmod(0o700)
-    ga.check_secrets_dir(d, UID)
+    os.close(ga.open_secrets_dir(d, UID))
     with pytest.raises(ga.AuthError, match="0700"):
-        ga.check_secrets_dir(d, UID + 1)
+        ga.open_secrets_dir(d, UID + 1)
     link = tmp_path / "link"
     link.symlink_to(d)
     with pytest.raises(ga.AuthError, match="symlink"):
-        ga.check_secrets_dir(link, UID)
+        ga.open_secrets_dir(link, UID)
 
 
-def test_client_must_be_a_desktop_app_file(data, tmp_path):
+def test_client_must_be_a_desktop_app_file(data, sfd, tmp_path):
     p = data / "secrets" / ga.CLIENT_FILE
-    assert ga.load_client(p) == (CID, CSEC)
+    assert ga.load_client(sfd) == (CID, CSEC)
     p.write_text(json.dumps({"web": {"client_id": CID, "client_secret": CSEC}}))
     with pytest.raises(ga.AuthError, match="Desktop"):
-        ga.load_client(p)
+        ga.load_client(sfd)
     p.write_text(json.dumps({"installed": {"client_id": "evil.example.com", "client_secret": CSEC}}))
     with pytest.raises(ga.AuthError, match="client_id"):
-        ga.load_client(p)
+        ga.load_client(sfd)
     p.write_text(json.dumps({"installed": {"client_id": CID, "client_secret": "has space"}}))
     with pytest.raises(ga.AuthError, match="client_secret"):
-        ga.load_client(p)
+        ga.load_client(sfd)
     p.write_bytes(b"x" * (ga.MAX_CLIENT_BYTES + 1))
     with pytest.raises(ga.AuthError, match="64 KB"):
-        ga.load_client(p)
+        ga.load_client(sfd)
     real = tmp_path / "real.json"
     real.write_text(json.dumps({"installed": {"client_id": CID, "client_secret": CSEC}}))
     p.unlink()
     p.symlink_to(real)
     with pytest.raises(ga.AuthError, match="symlink"):
-        ga.load_client(p)
+        ga.load_client(sfd)
 
 
 # ---- request, grant and token document ---------------------------------------------------------------------------
@@ -120,39 +128,40 @@ def test_token_document_pins_googles_token_uri_and_holds_no_access_token():
 
 # ---- writing the token -------------------------------------------------------------------------------------------
 
-def test_write_token_is_0600_atomic_and_replaces_the_old_one(data):
+def test_write_token_is_0600_atomic_and_replaces_the_old_one(data, sfd):
     sdir = data / "secrets"
     old = os.umask(0)
     try:
-        ga.write_token(sdir, b"first", UID, GID)
-        p = ga.write_token(sdir, b"second", UID, GID)
+        ga.write_token(sfd, b"first", UID, GID)
+        ga.write_token(sfd, b"second", UID, GID)
     finally:
         os.umask(old)
+    p = token_path(data)
     st = os.lstat(p)
     assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_uid == UID
     assert p.read_bytes() == b"second"
     assert sorted(f.name for f in sdir.iterdir()) == sorted([ga.CLIENT_FILE, ga.TOKEN_FILE])  # no temp left
 
 
-def test_write_token_replaces_a_symlink_never_writes_through_it(data, tmp_path):
+def test_write_token_replaces_a_symlink_never_writes_through_it(data, sfd, tmp_path):
     target = tmp_path / "elsewhere"
     target.write_text("untouched")
     token_path(data).symlink_to(target)
-    ga.write_token(data / "secrets", b"tok", UID, GID)
+    ga.write_token(sfd, b"tok", UID, GID)
     assert target.read_text() == "untouched"
     assert not token_path(data).is_symlink() and token_path(data).read_bytes() == b"tok"
 
 
-def test_failed_write_leaves_no_temp_and_the_old_token(data, monkeypatch):
+def test_failed_write_leaves_no_temp_and_the_old_token(data, sfd, monkeypatch):
     sdir = data / "secrets"
-    ga.write_token(sdir, b"old", UID, GID)
+    ga.write_token(sfd, b"old", UID, GID)
 
     def boom(fd):
         raise OSError("disk full")
 
     monkeypatch.setattr(ga.os, "fsync", boom)
     with pytest.raises(OSError):
-        ga.write_token(sdir, b"new", UID, GID)
+        ga.write_token(sfd, b"new", UID, GID)
     assert token_path(data).read_bytes() == b"old"
     assert sorted(f.name for f in sdir.iterdir()) == sorted([ga.CLIENT_FILE, ga.TOKEN_FILE])
 
@@ -255,6 +264,59 @@ def test_bad_secrets_dir_stops_before_any_network(data):
     with pytest.raises(ga.AuthError, match="0700"):
         ga.authorize(data, UID, GID, post=g, wait_s=1, on_url=lambda url: pytest.fail("no URL expected"))
     assert g.calls == []
+
+
+def test_dir_swapped_while_waiting_doesnt_move_the_token(data, tmp_path):
+    """Code review + security L2 (D118): the token goes into the dir that was checked, not where the path points
+    by the time the browser answers."""
+    sdir = data / "secrets"
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    moved = data / "moved"
+
+    def on_url(url):
+        sdir.rename(moved)
+        sdir.symlink_to(decoy)
+        browser([ok])[0](url)
+
+    ga.authorize(data, UID, GID, post=FakeGoogle(), wait_s=10, on_url=on_url)
+    assert list(decoy.iterdir()) == []
+    assert json.loads((moved / ga.TOKEN_FILE).read_text())["refresh_token"] == REFRESH
+
+
+def test_a_held_connection_doesnt_block_the_redirect(data):
+    """Security L1 (D118): a local user holding a connection open can't stall the browser's answer."""
+    held = []
+
+    def on_url(url):
+        port = int(urllib.parse.urlsplit(dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+                                         ["redirect_uri"]).port)
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(b"GET /?state=")  # and nothing more
+        held.append(s)
+        browser([ok])[0](url)
+
+    try:
+        ga.authorize(data, UID, GID, post=FakeGoogle(), wait_s=4, on_url=on_url)
+    finally:
+        for s in held:
+            s.close()
+    assert token_path(data).exists()
+
+
+def test_empty_reply_is_an_empty_object(monkeypatch):
+    class R:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n):
+            return b""
+
+    monkeypatch.setattr(ga.urllib.request, "urlopen", lambda req, timeout: R())
+    assert ga.http_json(ga.REVOKE_ENDPOINT, {"token": "x"}) == {}
 
 
 def test_http_json_refuses_plain_http():
